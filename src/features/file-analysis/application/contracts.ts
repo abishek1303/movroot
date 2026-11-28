@@ -56,6 +56,21 @@ export type Manifest = z.infer<typeof manifestSchema>;
 export type Entry = Manifest["items"][number];
 export type Ready = Extract<Entry, { status: "ready" }>;
 
+const semanticIcon = z.enum([
+  "wallet",
+  "plane",
+  "code",
+  "heart-pulse",
+  "graduation-cap",
+  "cooking-pot",
+  "camera",
+  "palette",
+  "file-text",
+  "monitor",
+  "folder",
+]);
+export type SemanticIcon = z.infer<typeof semanticIcon>;
+
 export const semanticShape = z.strictObject({
   presentation: z.enum([
     "screenshot",
@@ -68,6 +83,7 @@ export const semanticShape = z.strictObject({
     "unknown",
   ]),
   semanticType: z.string(),
+  categoryIcon: semanticIcon.nullable(),
   summary: z.string(),
   observations: z.array(z.string()),
   topic: z.string().nullable(),
@@ -91,22 +107,34 @@ export const semanticShape = z.strictObject({
 const prose = z.string().max(2048).trim().min(1);
 const proseList = z.array(prose).max(32);
 
-export const semanticAnalysis = semanticShape.extend({
-  semanticType: prose,
-  summary: prose,
-  observations: proseList,
-  topic: prose.nullable(),
-  likelyPurpose: prose.nullable(),
-  tags: proseList.transform((tags) => [
-    ...new Set(tags.map((tag) => tag.toLowerCase())),
-  ]),
-  entities: proseList,
-  suggestedStem: semanticShape.shape.suggestedStem.transform(normalizeStem),
-  sensitivity: semanticShape.shape.sensitivity
-    .max(32)
-    .transform((flags) => [...new Set(flags)]),
-  uncertainty: proseList,
-});
+export const semanticAnalysis = semanticShape
+  .extend({
+    semanticType: prose,
+    categoryIcon: z
+      .unknown()
+      .optional()
+      .transform((icon) => semanticIcon.safeParse(icon).data),
+    summary: prose,
+    observations: proseList,
+    topic: prose.nullable(),
+    likelyPurpose: prose.nullable(),
+    tags: proseList.transform((tags) => [
+      ...new Set(tags.map((tag) => tag.toLowerCase())),
+    ]),
+    entities: proseList,
+    suggestedStem: semanticShape.shape.suggestedStem.transform(normalizeStem),
+    sensitivity: semanticShape.shape.sensitivity
+      .max(32)
+      .transform((flags) => [...new Set(flags)]),
+    uncertainty: proseList,
+  })
+  .transform(
+    ({
+      categoryIcon,
+      ...result
+    }): typeof result & { categoryIcon?: SemanticIcon } =>
+      categoryIcon ? { ...result, categoryIcon } : result,
+  );
 
 function normalizeStem(value: string | null) {
   if (value && value.length > 256) return null;

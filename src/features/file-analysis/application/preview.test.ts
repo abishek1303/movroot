@@ -1,6 +1,7 @@
 import { expect, test } from "vitest";
 import { fileIdSchema } from "../../discovery/application/contracts";
 import { semanticAnalysis } from "./contracts";
+import { semanticCategory } from "./semantic-category";
 import {
   projectPreview,
   selectableFiles,
@@ -49,6 +50,38 @@ test("projects validated results and keeps uncertain, failed, and untouched file
   });
   expect(preview.categories.get("Photos")).toEqual([photo]);
   expect(preview.unchanged).toEqual(files.slice(1));
+});
+
+test("a semantic type and its icon survive uncertainty without creating an organization draft", () => {
+  const result = semanticAnalysis.parse({
+    ...sample,
+    presentation: "screenshot",
+    semanticType: "  PURCHASE   Receipt  ",
+    categoryIcon: "wallet",
+    uncertainty: ["Merchant name is unclear"],
+  });
+  const file = {
+    fileId: fileIdSchema.parse("receipt"),
+    displayName: "receipt.png",
+  };
+  expect(semanticCategory(result)).toEqual({
+    name: "Purchase receipt",
+    icon: "wallet",
+  });
+  const draft = projectPreview([file], {
+    [file.fileId]: {
+      state: "finished",
+      attempt: { dispatch: "dispatched", result },
+    },
+  });
+  expect(draft.categories.size).toBe(0);
+  expect(draft.unchanged).toEqual([file]);
+  expect(
+    semanticCategory({ ...result, semanticType: "Unknown." }),
+  ).toBeUndefined();
+  expect(
+    semanticCategory({ ...result, semanticType: "Digital artwork" }),
+  ).toMatchObject({ name: "Digital artwork" });
 });
 
 test("keeps proposed files at their source when the category collides with a listed file", () => {

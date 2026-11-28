@@ -59,9 +59,21 @@ pub(super) struct Plan {
     expires: Instant,
     approval: Approval,
     items: Vec<Item>,
-    review: String,
+    submission: Submission,
     cancel: Arc<Notify>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Submission {
+    pub original_images: bool,
+    pub original_pdfs: bool,
+}
+
+impl Submission {
+    pub fn requires_confirmation(self, acknowledged: bool) -> bool {
+        !acknowledged || self.original_images || self.original_pdfs
+    }
+}
+
 enum Approval {
     Pending,
     Reviewing,
@@ -202,46 +214,22 @@ impl DeviceState {
         }
         let (items, entries) = result?;
         let id = Uuid::new_v4();
-        let review = entries
-            .iter()
-            .filter_map(|entry| {
-                let Outcome::Ready { coverage, .. } = &entry.outcome else {
-                    return None;
-                };
-                let detail = match coverage {
-                    Coverage::Original { source_bytes, dimensions } => {
-                        let scope = if dimensions.is_none() { " PDF page coverage is uncertain." } else { "" };
-                        format!("original file, {source_bytes} bytes, including embedded metadata and any hidden content.{scope}")
-                    }
-                    Coverage::Text {
-                        source_bytes,
-                        covered_bytes,
-                        ..
-                    } if source_bytes != covered_bytes => {
-                        format!("text excerpt ({covered_bytes} of {source_bytes} source bytes)")
-                    }
-                    Coverage::Text { .. } => "normalized full text".into(),
-                    Coverage::Image {
-                        transmitted,
-                        resized,
-                        orientation_applied,
-                        ..
-                    } => format!(
-                        "re-encoded{}{} image, {} × {}",
-                        if *resized { " and resized" } else { "" },
-                        if *orientation_applied {
-                            " with orientation applied"
-                        } else {
-                            ""
-                        },
-                        transmitted[0],
-                        transmitted[1]
-                    ),
-                };
-                Some(format!("• {} — {}", entry.name, detail))
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let mut submission = Submission {
+            original_images: false,
+            original_pdfs: false,
+        };
+        for item in &items {
+            match item.prepared.coverage {
+                Coverage::Original {
+                    dimensions: Some(_),
+                    ..
+                } => submission.original_images = true,
+                Coverage::Original {
+                    dimensions: None, ..
+                } => submission.original_pdfs = true,
+                Coverage::Text { .. } | Coverage::Image { .. } => {}
+            }
+        }
         if !items.is_empty() {
             state.analysis = Some(Plan {
                 id,
@@ -250,7 +238,7 @@ impl DeviceState {
                 expires: Instant::now() + REVIEW_TIME,
                 approval: Approval::Pending,
                 items,
-                review,
+                submission,
                 cancel: Arc::new(Notify::new()),
             });
         }
@@ -260,20 +248,27 @@ impl DeviceState {
         })
     }
 
-    pub fn open_review(&self, id: Uuid, session_id: Uuid) -> Result<String, DeviceError> {
+    pub fn open_review(&self, id: Uuid, session_id: Uuid) -> Result<Submission, DeviceError> {
         let mut state = self.0.lock().unwrap();
+        let scope = state
+            .active
+            .as_ref()
+            .ok_or(DeviceError::ScopeInactive)?
+            .scope
+            .scope_id;
         let plan = state
             .analysis
             .as_mut()
             .filter(|p| {
                 p.id == id
                     && p.session == session_id
+                    && p.scope == scope
                     && p.expires > Instant::now()
                     && matches!(p.approval, Approval::Pending)
             })
             .ok_or(DeviceError::PermissionDenied)?;
         plan.approval = Approval::Reviewing;
-        Ok(plan.review.clone())
+        Ok(plan.submission)
     }
 
     pub fn finish_review(
@@ -283,12 +278,19 @@ impl DeviceState {
         accepted: bool,
     ) -> Result<bool, DeviceError> {
         let mut state = self.0.lock().unwrap();
+        let scope = state
+            .active
+            .as_ref()
+            .ok_or(DeviceError::ScopeInactive)?
+            .scope
+            .scope_id;
         let plan = state
             .analysis
             .as_mut()
             .filter(|p| {
                 p.id == id
                     && p.session == session_id
+                    && p.scope == scope
                     && p.expires > Instant::now()
                     && matches!(p.approval, Approval::Reviewing)
             })
@@ -390,6 +392,15 @@ mod tests {
     use crate::{device::Selection, inference::file};
 
     #[test]
+    fn original_pdf_requires_confirmation_even_after_first_use() {
+        let submission = Submission {
+            original_images: false,
+            original_pdfs: true,
+        };
+        assert!(submission.requires_confirmation(true));
+    }
+
+    #[test]
     fn changing_image_representation_requires_a_new_native_approval() {
         let path = std::path::Path::new("/private/tmp")
             .join(format!("movroot-representation-{}", Uuid::new_v4()));
@@ -412,12 +423,9 @@ mod tests {
             .prepare_analysis(&scope_id, 2, session, vec![file_id], ImageMode::Prepared)
             .unwrap()
             .plan_id;
-        assert!(
-            state
-                .open_review(prepared, session)
-                .unwrap()
-                .contains("re-encoded")
-        );
+        let submission = state.open_review(prepared, session).unwrap();
+        assert!(submission.requires_confirmation(false));
+        assert!(!submission.requires_confirmation(true));
         assert!(state.finish_review(prepared, session, true).unwrap());
         let original = state
             .prepare_analysis(&scope_id, 3, session, vec![file_id], ImageMode::Original)
@@ -425,12 +433,9 @@ mod tests {
             .plan_id;
         assert!(state.claim_analysis(prepared, session, file_id).is_err());
         assert!(state.claim_analysis(original, session, file_id).is_err());
-        assert!(
-            state
-                .open_review(original, session)
-                .unwrap()
-                .contains("including embedded metadata and any hidden content")
-        );
+        let submission = state.open_review(original, session).unwrap();
+        assert!(submission.original_images);
+        assert!(submission.requires_confirmation(true));
         assert!(state.finish_review(original, session, true).unwrap());
         let item = state.claim_analysis(original, session, file_id).unwrap();
         assert!(matches!(item.prepared.content, Content::Original(original) if original == bytes));
@@ -462,10 +467,10 @@ mod tests {
         assert!(state.claim_analysis(id, session, file_id).is_err());
         assert!(state.open_review(id, Uuid::new_v4()).is_err());
         assert!(
-            state
+            !state
                 .open_review(id, session)
                 .unwrap()
-                .contains("local-only-name.txt")
+                .requires_confirmation(true)
         );
         assert!(state.finish_review(id, session, true).unwrap());
         assert!(state.claim_analysis(id, session, Uuid::new_v4()).is_err());
@@ -501,8 +506,16 @@ mod tests {
         state.open_review(declined, session).unwrap();
         assert!(!state.finish_review(declined, session, false).unwrap());
         assert!(state.claim_analysis(declined, session, file_id).is_err());
-        let revoked = state
+        let expired = state
             .prepare_analysis(&scope_id, 6, session, vec![file_id], ImageMode::Prepared)
+            .unwrap()
+            .plan_id;
+        state.open_review(expired, session).unwrap();
+        state.0.lock().unwrap().analysis.as_mut().unwrap().expires = Instant::now();
+        assert!(state.finish_review(expired, session, true).is_err());
+        assert!(state.claim_analysis(expired, session, file_id).is_err());
+        let revoked = state
+            .prepare_analysis(&scope_id, 7, session, vec![file_id], ImageMode::Prepared)
             .unwrap()
             .plan_id;
         state.open_review(revoked, session).unwrap();

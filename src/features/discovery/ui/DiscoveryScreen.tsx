@@ -8,12 +8,14 @@ import type { DeviceScope, Discovery, FileId } from "../application/contracts";
 import type { DeviceAdapter } from "../application/device";
 
 export function DiscoveryScreen({
+  actionHost,
   device,
   analysis,
   motionEnabled,
   credentials,
   onConfigure,
 }: {
+  actionHost: HTMLDivElement | null;
   device: DeviceAdapter;
   analysis: FileAnalysis;
   motionEnabled: boolean;
@@ -405,6 +407,7 @@ export function DiscoveryScreen({
           {scope && listing && listing.files.length > 0 && (
             <FileAnalysisPanel
               key={listingVersion}
+              actionHost={actionHost}
               analysis={analysis}
               credentials={credentials}
               onConfigure={onConfigure}

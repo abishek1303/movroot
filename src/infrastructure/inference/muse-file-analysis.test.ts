@@ -297,7 +297,7 @@ test("holds ambiguous and dispatched reserves separately from priced usage", asy
   });
 });
 
-test("fake IPC takes a scoped file from local review to a priced semantic result", async () => {
+test("fake IPC authorizes the exact prepared plan and preserves usage accounting", async () => {
   const { invoke } = await import("@tauri-apps/api/core");
   const { tauriDevice } = await import("../device/tauri-device");
   const { createMuseConnection } = await import("./tauri-muse-transport");
@@ -326,6 +326,7 @@ test("fake IPC takes a scoped file from local review to a priced semantic result
         });
         return { planId, items: [items[0]] };
       case "approve_file_analysis":
+        expect(args).toEqual({ request: { sessionId, planId } });
         approved = true;
         return true;
       case "discard_file_analysis":
@@ -435,4 +436,20 @@ test("uses the higher PDF reservation and retains it for unknown usage", async (
     inFlight: 0,
     unresolved: 1,
   });
+});
+
+test("accepts allowlisted icon hints and ignores invalid or absent hints", () => {
+  expect(
+    semanticAnalysis.parse({ ...receipt, categoryIcon: "wallet" }).categoryIcon,
+  ).toBe("wallet");
+  for (const categoryIcon of [
+    undefined,
+    null,
+    "unknown",
+    "<svg/>",
+    { icon: "wallet" },
+  ])
+    expect(semanticAnalysis.parse({ ...receipt, categoryIcon })).toEqual(
+      semanticAnalysis.parse(receipt),
+    );
 });

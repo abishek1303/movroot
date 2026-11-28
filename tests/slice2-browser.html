@@ -232,9 +232,177 @@
         await new Promise((resolve) => setTimeout(resolve, 650));
         delete document.body.dataset.capture;
       }
+      async function analyzeVisual() {
+        const files = [
+          { ...file, displayName: "calibration.pdf", extension: "pdf" },
+          {
+            ...file,
+            fileId: "apple",
+            displayName: "apple.jpg",
+            extension: "jpg",
+          },
+          { ...file, fileId: "notes", displayName: "project-notes.txt" },
+          {
+            ...file,
+            fileId: "receipt",
+            displayName: "receipt.png",
+            extension: "png",
+          },
+          { ...file, fileId: "unknown", displayName: "unknown.txt" },
+        ];
+        click("Choose folder");
+        await wait(() => pending.scan);
+        pending.scan({
+          status: "complete",
+          files,
+          examined: files.length,
+          unavailable: 0,
+        });
+        await wait(() => visible("5 files discovered"));
+        allow = true;
+        click("Analyze");
+        await wait(() => pending.check);
+        pending.check({
+          ...manifest,
+          items: files.map(({ fileId, displayName, extension }) => ({
+            ...manifest.items[0],
+            fileId,
+            name: displayName,
+            extension,
+          })),
+        });
+        const presentations = [
+          "document",
+          "illustration",
+          "document",
+          "screenshot",
+          "unknown",
+        ];
+        const icons = ["file-text", "palette", "file-text", "wallet", null];
+        const semanticTypes = [
+          "Calibration record",
+          "Digital artwork",
+          "Sprint update",
+          "Purchase receipt",
+          "unknown",
+        ];
+        const summaries = [
+          "Calibration record identifying an inspection station, its scheduling history, the last recorded measurement, and a follow-up procedure for out-of-range results. The record also includes access information for the service team.",
+          "Digital illustration of a red apple with a short stem.",
+          "Project sprint update with goals, progress, upcoming milestones, unresolved risks and team responsibilities. It closes with a short list of decisions that need confirmation from the project leads.",
+          "Receipt image showing a purchase summary and total.",
+          "The fragment is too limited to identify the file type.",
+        ];
+        const statuses = (status) =>
+          document.querySelectorAll(`[data-status-kind="${status}"]`).length;
+        let previous;
+        for (const [index, presentation] of presentations.entries()) {
+          await wait(
+            () =>
+              pending.infer &&
+              pending.infer !== previous &&
+              statuses("processing") === 1,
+          );
+          previous = pending.infer;
+          if (index === 2) await capture("analyze-running");
+          const reply = JSON.parse(successfulReply.reply.body);
+          reply.output[0].content[0].text = JSON.stringify({
+            ...result,
+            presentation,
+            semanticType: semanticTypes[index],
+            categoryIcon: icons[index],
+            uncertainty: index < 3 ? ["Some details are unclear"] : [],
+            summary: summaries[index],
+          });
+          previous({
+            ...successfulReply,
+            reply: { ...successfulReply.reply, body: JSON.stringify(reply) },
+          });
+        }
+        await wait(
+          () =>
+            statuses("successful") === 5 &&
+            document.querySelectorAll(".analysis-category-card").length === 3,
+        );
+        await wait(() =>
+          document.querySelector(".analysis-ring[data-phase=complete]"),
+        );
+        requireState(
+          [...document.querySelectorAll(".analysis-category-card span")]
+            .map((item) => item.textContent)
+            .join("|") ===
+            "Calibration record|Digital artwork|Purchase receipt",
+          "Category cards should show semantic types even when the file requires review",
+        );
+        await capture("analyze-completed");
+        document.querySelector(".analysis-category-card").click();
+        await wait(
+          () => statuses("successful") === 1 && visible("calibration.pdf"),
+        );
+        document.querySelector(".analysis-category-card").click();
+        await wait(() => statuses("successful") === 5);
+        click("Others");
+        await wait(() => visible("Sprint update"));
+        document.querySelector(".analysis-other-list button").click();
+        await wait(
+          () => statuses("successful") === 1 && visible("project-notes.txt"),
+        );
+        click("Filter files");
+        await wait(() =>
+          document.querySelector('select[aria-label="Filter by category"]'),
+        );
+        const categoryFilter = document.querySelector(
+          'select[aria-label="Filter by category"]',
+        );
+        categoryFilter.value = "Unclassified";
+        categoryFilter.dispatchEvent(new Event("change", { bubbles: true }));
+        await wait(
+          () => statuses("successful") === 1 && visible("unknown.txt"),
+        );
+        categoryFilter.value = "";
+        categoryFilter.dispatchEvent(new Event("change", { bubbles: true }));
+        await wait(() => statuses("successful") === 5);
+        click("Filter files");
+        await wait(() =>
+          [...document.querySelectorAll(".analyze-excerpt button")].some(
+            (button) => button.textContent === "Read more",
+          ),
+        );
+        click("Read more");
+        await wait(() => visible("Read less"));
+        click("Read less");
+        click("Analysis information");
+        await wait(
+          () =>
+            visible("5 successful") &&
+            visible("1 unclassified") &&
+            visible("4 need organization review"),
+        );
+        click("Appearance");
+        await wait(() =>
+          document.querySelector('#appearance-panel[data-open="true"]'),
+        );
+        click("Reduce motion");
+        await wait(
+          () =>
+            document.querySelector(".app-shell").dataset.motion === "reduced",
+        );
+        requireState(
+          document
+            .querySelector(".analysis-ring-track circle:last-child")
+            .getAttribute("stroke-dashoffset") === "0",
+          "Reduced motion lost completed progress",
+        );
+      }
+
       async function run() {
         try {
           await wait(() => visible("Choose folder"));
+          if (new URLSearchParams(location.search).has("analyzeVisual")) {
+            await analyzeVisual();
+            document.body.dataset.verification = "passed";
+            return;
+          }
           await capture("initial");
           if (new URLSearchParams(location.search).has("capture")) {
             click("Choose folder");
@@ -276,7 +444,10 @@
               .getBoundingClientRect();
             requireState(
               readyActions.bottom <= innerHeight + 2 &&
-                readyFiles.bottom <= readyActions.top,
+                readyFiles.height >= 190 &&
+                document.querySelector(".app-content").getBoundingClientRect()
+                  .bottom <=
+                  readyActions.top + 1,
               `Discover ready layout: actions ${readyActions.top}–${readyActions.bottom}, files end ${readyFiles.bottom}, viewport ${innerHeight}`,
             );
             await capture("ready");
@@ -360,7 +531,7 @@
           );
           requireState(
             document.querySelectorAll(".distribution-groups button").length ===
-              6 && visible("More groups"),
+              6,
             "Format groups were not bounded",
           );
           click("Next");
@@ -460,7 +631,9 @@
             [...document.querySelectorAll("[data-motion-glyph]")].some(
               (glyph) => Number(getComputedStyle(glyph).opacity) > 0,
             );
-          await wait(() => visible("Analyzing files"));
+          await wait(() =>
+            document.querySelector(".analysis-ring[data-phase=running]"),
+          );
           click("Cancel analysis");
           await wait(() => !activeGlyph());
           pending.infer({
@@ -469,7 +642,9 @@
             error: { code: "cancelled" },
           });
           await wait(
-            () => visible("1 cancelled") && visible("Remaining work cancelled"),
+            () =>
+              document.querySelector(".analysis-ring[data-phase=cancelled]") &&
+              visible("Remaining work cancelled"),
           );
           requireState(
             calls.includes("cancel_muse_ember_inference"),
@@ -494,6 +669,8 @@
               transmittedBytes: 180,
             },
           };
+          click("Analysis information");
+          await wait(() => visible("Back to Discover"));
           click("Back to Discover");
           await wait(
             () => document.querySelectorAll(".browser-files input").length > 1,
@@ -508,18 +685,14 @@
           await wait(() => pending.check);
           pending.check({ ...manifest, items: [...manifest.items, second] });
           await wait(() => pending.infer);
-          await wait(() => visible("Analyzing files"));
+          await wait(() =>
+            document.querySelector(".analysis-ring[data-phase=running]"),
+          );
           pending.infer(successfulReply);
           const firstResponse = pending.infer;
           await wait(() => pending.infer !== firstResponse);
-          await wait(() =>
-            document.querySelector(
-              '.distribution[aria-label="Semantic categories"] button',
-            ),
-          );
-          const category = document.querySelector(
-            '.distribution[aria-label="Semantic categories"] button',
-          );
+          await wait(() => document.querySelector(".analysis-category-card"));
+          const category = document.querySelector(".analysis-category-card");
           category.click();
           await wait(
             () => document.querySelectorAll(".browser-row").length === 1,
@@ -671,12 +844,11 @@
             reply: null,
             error: { code: "invalidResponse" },
           });
-          await wait(
-            () =>
-              visible("1 of 2 analyzed") &&
-              visible("1 failed") &&
-              visible("Analysis partially complete"),
+          await wait(() =>
+            document.querySelector(".analysis-ring[data-phase=partial]"),
           );
+          click("Analysis information");
+          await wait(() => visible("1 failed"));
           requireState(
             !document.querySelector(".analysis-progress progress"),
             "Settled failure still appeared as a full progress bar",
@@ -690,8 +862,7 @@
             "Reduced motion animated a failed attempt",
           );
           requireState(
-            visible("Reserved $0.003") &&
-              visible("Estimated session cost < $0.001"),
+            visible("Estimated session cost < $0.001"),
             "Visual state affected reported usage",
           );
           requireState(
@@ -715,7 +886,7 @@
           change("Motion", "system");
           await wait(() => shell.dataset.motion === "system");
           escape();
-          click("Continue to Organize");
+          click("Organize analyzed files");
           const reviewPanel = () =>
             document.querySelector(
               '[data-flip-id="analysis-review"][tabindex]',
@@ -855,7 +1026,9 @@
             click("Analysis options");
             await wait(() => visible("Session budget"));
             document
-              .querySelectorAll(".organize-body details")
+              .querySelectorAll(
+                '[role="dialog"][aria-label="Analysis options"] details',
+              )
               .forEach((element) => {
                 if (
                   element
@@ -877,8 +1050,8 @@
             pending.check(manifest);
             await wait(() => pending.infer);
             pending.infer(successfulReply);
-            await wait(
-              () => visible("Analysis complete") && visible("1 of 1 analyzed"),
+            await wait(() =>
+              document.querySelector(".analysis-ring[data-phase=complete]"),
             );
             requireState(
               !activeGlyph() &&

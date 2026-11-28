@@ -40,6 +40,9 @@ export function App() {
   }, []);
   const [storageError, setStorageError] = useState(false);
   const shell = useRef<HTMLDivElement>(null);
+  const [discoverActions, setDiscoverActions] = useState<HTMLDivElement | null>(
+    null,
+  );
   const header = useRef<HTMLElement>(null);
   const appearanceButton = useRef<HTMLButtonElement>(null);
   const settingsButton = useRef<HTMLButtonElement>(null);
@@ -332,6 +335,7 @@ export function App() {
       <main className="app-content">
         <div className="workspace" hidden={tab !== "organize"}>
           <DiscoveryScreen
+            actionHost={discoverActions}
             device={tauriDevice}
             analysis={fileAnalysis}
             credentials={muse.credentials}
@@ -347,6 +351,7 @@ export function App() {
           <p>No operations yet</p>
         </section>
       </main>
+      <div className="discover-action-host" ref={setDiscoverActions} />
     </div>
   );
 }

@@ -7,6 +7,7 @@ export function DiscoverPopover({
   icon,
   motion,
   above,
+  active,
   disabled,
   triggerRef,
   children,
@@ -15,6 +16,7 @@ export function DiscoverPopover({
   icon: ReactNode;
   motion: boolean;
   above?: boolean;
+  active?: boolean;
   disabled?: boolean;
   triggerRef?: RefObject<HTMLButtonElement | null>;
   children: ReactNode;
@@ -28,7 +30,10 @@ export function DiscoverPopover({
 
   useEffect(() => {
     if (!open) return;
-    panel.current?.focus();
+    (
+      panel.current?.querySelector<HTMLElement>("[data-popover-focus]") ??
+      panel.current
+    )?.focus();
     function outside(event: PointerEvent) {
       if (event.target instanceof Node && !root.current?.contains(event.target))
         setOpen(false);
@@ -101,6 +106,7 @@ export function DiscoverPopover({
         title={label}
         aria-haspopup="dialog"
         aria-expanded={open}
+        data-active={active || undefined}
         aria-controls={open ? id : undefined}
         onClick={() => setOpen(!open)}
       >

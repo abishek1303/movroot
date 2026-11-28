@@ -1,6 +1,7 @@
 import { useRef } from "react";
 import { gsap, useGSAP } from "../../../components/motion/engine";
 import type { ReactNode, RefObject } from "react";
+import { DiscoverPopover } from "../../discovery/ui/DiscoverPopover";
 import type { Discovery } from "../../discovery/application/contracts";
 
 export type BrowserFile = Discovery["files"][number];
@@ -40,6 +41,7 @@ export function FilesystemBrowser({
   query,
   onSearch,
   controls,
+  compact,
   children,
   scrollRef,
   footer,
@@ -48,6 +50,12 @@ export function FilesystemBrowser({
   query: string;
   onSearch: (value: string) => void;
   controls?: ReactNode;
+  compact?: {
+    motion: boolean;
+    filter: ReactNode;
+    filtered: boolean;
+    sorted: boolean;
+  };
   children: ReactNode;
   scrollRef?: RefObject<HTMLDivElement | null>;
   footer?: ReactNode;
@@ -56,14 +64,56 @@ export function FilesystemBrowser({
     <section className="filesystem-browser" aria-label={title}>
       <div className="browser-toolbar">
         <strong>{title}</strong>
-        <input
-          type="search"
-          aria-label="Search files"
-          placeholder="Search files…"
-          value={query}
-          onChange={(event) => onSearch(event.target.value)}
-        />
-        {controls}
+        {compact ? (
+          <div className="browser-tools">
+            <DiscoverPopover
+              label="Search files"
+              active={Boolean(query.trim())}
+              motion={compact.motion}
+              icon={
+                <ToolIcon path="m16 16 5 5M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0Z" />
+              }
+            >
+              <input
+                data-popover-focus
+                type="search"
+                aria-label="Search files"
+                placeholder="Search files…"
+                value={query}
+                onChange={(event) => onSearch(event.target.value)}
+              />
+            </DiscoverPopover>
+            <DiscoverPopover
+              label="Sort files"
+              active={compact.sorted}
+              motion={compact.motion}
+              icon={
+                <ToolIcon path="M7 4v16m-4-4 4 4 4-4M17 20V4m-4 4 4-4 4 4" />
+              }
+            >
+              {controls}
+            </DiscoverPopover>
+            <DiscoverPopover
+              label="Filter files"
+              active={compact.filtered}
+              motion={compact.motion}
+              icon={<ToolIcon path="M3 5h18l-7 8v5l-4 2v-7z" />}
+            >
+              {compact.filter}
+            </DiscoverPopover>
+          </div>
+        ) : (
+          <>
+            <input
+              type="search"
+              aria-label="Search files"
+              placeholder="Search files…"
+              value={query}
+              onChange={(event) => onSearch(event.target.value)}
+            />
+            {controls}
+          </>
+        )}
       </div>
       <div
         className="review-scroll"
@@ -79,15 +129,25 @@ export function FilesystemBrowser({
   );
 }
 
+function ToolIcon({ path }: { path: string }) {
+  return (
+    <svg aria-hidden="true" viewBox="0 0 24 24">
+      <path d={path} />
+    </svg>
+  );
+}
+
 export function DistributionBreakdown({
   label,
   groups,
+  compact,
   active,
   onFilter,
   motion,
 }: {
   label: string;
   groups: { name: string; count: number; tone?: string }[];
+  compact?: boolean;
   active?: string;
   onFilter: (name?: string) => void;
   motion: boolean;
@@ -155,7 +215,7 @@ export function DistributionBreakdown({
           </button>
         ))}
       </div>
-      {ordered.length > 6 && (
+      {!compact && ordered.length > 6 && (
         <label>
           More groups{" "}
           <select

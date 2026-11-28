@@ -6,7 +6,11 @@ use crate::{
     inference::{Failure, State, credentials, file, transport},
 };
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    io::Read,
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+};
 use tauri::{Manager, WebviewWindow};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogResult};
 use uuid::Uuid;
@@ -92,27 +96,87 @@ pub async fn approve_file_analysis(
     authorize(&window, request.session_id)?;
     let device = window.state::<DeviceState>();
     let slot = ReviewSlot::acquire()?;
-    let review = device.open_review(request.plan_id, request.session_id)?;
-    let (send, receive) = tokio::sync::oneshot::channel();
-    window.dialog().message(format!("Send the following prepared files to Meta Model API ({})? Processing may incur API charges.\n\n{review}", file::CONFIG.model))
-        .title("Send files to Meta")
-        .parent(&window)
-        .buttons(MessageDialogButtons::OkCancelCustom("Send to Meta".into(), "Cancel".into()))
-        .show_with_result(move |result| {
-            let _slot = slot;
-            let accepted = matches!(result, MessageDialogResult::Ok)
-                || matches!(result, MessageDialogResult::Custom(ref label) if label == "Send to Meta");
-            let _ = send.send(accepted);
-        });
-    let accepted = tokio::time::timeout(analysis::REVIEW_TIME, receive)
-        .await
-        .is_ok_and(|r| r.unwrap_or(false));
+    let submission = device.open_review(request.plan_id, request.session_id)?;
+    let preference_path = window
+        .path()
+        .app_config_dir()
+        .ok()
+        .map(|dir| dir.join("meta-file-submission-v1"));
+    let acknowledged = preference_path
+        .as_deref()
+        .is_some_and(acknowledged_submission);
+    let accepted = if submission.requires_confirmation(acknowledged) {
+        confirm_submission(&window, submission, acknowledged, slot).await
+    } else {
+        true
+    };
     authorize(&window, request.session_id)?;
     let approved = device.finish_review(request.plan_id, request.session_id, accepted)?;
+    if approved
+        && !acknowledged
+        && let Some(path) = preference_path.as_deref()
+    {
+        // A failed write requires first-use confirmation again on the next request.
+        let _ = remember_submission(path);
+    }
     if approved {
         expire(window.clone(), request.plan_id, analysis::APPROVED_TIME);
     }
     Ok(approved)
+}
+
+// Bump the acknowledgement when the provider or ordinary representations change.
+const SUBMISSION_ACK: &[u8] = b"meta-model-api:prepared-images-and-text:v1";
+
+fn acknowledged_submission(path: &Path) -> bool {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| {
+            file.take(SUBMISSION_ACK.len() as u64 + 1)
+                .read_to_end(&mut bytes)
+        })
+        .is_ok()
+        && bytes == SUBMISSION_ACK
+}
+
+fn remember_submission(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, SUBMISSION_ACK)
+}
+
+async fn confirm_submission(
+    window: &WebviewWindow,
+    submission: analysis::Submission,
+    acknowledged: bool,
+    slot: ReviewSlot,
+) -> bool {
+    let mut message = if acknowledged {
+        "This selection includes original files that will be sent to Meta Model API. Processing may incur API charges.".to_owned()
+    } else {
+        "Allow Movroot to send selected file content to Meta Model API when you choose Analyze? Standard submissions are locally re-encoded images and normalized text (sometimes excerpts). Processing may incur API charges. Movroot asks before sending original files, and folder discovery stays local.".to_owned()
+    };
+    if submission.original_images {
+        message.push_str("\n\nThis batch includes original images, which can contain embedded metadata such as location.");
+    }
+    if submission.original_pdfs {
+        message.push_str("\n\nThis batch includes original PDFs, which can contain embedded metadata and hidden content. Page coverage is uncertain.");
+    }
+    let (send, receive) = tokio::sync::oneshot::channel();
+    window.dialog().message(message)
+        .title(if acknowledged { "Send original files?" } else { "Allow external analysis?" })
+        .parent(window)
+        .buttons(MessageDialogButtons::OkCancelCustom("Allow and analyze".into(), "Cancel".into()))
+        .show_with_result(move |result| {
+            let _slot = slot;
+            let accepted = matches!(result, MessageDialogResult::Ok)
+                || matches!(result, MessageDialogResult::Custom(ref label) if label == "Allow and analyze");
+            let _ = send.send(accepted);
+        });
+    tokio::time::timeout(analysis::REVIEW_TIME, receive)
+        .await
+        .is_ok_and(|result| result.unwrap_or(false))
 }
 
 #[tauri::command]
@@ -207,5 +271,24 @@ async fn infer(
             if let Err(error) = &reply { state.observe_failure(error); }
             reply
         } => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn submission_acknowledgement_requires_exact_current_record() {
+        let dir = std::env::temp_dir().join(format!("movroot-submission-{}", Uuid::new_v4()));
+        let path = dir.join("meta-file-submission-v1");
+        assert!(!acknowledged_submission(&path));
+        remember_submission(&path).unwrap();
+        assert!(acknowledged_submission(&path));
+        std::fs::write(&path, [SUBMISSION_ACK, b"extra"].concat()).unwrap();
+        assert!(!acknowledged_submission(&path));
+        std::fs::write(&path, b"meta-model-api:outdated").unwrap();
+        assert!(!acknowledged_submission(&path));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
