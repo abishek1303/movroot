@@ -1,4 +1,5 @@
 {
+  "pipelineRevision": 1,
   "name": "file_semantic_v1",
   "model": "muse-ember-1.0",
   "reasoning": "minimal",

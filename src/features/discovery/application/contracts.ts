@@ -45,9 +45,19 @@ export const discoverySchema = z.strictObject({
         sizeBytes: z.number().int().nonnegative().optional(),
       }),
     )
-    .max(500),
-  examined: z.number().int().min(0).max(2000),
-  unavailable: z.number().int().min(0).max(2000),
+    .max(10_000),
+  persistence: z.literal("unavailable").optional(),
+  examined: z.number().int().min(0).max(40_000),
+  unavailable: z.number().int().min(0).max(40_000),
+});
+
+export const listingPageSchema = z.strictObject({
+  files: discoverySchema.shape.files.max(256),
+  nextOffset: z.number().int().min(256).max(10_000).optional(),
+});
+export const discoveryStartSchema = discoverySchema.extend({
+  ...listingPageSchema.shape,
+  generation: z.uuid().optional(),
 });
 
 export type Discovery = z.infer<typeof discoverySchema>;

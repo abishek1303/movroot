@@ -1,0 +1,340 @@
+use super::{Result, Store, now};
+use rusqlite::{OptionalExtension, params};
+use uuid::Uuid;
+
+pub(crate) struct Observation {
+    pub object_key: Vec<u8>,
+    pub name_key: Vec<u8>,
+    pub display_name: String,
+    pub extension: Option<String>,
+    pub size: Option<i64>,
+    pub stamp: Vec<u8>,
+    pub preparation_suffix: String,
+}
+
+pub(crate) struct Scan {
+    pub root_key: Vec<u8>,
+    pub label: String,
+    pub status: &'static str,
+    pub files: Vec<Observation>,
+}
+
+impl Store {
+    pub(crate) async fn reconcile(&self, scan: Scan) -> Result<String> {
+        self.write(move |transaction| reconcile(transaction, scan))
+            .await
+    }
+}
+
+fn reconcile(transaction: &rusqlite::Transaction<'_>, scan: Scan) -> Result<String> {
+    let observed = now();
+    let workspace: String = transaction.query_row(
+        "INSERT INTO workspaces(id, root_key, label, created_at, last_opened_at, last_scan_at, last_scan_status)
+         VALUES (?1, ?2, ?3, ?4, ?4, ?4, ?5)
+         ON CONFLICT(root_key) DO UPDATE SET label = excluded.label,
+             last_opened_at = excluded.last_opened_at, last_scan_at = excluded.last_scan_at,
+             last_scan_status = excluded.last_scan_status
+         RETURNING id",
+        params![Uuid::new_v4().to_string(), scan.root_key, scan.label, observed, scan.status],
+        |row| row.get(0),
+    )?;
+    transaction.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS scan_entries(
+            object_key BLOB NOT NULL, name_key BLOB NOT NULL, display_name TEXT NOT NULL,
+            extension TEXT, size_bytes INTEGER, stat_stamp BLOB NOT NULL, preparation_suffix TEXT NOT NULL,
+            proposed_id TEXT NOT NULL, proposed_version TEXT NOT NULL
+         ) STRICT;
+         CREATE INDEX IF NOT EXISTS scan_entries_object ON scan_entries(object_key);
+         CREATE INDEX IF NOT EXISTS scan_entries_name ON scan_entries(name_key);
+         DELETE FROM scan_entries;",
+    )?;
+    {
+        let mut insert = transaction
+            .prepare("INSERT INTO scan_entries VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")?;
+        for file in scan.files {
+            insert.execute(params![
+                file.object_key,
+                file.name_key,
+                file.display_name,
+                file.extension,
+                file.size,
+                file.stamp,
+                file.preparation_suffix,
+                Uuid::new_v4().to_string(),
+                Uuid::new_v4().to_string()
+            ])?;
+        }
+    }
+    // Treat an ambiguous listing like an incomplete scan. Its unambiguous entries
+    // can still establish positive observations, and unseen entries stay live.
+    let complete = scan.status == "complete"
+        && transaction.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM scan_entries GROUP BY object_key HAVING count(*) > 1)
+                 AND NOT EXISTS(SELECT 1 FROM scan_entries GROUP BY name_key HAVING count(*) > 1)",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+    transaction.execute(
+        "DELETE FROM scan_entries WHERE object_key IN (
+            SELECT object_key FROM scan_entries GROUP BY object_key HAVING count(*) > 1
+         ) OR name_key IN (
+            SELECT name_key FROM scan_entries GROUP BY name_key HAVING count(*) > 1
+         )",
+        [],
+    )?;
+    // Free occupied names before upserts so swapping two names is atomic.
+    transaction.execute(
+        "UPDATE files SET removed_at = ?2
+         WHERE workspace_id = ?1 AND removed_at IS NULL AND (
+           EXISTS (SELECT 1 FROM scan_entries s WHERE s.name_key = files.name_key AND s.object_key <> files.object_key)
+           OR EXISTS (SELECT 1 FROM scan_entries s WHERE s.object_key = files.object_key AND s.name_key <> files.name_key)
+           OR (?3 AND NOT EXISTS (SELECT 1 FROM scan_entries s WHERE s.object_key = files.object_key))
+         )",
+        params![workspace, observed, complete],
+    )?;
+    transaction.execute(
+        "INSERT INTO files(id, workspace_id, object_key, name_key, display_name, extension, size_bytes, last_seen_at)
+         SELECT proposed_id, ?1, object_key, name_key, display_name, extension, size_bytes, ?2
+         FROM scan_entries WHERE true
+         ON CONFLICT(workspace_id, object_key) DO UPDATE SET name_key = excluded.name_key,
+           display_name = excluded.display_name, extension = excluded.extension,
+           size_bytes = excluded.size_bytes, last_seen_at = excluded.last_seen_at, removed_at = NULL",
+        params![workspace, observed],
+    )?;
+    transaction.execute(
+        "UPDATE file_versions AS v SET superseded_at = ?2
+         WHERE v.superseded_at IS NULL AND EXISTS (
+           SELECT 1 FROM files f LEFT JOIN scan_entries s ON s.object_key = f.object_key
+           WHERE f.id = v.file_id AND f.workspace_id = ?1 AND (
+             f.removed_at IS NOT NULL OR (s.object_key IS NOT NULL AND
+              (s.stat_stamp <> v.stat_stamp OR s.preparation_suffix <> v.preparation_suffix))
+           )
+         )",
+        params![workspace, observed],
+    )?;
+    transaction.execute(
+        "INSERT INTO file_versions(id, file_id, revision, stat_stamp, preparation_suffix, observed_at)
+         SELECT s.proposed_version, f.id,
+           COALESCE((SELECT max(revision) FROM file_versions WHERE file_id = f.id), 0) + 1,
+           s.stat_stamp, s.preparation_suffix, ?2
+         FROM scan_entries s JOIN files f ON f.workspace_id = ?1 AND f.object_key = s.object_key
+         WHERE NOT EXISTS (SELECT 1 FROM file_versions v WHERE v.file_id = f.id AND v.superseded_at IS NULL)",
+        params![workspace, observed],
+    )?;
+    transaction.execute(
+        "DELETE FROM analysis_results WHERE state = 'staged' AND file_version_id IN (
+            SELECT v.id FROM file_versions v JOIN files f ON f.id = v.file_id
+            WHERE f.workspace_id = ?1 AND v.superseded_at IS NOT NULL
+         )",
+        [&workspace],
+    )?;
+    transaction.execute("DELETE FROM scan_entries", [])?;
+    Ok(workspace)
+}
+
+impl Store {
+    pub(crate) async fn current_version(
+        &self,
+        workspace: String,
+        object_key: Vec<u8>,
+        stamp: Vec<u8>,
+    ) -> Result<Option<String>> {
+        self.read(move |connection| {
+            Ok(connection
+                .query_row(
+                    "SELECT v.id FROM file_versions v JOIN files f ON f.id = v.file_id
+                 WHERE f.workspace_id = ?1 AND f.object_key = ?2 AND f.removed_at IS NULL
+                   AND v.superseded_at IS NULL AND v.stat_stamp = ?3",
+                    params![workspace, object_key, stamp],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })
+        .await
+    }
+}
+
+pub(super) fn replace_digest(
+    transaction: &rusqlite::Transaction<'_>,
+    version: &str,
+    digest: [u8; 32],
+) -> Result<String> {
+    let at = now();
+    let updated = transaction.execute(
+        "UPDATE file_versions SET superseded_at = ?2 WHERE id = ?1 AND superseded_at IS NULL",
+        params![version, at],
+    )?;
+    if updated != 1 {
+        return Err(super::Error::Unavailable);
+    }
+    let new_version = Uuid::new_v4().to_string();
+    transaction.execute(
+        "INSERT INTO file_versions(id, file_id, revision, stat_stamp, preparation_suffix, source_sha256, observed_at)
+         SELECT ?1, file_id, revision + 1, stat_stamp, preparation_suffix, ?3, ?4
+         FROM file_versions WHERE id = ?2",
+        params![new_version, version, digest.as_slice(), at],
+    )?;
+    transaction.execute(
+        "DELETE FROM analysis_results WHERE file_version_id = ?1 AND state = 'staged'",
+        [version],
+    )?;
+    Ok(new_version)
+}
+
+impl Store {
+    pub(crate) async fn record_changed_digest(
+        &self,
+        version: String,
+        digest: [u8; 32],
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
+        self.write(move |transaction| {
+            if cancelled.load(std::sync::atomic::Ordering::Acquire) { return Ok(()); }
+            let current: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM file_versions WHERE id = ?1 AND superseded_at IS NULL)",
+                [&version], |row| row.get(0),
+            )?;
+            if current { replace_digest(transaction, &version, digest)?; }
+            Ok(())
+        }).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::persistence::tests::Directory;
+
+    fn entry(number: u64, name: String) -> Observation {
+        Observation {
+            object_key: number.to_le_bytes().to_vec(),
+            name_key: name.as_bytes().to_vec(),
+            display_name: name,
+            extension: Some("txt".to_owned()),
+            size: Some(1024),
+            stamp: vec![1],
+            preparation_suffix: "txt".to_owned(),
+        }
+    }
+
+    fn scan(status: &'static str, files: Vec<Observation>) -> Scan {
+        Scan {
+            root_key: vec![1],
+            label: "Fixture".to_owned(),
+            status,
+            files,
+        }
+    }
+
+    #[test]
+    fn reconcile_large_catalog_renames_without_rekeying_and_tombstones_only_when_complete() {
+        tauri::async_runtime::block_on(async {
+            let directory = Directory::new();
+            let store = Store::start(&directory.0).unwrap();
+            let started = std::time::Instant::now();
+            let workspace = store
+                .reconcile(scan(
+                    "complete",
+                    (0..10_000)
+                        .map(|number| entry(number, format!("fixture-{number}.txt")))
+                        .collect(),
+                ))
+                .await
+                .unwrap();
+            eprintln!("10,000 catalog files reconciled in {:?}", started.elapsed());
+
+            let fixture_size = store.write(|db| {
+                db.execute_batch(
+                    "INSERT INTO analysis_profiles VALUES ('scale-profile', 'meta', 'fixture', 'fixture', 1);
+                     INSERT INTO analysis_runs(id, workspace_id, profile_id, process_id, state,
+                         budget_nanos, requested_image_mode, started_at, finished_at)
+                     SELECT 'scale-run', id, 'scale-profile', 'scale-process', 'completed', 10000000, 'prepared', 1, 2
+                       FROM workspaces;
+                     INSERT INTO analysis_run_items(id, run_id, file_version_id, ordinal, representation, state)
+                     SELECT 'item-' || id, 'scale-run', id, row_number() OVER (ORDER BY id), 'standard', 'succeeded'
+                       FROM file_versions ORDER BY id LIMIT 3000;
+                     INSERT INTO inference_attempts(id, run_item_id, attempt_no, transport_state, accounting_state,
+                         reserve_nanos, input_tokens, output_tokens, estimated_nanos, pricing_revision, reserved_at, settled_at)
+                     SELECT 'attempt-' || id, id, 1, 'reply', 'reconciled', 2912000, 200, 40, 40000, 'fixture', 1, 2
+                       FROM analysis_run_items;
+                     INSERT INTO analysis_results(id, file_version_id, profile_id, representation, source_attempt_id,
+                         state, format, coverage_json, semantic_json, created_at, published_at)
+                     SELECT 'result-' || i.id, i.file_version_id, 'scale-profile', 'standard', a.id,
+                         'published', 'text', json_object('kind','text','sourceBytes',1024,'coveredBytes',1024,
+                           'transmittedBytes',1024,'bomRemoved',json('false'),'lineEndingsNormalized',json('false')),
+                         json_object('presentation','document','semanticType','project documentation',
+                           'summary',replace(hex(zeroblob(600)), '00', 'ab'), 'observations',json_array('An example'),
+                           'topic','project', 'likelyPurpose',NULL,'tags',json_array('document'),'entities',json_array(),
+                           'suggestedStem',NULL,'sensitivity',json_array(),'uncertainty',json_array()), 1, 2
+                       FROM analysis_run_items i JOIN inference_attempts a ON a.run_item_id = i.id;",
+                )?;
+                let bytes: i64 = db.query_row(
+                    "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()",
+                    [], |row| row.get(0),
+                )?;
+                Ok(bytes)
+            }).await.unwrap();
+            let started = std::time::Instant::now();
+            let candidates = store
+                .candidate_objects(
+                    workspace.clone(),
+                    "meta",
+                    "fixture",
+                    "fixture",
+                    1,
+                    "preparedImage",
+                )
+                .await
+                .unwrap();
+            assert_eq!(candidates.len(), 3_000);
+            eprintln!(
+                "3,000 result candidates fetched in {:?}; fixture database {} bytes",
+                started.elapsed(),
+                fixture_size
+            );
+            let first = store
+                .current_version(workspace.clone(), 0_u64.to_le_bytes().to_vec(), vec![1])
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                store
+                    .reconcile(scan("partial", vec![entry(0, "renamed.txt".to_owned())]))
+                    .await
+                    .unwrap(),
+                workspace
+            );
+            assert_eq!(
+                store
+                    .current_version(workspace.clone(), 0_u64.to_le_bytes().to_vec(), vec![1])
+                    .await
+                    .unwrap(),
+                Some(first)
+            );
+            let live_count = |connection: &rusqlite::Connection| {
+                Ok(connection.query_row(
+                    "SELECT count(*) FROM files WHERE removed_at IS NULL",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?)
+            };
+            assert_eq!(store.read(live_count).await.unwrap(), 10_000);
+            store
+                .reconcile(scan("complete", vec![entry(0, "renamed.txt".to_owned())]))
+                .await
+                .unwrap();
+            assert_eq!(store.read(live_count).await.unwrap(), 1);
+            let versions = store
+                .read(|connection| {
+                    Ok(
+                        connection.query_row("SELECT count(*) FROM file_versions", [], |row| {
+                            row.get::<_, i64>(0)
+                        })?,
+                    )
+                })
+                .await
+                .unwrap();
+            assert_eq!(versions, 10_000);
+        });
+    }
+}

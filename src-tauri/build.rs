@@ -4,6 +4,7 @@ fn main() {
             "select_device_scope",
             "clear_device_scope",
             "discover_device_files",
+            "read_device_listing_page",
             "cancel_device_operation",
             "read_device_file",
             "muse_ember_key_status",
@@ -14,6 +15,10 @@ fn main() {
             "approve_file_analysis",
             "discard_file_analysis",
             "infer_muse_ember_file",
+            "load_file_analysis_cache",
+            "publish_file_analysis",
+            "file_analysis_usage",
+            "file_analysis_cache_candidates",
             "cancel_muse_ember_inference",
         ]),
     ))

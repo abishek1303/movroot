@@ -139,8 +139,8 @@ pub fn validate(body: &str) -> Result<String, Failure> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Reply {
-    http_status: u16,
-    body: String,
+    pub(crate) http_status: u16,
+    pub(crate) body: String,
 }
 
 fn network_error(error: reqwest::Error) -> Failure {

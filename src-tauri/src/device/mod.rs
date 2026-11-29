@@ -1,4 +1,5 @@
 use serde::Serialize;
+use std::collections::{HashMap, HashSet};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -11,12 +12,21 @@ mod preview;
 mod read;
 pub use read::ReadMode;
 pub const MAX_READ_BYTES: usize = read::MAX_BYTES;
-pub use discovery::Discovery;
 use discovery::Resource;
+pub use discovery::{Discovery, ListingPage};
 #[cfg(target_os = "macos")]
 use macos::Identity;
+#[cfg(target_os = "macos")]
+use macos::catalog_keys;
 #[cfg(windows)]
 use windows::Identity;
+#[cfg(windows)]
+use windows::catalog_keys;
+#[cfg(not(any(target_os = "macos", windows)))]
+fn catalog_keys(_: Identity) -> (Vec<u8>, Vec<u8>) {
+    (Vec::new(), Vec::new())
+}
+
 #[cfg(not(any(target_os = "macos", windows)))]
 type Identity = ();
 use uuid::Uuid;
@@ -35,6 +45,9 @@ struct Root;
 
 #[cfg(not(any(target_os = "macos", windows)))]
 impl Root {
+    fn persistent_key(&self) -> Result<Vec<u8>, DeviceError> {
+        Err(DeviceError::UnsupportedResource)
+    }
     fn open(_: &std::path::Path) -> Result<Self, DeviceError> {
         Err(DeviceError::UnsupportedResource)
     }
@@ -88,9 +101,18 @@ pub enum Selection {
 struct Grant {
     scope: Scope,
     root: Arc<Root>,
-    resources: Vec<Resource>,
+    resources: HashMap<Uuid, Resource>,
+    listing: Option<(Uuid, Vec<discovery::FileMetadata>)>,
+    workspace: Option<String>,
+    catalog_cancelled: Arc<AtomicBool>,
     last_request: u32,
     cancelled_next: bool,
+}
+
+impl Drop for Grant {
+    fn drop(&mut self) {
+        self.catalog_cancelled.store(true, Ordering::Release);
+    }
 }
 
 #[derive(Clone)]
@@ -142,6 +164,33 @@ struct Session {
 #[derive(Default)]
 pub struct DeviceState(Mutex<Session>);
 
+pub(crate) struct CatalogResource {
+    pub workspace: String,
+    pub object: Vec<u8>,
+    pub stamp: Vec<u8>,
+    root: Arc<Root>,
+    resource: Resource,
+    pub cancelled: Arc<AtomicBool>,
+}
+
+impl CatalogResource {
+    pub(crate) fn digest_budget(&self) -> u64 {
+        self.resource
+            .size
+            .unwrap_or(MAX_READ_BYTES as u64)
+            .min(MAX_READ_BYTES as u64)
+    }
+
+    pub(crate) fn digest(&self) -> Result<[u8; 32], DeviceError> {
+        read::content_digest(
+            &self.root,
+            &self.resource,
+            &self.cancelled,
+            std::time::Instant::now(),
+        )
+    }
+}
+
 impl DeviceState {
     fn cancel_active(session: &Session) {
         if let Some(operation) = &session.operation {
@@ -149,13 +198,14 @@ impl DeviceState {
         }
     }
 
-    pub fn page_loading(&self) {
+    pub fn page_loading(&self) -> Option<Uuid> {
         let mut session = self.0.lock().unwrap();
         session.ready = false;
-        session.analysis = None;
+        let plan = session.analysis.take().map(|plan| plan.id());
         session.accept_picker = false;
         Self::cancel_active(&session);
         session.active = None;
+        plan
     }
 
     pub fn page_ready(&self) {
@@ -219,7 +269,10 @@ impl DeviceState {
                 session.active = Some(Grant {
                     scope: scope.clone(),
                     root: Arc::new(root),
-                    resources: Vec::new(),
+                    resources: HashMap::new(),
+                    listing: None,
+                    workspace: None,
+                    catalog_cancelled: Arc::new(AtomicBool::new(false)),
                     last_request: 0,
                     cancelled_next: false,
                 });
@@ -299,8 +352,7 @@ impl DeviceState {
                 let id = parse_scope(file)?;
                 grant
                     .resources
-                    .iter()
-                    .find(|item| item.id == id)
+                    .get(&id)
                     .cloned()
                     .ok_or(DeviceError::UnknownFile)
             })
@@ -319,26 +371,167 @@ impl DeviceState {
         }))
     }
 
+    #[cfg(test)]
     pub fn run_discovery(&self, work: Work) -> Result<Discovery, DeviceError> {
+        self.discover_and_reconcile(work, None)
+    }
+
+    pub fn discover_and_reconcile(
+        &self,
+        work: Work,
+        persistence: Option<&Result<crate::persistence::Store, crate::persistence::Error>>,
+    ) -> Result<Discovery, DeviceError> {
         let scanned =
             std::panic::catch_unwind(|| discovery::scan(&work.root, &work.operation.cancelled))
                 .unwrap_or(Err(DeviceError::Unavailable));
+        let label = {
+            let mut session = self.0.lock().unwrap();
+            let label = session
+                .active
+                .as_ref()
+                .filter(|grant| grant.scope.scope_id == work.operation.scope)
+                .filter(|_| !work.operation.cancelled.load(Ordering::Acquire))
+                .map(|grant| grant.scope.label.clone());
+            if label.is_none() || scanned.is_err() {
+                session.operation = None;
+            }
+            label
+        };
+        let Some(label) = label else {
+            return Ok(Discovery::cancelled());
+        };
+        let (mut result, resources) = scanned?;
+        let mut workspace = None;
+        if let Some(persistence) = persistence {
+            let reconciled = match (persistence, work.root.persistent_key()) {
+                (Ok(store), Ok(key)) => result
+                    .catalog_scan(key, label, &resources)
+                    .map(|scan| {
+                        workspace = tauri::async_runtime::block_on(store.reconcile(scan)).ok();
+                        workspace.is_some()
+                    })
+                    .unwrap_or(true),
+                _ => false,
+            };
+            if !reconciled {
+                result.persistence = Some("unavailable");
+            }
+        }
         let mut session = self.0.lock().unwrap();
         session.operation = None;
         let Some(grant) = session
             .active
             .as_mut()
             .filter(|grant| grant.scope.scope_id == work.operation.scope)
+            .filter(|_| !work.operation.cancelled.load(Ordering::Acquire))
         else {
             return Ok(Discovery::cancelled());
         };
-        if work.operation.cancelled.load(Ordering::Acquire) {
-            return Ok(Discovery::cancelled());
+        let generation = Uuid::new_v4();
+        let mut files = std::mem::take(&mut result.files);
+        if files.len() > discovery::PAGE_SIZE {
+            result.generation = Some(generation);
+            result.next_offset = Some(discovery::PAGE_SIZE);
         }
-        let (result, resources) = scanned?;
-        grant.resources = resources;
+        result.files = files[..files.len().min(discovery::PAGE_SIZE)].to_vec();
+        files.shrink_to_fit();
+        grant.catalog_cancelled.store(true, Ordering::Release);
+        grant.catalog_cancelled = Arc::new(AtomicBool::new(false));
+        grant.listing = Some((generation, files));
+        grant.workspace = workspace;
+        grant.resources = resources
+            .into_iter()
+            .map(|resource| (resource.id, resource))
+            .collect();
         session.analysis = None;
         Ok(result)
+    }
+
+    pub(crate) fn catalog_workspace(&self, scope: &str) -> Result<String, DeviceError> {
+        let scope = parse_scope(scope)?;
+        self.0
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .filter(|grant| grant.scope.scope_id == scope)
+            .and_then(|grant| grant.workspace.clone())
+            .ok_or(DeviceError::ScopeInactive)
+    }
+
+    pub(crate) fn cached_listing_ids(
+        &self,
+        scope: &str,
+        workspace: &str,
+        keys: &HashSet<Vec<u8>>,
+    ) -> Result<Vec<Uuid>, DeviceError> {
+        let scope = parse_scope(scope)?;
+        let state = self.0.lock().unwrap();
+        let grant = state
+            .active
+            .as_ref()
+            .filter(|grant| {
+                grant.scope.scope_id == scope && grant.workspace.as_deref() == Some(workspace)
+            })
+            .ok_or(DeviceError::ScopeInactive)?;
+        Ok(grant
+            .resources
+            .values()
+            .filter_map(|resource| {
+                let (object, _) = catalog_keys(resource.identity);
+                keys.contains(&object).then_some(resource.id)
+            })
+            .collect())
+    }
+
+    pub(crate) fn catalog_resource(
+        &self,
+        scope: &str,
+        file: Uuid,
+    ) -> Result<CatalogResource, DeviceError> {
+        let scope = parse_scope(scope)?;
+        let session = self.0.lock().unwrap();
+        let grant = session
+            .active
+            .as_ref()
+            .filter(|grant| grant.scope.scope_id == scope)
+            .ok_or(DeviceError::ScopeInactive)?;
+        let workspace = grant.workspace.clone().ok_or(DeviceError::Unavailable)?;
+        let resource = grant
+            .resources
+            .get(&file)
+            .ok_or(DeviceError::UnknownFile)?
+            .clone();
+        let (object, stamp) = catalog_keys(resource.identity);
+        Ok(CatalogResource {
+            workspace,
+            object,
+            stamp,
+            root: grant.root.clone(),
+            resource,
+            cancelled: grant.catalog_cancelled.clone(),
+        })
+    }
+
+    pub fn listing_page(
+        &self,
+        scope_id: &str,
+        generation: Uuid,
+        offset: usize,
+    ) -> Result<ListingPage, DeviceError> {
+        let scope = parse_scope(scope_id)?;
+        let session = self.0.lock().unwrap();
+        let (_, files) = session
+            .active
+            .as_ref()
+            .filter(|grant| grant.scope.scope_id == scope)
+            .and_then(|grant| grant.listing.as_ref())
+            .filter(|(current, _)| *current == generation)
+            .ok_or(DeviceError::ScopeInactive)?;
+        if offset == 0 || offset >= files.len() || offset % discovery::PAGE_SIZE != 0 {
+            return Err(DeviceError::InvalidRequest);
+        }
+        Ok(ListingPage::new(files, offset))
     }
 
     pub fn run_read(
@@ -497,7 +690,7 @@ mod tests {
             state.discover(&key, 3),
             Err(DeviceError::InvalidRequest)
         ));
-        for index in 0..500 {
+        for index in 0..discovery::MAX_FILES {
             std::fs::write(path.join(format!("fixture-{index}.txt")), b"x").unwrap();
         }
         let result = state.discover(&key, 4).unwrap();
@@ -505,7 +698,21 @@ mod tests {
         let result = serde_json::to_value(result).unwrap();
         assert_eq!(result["status"], "truncated");
         let files = result["files"].as_array().unwrap();
-        assert_eq!(files.len(), 500);
+        assert_eq!(files.len(), discovery::PAGE_SIZE);
+        let generation = Uuid::parse_str(result["generation"].as_str().unwrap()).unwrap();
+        let mut next = Some(discovery::PAGE_SIZE);
+        let mut count = files.len();
+        while let Some(offset) = next {
+            let page = state.listing_page(&key, generation, offset).unwrap();
+            next = page.next_offset;
+            let payload = serde_json::to_vec(&page).unwrap();
+            assert!(payload.len() <= 512 * 1024);
+            count += serde_json::from_slice::<serde_json::Value>(&payload).unwrap()["files"]
+                .as_array()
+                .unwrap()
+                .len();
+        }
+        assert_eq!(count, discovery::MAX_FILES);
         assert!(files.iter().all(|file| file["fileId"] != previous));
         state.clear(&key).unwrap();
         assert!(matches!(

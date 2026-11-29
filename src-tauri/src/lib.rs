@@ -1,6 +1,8 @@
+mod analysis;
 mod commands;
 mod device;
 mod inference;
+mod persistence;
 
 use tauri::{
     Manager, WebviewWindowBuilder,
@@ -16,15 +18,36 @@ fn allows_navigation(url: &Url, allowed_origin: &Url) -> bool {
         && url.password().is_none()
 }
 
+fn revoke_page(app: &tauri::AppHandle) {
+    app.state::<inference::State>().page_loading();
+    if let Some(plan) = app.state::<device::DeviceState>().page_loading() {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Ok(store) = app
+                .state::<Result<persistence::Store, persistence::Error>>()
+                .inner()
+            {
+                let _ = store
+                    .close_run(plan, persistence::runs::RunEnd::Interrupted)
+                    .await;
+            }
+        });
+    }
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(device::DeviceState::default())
+        .manage(commands::file_analysis::CacheGate(
+            tokio::sync::Semaphore::new(2),
+        ))
         .manage(inference::State::default())
         .invoke_handler(tauri::generate_handler![
             commands::device::select_device_scope,
             commands::device::clear_device_scope,
             commands::device::discover_device_files,
+            commands::device::read_device_listing_page,
             commands::device::cancel_device_operation,
             commands::device::read_device_file,
             commands::inference::muse_ember_key_status,
@@ -35,10 +58,22 @@ pub fn run() {
             commands::file_analysis::approve_file_analysis,
             commands::file_analysis::discard_file_analysis,
             commands::file_analysis::infer_muse_ember_file,
+            commands::file_analysis::load_file_analysis_cache,
+            commands::file_analysis::publish_file_analysis,
+            commands::file_analysis::file_analysis_usage,
+            commands::file_analysis::file_analysis_cache_candidates,
             commands::inference::cancel_muse_ember_inference
         ])
         .setup(|app| {
             app.manage(inference::transport::client()?);
+            app.manage(
+                app.path()
+                    .app_local_data_dir()
+                    .ok()
+                    .map_or(Err(persistence::Error::Location), |directory| {
+                        persistence::Store::start(&directory.join("persistence"))
+                    }),
+            );
             let config = app.config();
             let window = &config.app.windows[0];
             let origin = if cfg!(dev) {
@@ -53,10 +88,7 @@ pub fn run() {
                 .on_navigation(move |url| {
                     let allowed = allows_navigation(url, &origin);
                     if allowed {
-                        navigation_owner.state::<inference::State>().page_loading();
-                        navigation_owner
-                            .state::<device::DeviceState>()
-                            .page_loading();
+                        revoke_page(&navigation_owner);
                     }
                     allowed
                 })
@@ -64,8 +96,7 @@ pub fn run() {
                     let state = window.state::<device::DeviceState>();
                     match payload.event() {
                         PageLoadEvent::Started => {
-                            state.page_loading();
-                            window.state::<inference::State>().page_loading();
+                            revoke_page(window.app_handle());
                         }
                         PageLoadEvent::Finished => {
                             state.page_ready();

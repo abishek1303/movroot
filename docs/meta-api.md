@@ -129,3 +129,9 @@ Original images are limited to 2 MiB. PDFs are limited to 256 KiB and a supporte
 ### Provider panel connection health
 
 The provider panel uses the existing native credential status and diagnostic session. The refresh icon first checks the effective credential locally. A live check requires explicit confirmation because it sends the built-in text example and can consume one dispatch and API credits. A successful response marks the last check healthy. Saving or removing a key clears that result. The eye icon toggles only the new or replacement key currently being typed. The vault and development environment never return stored secrets to the renderer.
+
+## M3.2 file-analysis accounting and reuse
+
+Rust commits a file-analysis reserve before entering transport. The reservation transaction combines current-process reconciled estimates with outstanding file-analysis reserves across all launches. A failed request can still reconcile valid usage when Meta returns it. A request that may have been sent and has no usable usage retains its allowance. The shared pricing fixture retains the dated estimate rules and the synthetic diagnostic keeps its separate usage controls.
+
+For a bounded successful provider response, Rust extracts the semantic object and stages it in the same transaction as usage reconciliation. The TypeScript adapter validates the exact staged object with Zod and sends a receipt and verdict. Publication verifies the current scoped resource and source digest. An interrupted session can return a staged result to Zod after the user reopens the matching folder. Compatible published results can be reused without external submission or credentials. Deployment of a new model, wire schema, or semantic/preparation pipeline revision invalidates reuse for that profile. Neither the application database nor its migrations handle API credentials.

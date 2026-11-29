@@ -5,6 +5,7 @@ use super::{
     read,
 };
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::{
     path::Path,
     sync::Arc,
@@ -48,9 +49,18 @@ enum Outcome {
     },
 }
 
+type LedgerFile = (Uuid, Vec<u8>, Vec<u8>, [u8; 32], &'static str);
+
+pub(crate) struct LedgerInputs {
+    pub workspace: String,
+    pub files: Vec<LedgerFile>,
+    pub image_mode: ImageMode,
+}
+
 struct Item {
     resource: Resource,
     prepared: Prepared,
+    source_digest: [u8; 32],
 }
 pub(super) struct Plan {
     id: Uuid,
@@ -58,9 +68,12 @@ pub(super) struct Plan {
     scope: Uuid,
     expires: Instant,
     approval: Approval,
+    image_mode: ImageMode,
+    ledger: Vec<(Uuid, Uuid)>,
     items: Vec<Item>,
     submission: Submission,
     cancel: Arc<Notify>,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Submission {
@@ -80,22 +93,45 @@ enum Approval {
     Approved,
 }
 
+impl Plan {
+    pub(super) fn id(&self) -> Uuid {
+        self.id
+    }
+}
+
 impl Drop for Plan {
     fn drop(&mut self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
         self.cancel.notify_one();
     }
 }
 
 pub struct Claimed {
     pub prepared: Prepared,
+    source_digest: [u8; 32],
     pub cancel: Arc<Notify>,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
     root: Arc<Root>,
     resource: Resource,
 }
 
 impl Claimed {
-    pub fn verify(&self) -> Result<(), DeviceError> {
+    pub(crate) fn verify_identity(&self) -> Result<(), DeviceError> {
+        if self.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(DeviceError::Cancelled);
+        }
         self.root.open_file(&self.resource).map(|_| ())
+    }
+
+    pub fn verify(&self) -> Result<(), DeviceError> {
+        read::verify_digest(
+            &self.root,
+            &self.resource,
+            &self.source_digest,
+            &self.cancelled,
+            Instant::now(),
+        )
     }
 }
 
@@ -126,13 +162,7 @@ impl DeviceState {
                 .filter(|grant| grant.scope.scope_id == work.operation.scope)
                 .map(|grant| {
                     ids.iter()
-                        .map(|id| {
-                            grant
-                                .resources
-                                .iter()
-                                .find(|resource| resource.id == *id)
-                                .cloned()
-                        })
+                        .map(|id| grant.resources.get(id).cloned())
                         .collect::<Vec<_>>()
                 })
         };
@@ -174,6 +204,7 @@ impl DeviceState {
                     start,
                 )
                 .and_then(|bytes| {
+                    let digest = Sha256::digest(&bytes).into();
                     preparation::prepare(
                         bytes,
                         &extension.to_ascii_lowercase(),
@@ -181,13 +212,18 @@ impl DeviceState {
                         &work.operation.cancelled,
                         start,
                     )
+                    .map(|prepared| (prepared, digest))
                 }) {
-                    Ok(prepared) => {
+                    Ok((prepared, source_digest)) => {
                         let outcome = Outcome::Ready {
                             format: prepared.format,
                             coverage: prepared.coverage,
                         };
-                        items.push(Item { resource, prepared });
+                        items.push(Item {
+                            resource,
+                            prepared,
+                            source_digest,
+                        });
                         outcome
                     }
                     Err(error) => Outcome::Excluded { error },
@@ -237,15 +273,104 @@ impl DeviceState {
                 scope: work.operation.scope,
                 expires: Instant::now() + REVIEW_TIME,
                 approval: Approval::Pending,
+                image_mode,
+                ledger: Vec::new(),
                 items,
                 submission,
                 cancel: Arc::new(Notify::new()),
+                cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             });
         }
         Ok(Manifest {
             plan_id: id,
             items: entries,
         })
+    }
+
+    pub(crate) fn ledger_inputs(
+        &self,
+        id: Uuid,
+        session: Uuid,
+    ) -> Result<LedgerInputs, DeviceError> {
+        let state = self.0.lock().unwrap();
+        let grant = state.active.as_ref().ok_or(DeviceError::ScopeInactive)?;
+        let workspace = grant.workspace.clone().ok_or(DeviceError::Unavailable)?;
+        let plan = state
+            .analysis
+            .as_ref()
+            .filter(|plan| authorized(plan, id, session, grant.scope.scope_id))
+            .ok_or(DeviceError::PermissionDenied)?;
+        let files = plan
+            .items
+            .iter()
+            .map(|item| {
+                let (object, stamp) = super::catalog_keys(item.resource.identity);
+                let representation = match item.prepared.coverage {
+                    Coverage::Image { .. } => "preparedImage",
+                    Coverage::Original {
+                        dimensions: Some(_),
+                        ..
+                    } => "originalImage",
+                    _ => "standard",
+                };
+                (
+                    item.resource.id,
+                    object,
+                    stamp,
+                    item.source_digest,
+                    representation,
+                )
+            })
+            .collect();
+        Ok(LedgerInputs {
+            workspace,
+            files,
+            image_mode: plan.image_mode,
+        })
+    }
+
+    pub(crate) fn bind_ledger(&self, id: Uuid, session: Uuid, ledger: Vec<(Uuid, Uuid)>) -> bool {
+        let mut state = self.0.lock().unwrap();
+        let Some(scope) = state.active.as_ref().map(|grant| grant.scope.scope_id) else {
+            return false;
+        };
+        let Some(plan) = state
+            .analysis
+            .as_mut()
+            .filter(|plan| authorized(plan, id, session, scope))
+        else {
+            return false;
+        };
+        if !plan.ledger.is_empty() {
+            return false;
+        }
+        plan.ledger = ledger;
+        true
+    }
+
+    pub(crate) fn ledger_item(
+        &self,
+        id: Uuid,
+        session: Uuid,
+        file: Uuid,
+    ) -> Result<Uuid, DeviceError> {
+        let state = self.0.lock().unwrap();
+        let scope = state
+            .active
+            .as_ref()
+            .ok_or(DeviceError::ScopeInactive)?
+            .scope
+            .scope_id;
+        state
+            .analysis
+            .as_ref()
+            .filter(|plan| authorized(plan, id, session, scope))
+            .and_then(|plan| {
+                plan.ledger
+                    .iter()
+                    .find_map(|(key, value)| (*key == file).then_some(*value))
+            })
+            .ok_or(DeviceError::PermissionDenied)
     }
 
     pub fn open_review(&self, id: Uuid, session_id: Uuid) -> Result<Submission, DeviceError> {
@@ -304,7 +429,7 @@ impl DeviceState {
         Ok(accepted)
     }
 
-    pub fn discard_analysis(&self, id: Uuid, expired_only: bool) {
+    pub fn discard_analysis(&self, id: Uuid, expired_only: bool) -> bool {
         let mut state = self.0.lock().unwrap();
         if state
             .analysis
@@ -312,7 +437,9 @@ impl DeviceState {
             .is_some_and(|p| p.id == id && (!expired_only || p.expires <= Instant::now()))
         {
             state.analysis = None;
+            return true;
         }
+        false
     }
 
     pub fn claim_analysis(
@@ -338,9 +465,11 @@ impl DeviceState {
         let item = plan.items.remove(index);
         Ok(Claimed {
             prepared: item.prepared,
+            source_digest: item.source_digest,
             resource: item.resource,
             root,
             cancel: Arc::clone(&plan.cancel),
+            cancelled: Arc::clone(&plan.cancelled),
         })
     }
 

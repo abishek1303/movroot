@@ -1,0 +1,7 @@
+{
+  "selection": 5,
+  "reserve": 2912000,
+  "pdfReserve": 6000000,
+  "defaultBudget": 10000000,
+  "budgets": [5000000, 10000000, 20000000, 50000000]
+}

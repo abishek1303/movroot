@@ -80,3 +80,50 @@ test("accepts bounded binary IPC and rejects a JSON array fallback", async () =>
     error: "transportError",
   });
 });
+
+test("assembles only consecutive pages of the live listing", async () => {
+  const generation = "4c20fcb9-bd8e-4dd5-bacc-ae5801567157";
+  const file = (index: number) => ({
+    fileId: `file-${index}`,
+    displayName: `Example ${index}.txt`,
+  });
+  mockInvoke
+    .mockResolvedValueOnce({
+      status: "selected",
+      scope: { scopeId, label: "Synthetic", capabilities: ["discover"] },
+    })
+    .mockResolvedValueOnce({
+      status: "complete",
+      files: Array.from({ length: 256 }, (_, index) => file(index)),
+      examined: 257,
+      unavailable: 0,
+      generation,
+      nextOffset: 256,
+    })
+    .mockResolvedValueOnce({ files: [file(256)] });
+  await tauriDevice.selectScope();
+  const result = await tauriDevice.discover(
+    scopeId,
+    new AbortController().signal,
+  );
+  expect(result.ok && result.value.files).toHaveLength(257);
+  expect(mockInvoke).toHaveBeenLastCalledWith("read_device_listing_page", {
+    request: { scopeId, generation, offset: 256 },
+  });
+
+  mockInvoke.mockResolvedValueOnce({
+    status: "complete",
+    files: [file(0)],
+    examined: 1,
+    unavailable: 0,
+    generation,
+    nextOffset: 256,
+  });
+  expect(
+    await tauriDevice.discover(scopeId, new AbortController().signal),
+  ).toEqual({
+    ok: false,
+    error: "transportError",
+  });
+  expect(mockInvoke).toHaveBeenCalledTimes(4);
+});

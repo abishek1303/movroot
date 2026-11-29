@@ -6,6 +6,7 @@
     "allow-select-device-scope",
     "allow-clear-device-scope",
     "allow-discover-device-files",
+    "allow-read-device-listing-page",
     "allow-cancel-device-operation",
     "allow-read-device-file",
     "allow-muse-ember-key-status",
@@ -16,6 +17,10 @@
     "allow-approve-file-analysis",
     "allow-discard-file-analysis",
     "allow-infer-muse-ember-file",
+    "allow-load-file-analysis-cache",
+    "allow-publish-file-analysis",
+    "allow-file-analysis-usage",
+    "allow-file-analysis-cache-candidates",
     "allow-cancel-muse-ember-inference"
   ]
 }

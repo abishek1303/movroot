@@ -135,11 +135,13 @@ export function DiscoveryScreen({
       setListingVersion((value) => value + 1);
       setDiscoveredCount(result.value.files.length);
       setStatus(
-        result.value.status === "complete"
-          ? ""
-          : result.value.status === "partial"
-            ? "Some items could not be listed."
-            : "Only part of this folder could be scanned.",
+        result.value.persistence === "unavailable"
+          ? "Local persistence is unavailable."
+          : result.value.status === "complete"
+            ? ""
+            : result.value.status === "partial"
+              ? "Some items could not be listed."
+              : "Only part of this folder could be scanned.",
       );
     }
   }

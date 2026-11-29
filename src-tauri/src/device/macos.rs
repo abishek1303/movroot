@@ -1,6 +1,6 @@
 use super::DeviceError;
 use rustix::{
-    fd::OwnedFd,
+    fd::{AsRawFd, OwnedFd},
     fs::{self, Mode, OFlags},
     io::Errno,
 };
@@ -70,7 +70,7 @@ impl Root {
     }
 }
 
-pub(super) type Identity = (u64, u64, i64, i64, i64);
+pub(super) type Identity = (u64, u64, i64, i64, i64, i64, i64, i64, i64);
 
 fn identity(stat: &fs::Stat) -> Identity {
     (
@@ -79,6 +79,10 @@ fn identity(stat: &fs::Stat) -> Identity {
         stat.st_ctime as i64,
         stat.st_ctime_nsec as i64,
         stat.st_size,
+        stat.st_mtime as i64,
+        stat.st_mtime_nsec as i64,
+        stat.st_birthtime as i64,
+        stat.st_birthtime_nsec as i64,
     )
 }
 
@@ -225,6 +229,8 @@ mod tests {
         let filename = "résumé.txt";
         std::fs::write(base.join(filename), b"first").unwrap();
         let root = Root::open(&base).unwrap();
+        let key = root.persistent_key().unwrap();
+        assert_eq!(key, Root::open(&base).unwrap().persistent_key().unwrap());
         let before = fs::statat(&root._fd, filename, fs::AtFlags::SYMLINK_NOFOLLOW).unwrap();
         let mut entries = fs::Dir::read_from(&root._fd).unwrap();
         assert!(entries.any(|entry| entry.unwrap().file_name().to_bytes() == filename.as_bytes()));
@@ -251,4 +257,53 @@ mod tests {
         ));
         std::fs::remove_dir_all(base).unwrap();
     }
+}
+
+impl Root {
+    pub(super) fn persistent_key(&self) -> Result<Vec<u8>, DeviceError> {
+        let info = fs::fstat(&self._fd).map_err(io_error)?;
+        let mut request = libc::attrlist {
+            bitmapcount: 5,
+            reserved: 0,
+            commonattr: 0,
+            volattr: libc::ATTR_VOL_INFO | libc::ATTR_VOL_UUID,
+            dirattr: 0,
+            fileattr: 0,
+            forkattr: 0,
+        };
+        let mut response = [0_u32; 5];
+        // The pinned descriptor and fixed-size attribute buffers remain live for the call.
+        let result = unsafe {
+            libc::fgetattrlist(
+                self._fd.as_raw_fd(),
+                (&mut request as *mut libc::attrlist).cast(),
+                response.as_mut_ptr().cast(),
+                std::mem::size_of_val(&response),
+                0,
+            )
+        };
+        if result != 0 || response[0] != 20 || response[1..].iter().all(|part| *part == 0) {
+            return Err(DeviceError::Unavailable);
+        }
+        let mut key = vec![1];
+        key.extend(response[1..].iter().flat_map(|word| word.to_ne_bytes()));
+        key.extend(info.st_ino.to_le_bytes());
+        key.extend(info.st_birthtime.to_le_bytes());
+        key.extend(info.st_birthtime_nsec.to_le_bytes());
+        Ok(key)
+    }
+}
+pub(super) fn catalog_keys(identity: Identity) -> (Vec<u8>, Vec<u8>) {
+    let (_, inode, change, change_ns, size, modified, modified_ns, birth, birth_ns) = identity;
+    let mut object = vec![1];
+    object.extend(inode.to_le_bytes());
+    object.extend(birth.to_le_bytes());
+    object.extend(birth_ns.to_le_bytes());
+    let mut stamp = vec![1];
+    stamp.extend(
+        [change, change_ns, size, modified, modified_ns]
+            .iter()
+            .flat_map(|v| v.to_le_bytes()),
+    );
+    (object, stamp)
 }

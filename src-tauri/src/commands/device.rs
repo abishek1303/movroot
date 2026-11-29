@@ -73,9 +73,14 @@ pub async fn discover_device_files(
     else {
         return Ok(crate::device::Discovery::cancelled());
     };
-    tauri::async_runtime::spawn_blocking(move || window.state::<DeviceState>().run_discovery(work))
-        .await
-        .map_err(|_| DeviceError::Unavailable)?
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = window.state::<Result<crate::persistence::Store, crate::persistence::Error>>();
+        window
+            .state::<DeviceState>()
+            .discover_and_reconcile(work, Some(&store))
+    })
+    .await
+    .map_err(|_| DeviceError::Unavailable)?
 }
 
 #[tauri::command]
@@ -128,4 +133,27 @@ pub async fn read_device_file(
     })
     .await
     .map_err(|_| DeviceError::Unavailable)?
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ListingRequest {
+    scope_id: String,
+    generation: uuid::Uuid,
+    offset: usize,
+}
+
+#[tauri::command]
+pub fn read_device_listing_page(
+    window: WebviewWindow,
+    request: ListingRequest,
+) -> Result<crate::device::ListingPage, DeviceError> {
+    if window.label() != "main" {
+        return Err(DeviceError::PermissionDenied);
+    }
+    window.state::<DeviceState>().listing_page(
+        &request.scope_id,
+        request.generation,
+        request.offset,
+    )
 }

@@ -1,3 +1,4 @@
+import { tauriFileAnalysisPersistence } from "../infrastructure/persistence/tauri-file-analysis-persistence";
 import { useInterfaceMotion } from "../components/motion/useInterfaceMotion";
 import { AppearanceSegments } from "./AppearanceSegments";
 import { gsap, useGSAP } from "../components/motion/engine";
@@ -15,7 +16,10 @@ import { tauriDevice } from "../infrastructure/device/tauri-device";
 import type { Appearance } from "./appearance";
 
 const muse = createMuseConnection();
-const fileAnalysis = createFileAnalysis(createMuseFileAnalysis(muse));
+const fileAnalysis = createFileAnalysis(
+  createMuseFileAnalysis(muse),
+  tauriFileAnalysisPersistence,
+);
 const provider = createMuseEmber(muse.send);
 
 export function App() {

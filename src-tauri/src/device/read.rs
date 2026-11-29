@@ -1,5 +1,6 @@
 use super::{DeviceError, Root, discovery::Resource};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::{
     io::Read,
     sync::atomic::{AtomicBool, Ordering},
@@ -43,6 +44,47 @@ pub(super) fn read(
     Ok(bytes)
 }
 
+pub(super) fn verify_digest(
+    root: &Root,
+    resource: &Resource,
+    expected: &[u8; 32],
+    cancel: &AtomicBool,
+    started: Instant,
+) -> Result<(), DeviceError> {
+    let actual = content_digest(root, resource, cancel, started)?;
+    if &actual != expected {
+        return Err(DeviceError::ResourceChanged);
+    }
+    Ok(())
+}
+
+pub(super) fn content_digest(
+    root: &Root,
+    resource: &Resource,
+    cancel: &AtomicBool,
+    started: Instant,
+) -> Result<[u8; 32], DeviceError> {
+    check(cancel, started)?;
+    let (mut file, length) = root.open_file(resource)?;
+    if length > MAX_BYTES as u64 {
+        return Err(DeviceError::LimitExceeded);
+    }
+    let mut hash = Sha256::new();
+    let mut bytes = 0;
+    read_chunks(&mut file, MAX_BYTES, cancel, started, |chunk| {
+        hash.update(chunk);
+        bytes += chunk.len();
+        Ok(())
+    })?;
+    root.verify_file(&file, resource)?;
+    root.open_file(resource)?;
+    check(cancel, started)?;
+    if bytes as u64 != length {
+        return Err(DeviceError::ResourceChanged);
+    }
+    Ok(hash.finalize().into())
+}
+
 fn read_bounded(
     file: &mut impl Read,
     max_bytes: usize,
@@ -50,31 +92,45 @@ fn read_bounded(
     started: Instant,
 ) -> Result<Vec<u8>, DeviceError> {
     let mut bytes = Vec::new();
-    let mut chunk = [0; 32 * 1024];
-    loop {
-        check(cancel, started)?;
-        let limit = chunk.len().min(max_bytes - bytes.len() + 1);
-        let count = match file.read(&mut chunk[..limit]) {
-            Ok(0) => break,
-            Ok(count) => count,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return Err(DeviceError::Unavailable),
-        };
-        if count > max_bytes - bytes.len() {
-            return Err(DeviceError::LimitExceeded);
-        }
-        // Allocate only the admitted bytes.
-        if bytes.capacity() - bytes.len() < count {
+    read_chunks(file, max_bytes, cancel, started, |chunk| {
+        if bytes.capacity() - bytes.len() < chunk.len() {
             let next = (bytes.capacity() * 2)
-                .max(bytes.len() + count)
+                .max(bytes.len() + chunk.len())
                 .min(max_bytes);
             bytes
                 .try_reserve_exact(next - bytes.len())
                 .map_err(|_| DeviceError::LimitExceeded)?;
         }
-        bytes.extend_from_slice(&chunk[..count]);
-    }
+        bytes.extend_from_slice(chunk);
+        Ok(())
+    })?;
     Ok(bytes)
+}
+
+fn read_chunks(
+    file: &mut impl Read,
+    max_bytes: usize,
+    cancel: &AtomicBool,
+    started: Instant,
+    mut consume: impl FnMut(&[u8]) -> Result<(), DeviceError>,
+) -> Result<(), DeviceError> {
+    let mut total = 0;
+    let mut chunk = [0; 32 * 1024];
+    loop {
+        check(cancel, started)?;
+        let limit = chunk.len().min(max_bytes - total + 1);
+        let count = match file.read(&mut chunk[..limit]) {
+            Ok(0) => return Ok(()),
+            Ok(count) => count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(DeviceError::Unavailable),
+        };
+        if count > max_bytes - total {
+            return Err(DeviceError::LimitExceeded);
+        }
+        total += count;
+        consume(&chunk[..count])?;
+    }
 }
 
 #[cfg(test)]

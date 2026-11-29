@@ -1,0 +1,9 @@
+{
+  "model": "muse-ember-1.0",
+  "source": "https://dev.meta.ai/docs/pricing-rate-limits#muse-ember-pricing",
+  "checkedOn": "2026-11-24",
+  "currency": "USD",
+  "longContextAbove": 200000,
+  "standard": { "cached": 4, "input": 100, "output": 500 },
+  "long": { "cached": 12, "input": 300, "output": 1500 }
+}

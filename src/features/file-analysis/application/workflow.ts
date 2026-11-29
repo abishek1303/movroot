@@ -1,3 +1,5 @@
+import policy from "../../../../fixtures/file-analysis-policy.json";
+import { emptyTotals, type FileAnalysisRepository } from "./persistence";
 import type {
   DeviceError,
   FileId,
@@ -14,12 +16,7 @@ import type {
   SemanticFileAnalysis,
 } from "./contracts";
 
-export const fileAnalysisPolicy = {
-  selection: 5,
-  reserve: 2_912_000,
-  pdfReserve: 6_000_000,
-  defaultBudget: 10_000_000,
-};
+export const fileAnalysisPolicy = policy;
 
 export type Attempt = {
   dispatch: "local" | "dispatched" | "ambiguous";
@@ -33,8 +30,8 @@ export interface FileAnalysisPort {
     signal: AbortSignal,
     imageMode?: ImageMode,
   ): Promise<{ manifest: Manifest } | { error: DeviceError }>;
-  approve(plan: string): Promise<boolean>;
-  discard(plan: string): Promise<void>;
+  approve(plan: string, budget?: number): Promise<boolean>;
+  discard(plan: string, cancelled?: boolean): Promise<void>;
   infer(plan: string, file: FileId, signal: AbortSignal): Promise<Attempt>;
 }
 
@@ -42,23 +39,19 @@ export type FileProgress =
   | { state: "queued" | "analyzing" | "skipped" | "cancelled" }
   | { state: "finished"; attempt: Attempt };
 
-export function createFileAnalysis(port: FileAnalysisPort) {
-  let totals = {
-    input: 0,
-    output: 0,
-    cached: 0,
-    reasoning: 0,
-    estimated: 0,
-    reserved: 0,
-    inFlight: 0,
-    unresolved: 0,
-    ambiguous: 0,
-    upperEstimate: false,
-  };
+export function createFileAnalysis(
+  port: FileAnalysisPort,
+  repository?: FileAnalysisRepository,
+) {
+  let totals = emptyTotals;
   let active = false;
   return {
     port,
+    repository,
     usage: () => totals,
+    async refreshUsage() {
+      if (repository) totals = await repository.loadUsage();
+    },
     async run(
       plan: string,
       items: Ready[],
@@ -70,10 +63,11 @@ export function createFileAnalysis(port: FileAnalysisPort) {
       active = true;
       let stop = "";
       const discard = () => {
-        void port.discard(plan);
+        void port.discard(plan, true);
       };
       signal.addEventListener("abort", discard, { once: true });
       try {
+        if (repository) totals = await repository.loadUsage();
         for (const item of items) {
           if (signal.aborted || stop) {
             update(item.fileId, {
@@ -85,7 +79,10 @@ export function createFileAnalysis(port: FileAnalysisPort) {
             item.format === "pdf"
               ? fileAnalysisPolicy.pdfReserve
               : fileAnalysisPolicy.reserve;
-          if (totals.estimated + totals.reserved + reserve > budget) {
+          if (
+            totals.estimated + totals.reserved + totals.inFlight + reserve >
+            budget
+          ) {
             stop =
               totals.estimated >= budget
                 ? "Reported estimated spending reached the session budget."
@@ -115,10 +112,11 @@ export function createFileAnalysis(port: FileAnalysisPort) {
               Number(unresolved && attempt.dispatch === "ambiguous"),
             upperEstimate: totals.upperEstimate || Boolean(cost?.upperEstimate),
           };
+          if (repository) totals = await repository.loadUsage();
           update(item.fileId, { state: "finished", attempt });
           if (
             "error" in attempt &&
-            /^(rateLimited|authentication|credential.*|invalidCredential|budgetExceeded|staleSession|accessDenied|busy)$/.test(
+            /^(rateLimited|authentication|credential.*|invalidCredential|budgetExceeded|staleSession|accessDenied|busy|persistenceUnavailable)$/.test(
               attempt.error.code,
             )
           ) {
@@ -133,7 +131,7 @@ export function createFileAnalysis(port: FileAnalysisPort) {
         active = false;
         totals = { ...totals, inFlight: 0 };
         signal.removeEventListener("abort", discard);
-        await port.discard(plan);
+        await port.discard(plan, signal.aborted);
       }
     },
   };

@@ -49,6 +49,8 @@
       const preparedSelections = [];
       const successfulReply = {
         dispatched: true,
+        receipt: "6431a661-adb4-4e93-ab7e-f39845c6ff01",
+        candidate: result,
         error: null,
         reply: {
           httpStatus: 200,
@@ -68,6 +70,20 @@
           }),
         },
       };
+      const ledger = {
+        input: 0,
+        output: 0,
+        cached: 0,
+        reasoning: 0,
+        estimated: 0,
+        reserved: 0,
+        inFlight: 0,
+        unresolved: 0,
+        ambiguous: 0,
+        upperEstimate: false,
+      };
+      let listedFiles = [];
+      const listingGeneration = "7843be3d-30b1-47c6-afbb-925aa87685c7";
       let allow = false;
       let credential = "environment";
       const hold = (name) =>
@@ -87,8 +103,26 @@
                   capabilities: ["discover", "read"],
                 },
               };
-            case "discover_device_files":
-              return hold("scan");
+            case "discover_device_files": {
+              const listing = await hold("scan");
+              listedFiles = listing.files;
+              return listedFiles.length > 256
+                ? {
+                    ...listing,
+                    files: listedFiles.slice(0, 256),
+                    generation: listingGeneration,
+                    nextOffset: 256,
+                  }
+                : listing;
+            }
+            case "read_device_listing_page": {
+              const offset = payload.request.offset;
+              const end = Math.min(offset + 256, listedFiles.length);
+              return {
+                files: listedFiles.slice(offset, end),
+                ...(end < listedFiles.length && { nextOffset: end }),
+              };
+            }
             case "muse_ember_key_status":
               return {
                 sessionId: "c7b199e7-e40b-4159-b13d-b10979ad60cf",
@@ -146,8 +180,32 @@
                   ],
                 }),
               };
-            case "infer_muse_ember_file":
-              return hold("infer");
+            case "file_analysis_usage":
+              return { ...ledger };
+            case "file_analysis_cache_candidates":
+              return [];
+            case "load_file_analysis_cache":
+              return { entries: [], examined: payload.request.fileIds.length };
+            case "publish_file_analysis":
+              return true;
+            case "infer_muse_ember_file": {
+              const outcome = await hold("infer");
+              if (outcome.dispatched) {
+                const usage =
+                  outcome.reply && JSON.parse(outcome.reply.body).usage;
+                if (usage) {
+                  ledger.input += usage.input_tokens;
+                  ledger.output += usage.output_tokens;
+                  ledger.estimated +=
+                    usage.input_tokens * 100 + usage.output_tokens * 500;
+                  ledger.upperEstimate = true;
+                } else {
+                  ledger.reserved += 2912000;
+                  ledger.unresolved++;
+                }
+              }
+              return outcome;
+            }
             default:
               throw new Error(command);
           }

@@ -77,6 +77,7 @@ export const failureCodeSchema = z.enum([
   "schemaMismatch",
   "unexpectedOutput",
   "transportError",
+  "persistenceUnavailable",
 ]);
 export const failureSchema = z.strictObject({
   code: failureCodeSchema,

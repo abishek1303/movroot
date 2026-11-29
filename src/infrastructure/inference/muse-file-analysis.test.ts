@@ -1,3 +1,4 @@
+import { tauriFileAnalysisPersistence } from "../persistence/tauri-file-analysis-persistence";
 import { expect, test, vi } from "vitest";
 import { z } from "zod";
 import config from "../../../fixtures/file-semantic-v1.json";
@@ -331,6 +332,25 @@ test("fake IPC authorizes the exact prepared plan and preserves usage accounting
         return true;
       case "discard_file_analysis":
         return undefined;
+      case "publish_file_analysis":
+        return true;
+      case "file_analysis_usage": {
+        const counted = mocked.mock.calls.some(
+          ([name]) => name === "publish_file_analysis",
+        );
+        return {
+          input: counted ? 200 : 0,
+          output: counted ? 40 : 0,
+          cached: 0,
+          reasoning: counted ? 10 : 0,
+          estimated: counted ? 40_000 : 0,
+          reserved: 0,
+          inFlight: 0,
+          unresolved: 0,
+          ambiguous: 0,
+          upperEstimate: counted,
+        };
+      }
       case "infer_muse_ember_file":
         expect(approved).toBe(true);
         expect(args).toEqual({
@@ -338,6 +358,8 @@ test("fake IPC authorizes the exact prepared plan and preserves usage accounting
         });
         return {
           dispatched: true,
+          receipt: planId,
+          candidate: receipt,
           error: null,
           reply: {
             httpStatus: 200,
@@ -368,7 +390,7 @@ test("fake IPC authorizes the exact prepared plan and preserves usage accounting
   const selection = await tauriDevice.selectScope();
   expect(selection.ok).toBe(true);
   const port = createMuseFileAnalysis(createMuseConnection());
-  const analysis = createFileAnalysis(port);
+  const analysis = createFileAnalysis(port, tauriFileAnalysisPersistence);
   const signal = new AbortController().signal;
   const prepared = await port.prepare(
     scopeIdSchema.parse(scopeId),

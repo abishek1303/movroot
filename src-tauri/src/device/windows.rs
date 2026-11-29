@@ -191,7 +191,7 @@ impl Root {
     }
 }
 
-pub(super) type Identity = ([u8; 16], i64, i64, i64);
+pub(super) type Identity = ([u8; 16], i64, i64, i64, i64);
 
 impl Root {
     pub(super) fn visit(
@@ -271,6 +271,7 @@ impl Root {
                                 record.ChangeTime,
                                 record.LastWriteTime,
                                 record.EndOfFile,
+                                record.CreationTime,
                             ),
                         }
                     };
@@ -348,6 +349,7 @@ impl Root {
                 basic.ChangeTime,
                 basic.LastWriteTime,
                 standard.EndOfFile,
+                basic.CreationTime,
             ) != resource.identity
         {
             return Err(DeviceError::ResourceChanged);
@@ -489,4 +491,30 @@ mod tests {
         std::fs::remove_dir_all(moved).unwrap();
         std::fs::remove_dir_all(path).unwrap();
     }
+}
+
+impl Root {
+    pub(super) fn persistent_key(&self) -> Result<Vec<u8>, DeviceError> {
+        let handle = self._handle.as_raw_handle();
+        let id: fs::FILE_ID_INFO = query(handle, fs::FileIdInfo)?;
+        let basic: fs::FILE_BASIC_INFO = query(handle, fs::FileBasicInfo)?;
+        let mut key = vec![2];
+        key.extend(id.VolumeSerialNumber.to_le_bytes());
+        key.extend(id.FileId.Identifier);
+        key.extend(basic.CreationTime.to_le_bytes());
+        Ok(key)
+    }
+}
+pub(super) fn catalog_keys(identity: Identity) -> (Vec<u8>, Vec<u8>) {
+    let (id, change, modified, size, birth) = identity;
+    let mut object = vec![2];
+    object.extend(id);
+    object.extend(birth.to_le_bytes());
+    let mut stamp = vec![2];
+    stamp.extend(
+        [change, modified, size]
+            .iter()
+            .flat_map(|v| v.to_le_bytes()),
+    );
+    (object, stamp)
 }

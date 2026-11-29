@@ -1,7 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import {
   deviceErrorSchema,
-  discoverySchema,
+  discoveryStartSchema,
+  listingPageSchema,
   fileIdSchema,
   scopeIdSchema,
   selectionSchema,
@@ -63,12 +64,30 @@ export const tauriDevice: DeviceAdapter = {
     };
     signal.addEventListener("abort", cancel, { once: true });
     try {
-      const response = discoverySchema.safeParse(
+      const response = discoveryStartSchema.parse(
         await invoke("discover_device_files", { request }),
       );
-      return response.success
-        ? { ok: true, value: response.data }
-        : { ok: false, error: "transportError" };
+      const { generation, nextOffset, ...listing } = response;
+      let next = nextOffset;
+      while (next !== undefined) {
+        if (signal.aborted) return { ok: false, error: "cancelled" };
+        if (!generation || next !== listing.files.length)
+          return { ok: false, error: "transportError" };
+        const page = listingPageSchema.parse(
+          await invoke("read_device_listing_page", {
+            request: { scopeId, generation, offset: next },
+          }),
+        );
+        if (
+          !page.files.length ||
+          listing.files.length + page.files.length > 10_000
+        )
+          return { ok: false, error: "transportError" };
+        listing.files.push(...page.files);
+        next = page.nextOffset;
+      }
+      if (signal.aborted) return { ok: false, error: "cancelled" };
+      return { ok: true, value: listing };
     } catch (error) {
       return { ok: false, error: normalizeError(error) };
     } finally {

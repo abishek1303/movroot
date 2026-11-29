@@ -7,9 +7,9 @@ use std::{
 };
 use uuid::Uuid;
 
-pub(super) const MAX_FILES: usize = 500;
-const MAX_EXAMINED: usize = 2_000;
-const MAX_RESPONSE: usize = 512 * 1024;
+pub(super) const MAX_FILES: usize = 10_000;
+const MAX_EXAMINED: usize = 40_000;
+pub(super) const PAGE_SIZE: usize = 256;
 
 pub(super) enum Entry {
     File {
@@ -21,9 +21,9 @@ pub(super) enum Entry {
     Unavailable,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct FileMetadata {
+pub struct FileMetadata {
     file_id: Uuid,
     display_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -45,9 +45,15 @@ pub enum ScanStatus {
 #[serde(rename_all = "camelCase")]
 pub struct Discovery {
     status: ScanStatus,
-    files: Vec<FileMetadata>,
+    pub(super) files: Vec<FileMetadata>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) generation: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) next_offset: Option<usize>,
     examined: usize,
     unavailable: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) persistence: Option<&'static str>,
 }
 
 #[derive(Clone)]
@@ -55,6 +61,7 @@ pub(super) struct Resource {
     pub id: Uuid,
     pub name: OsString,
     pub identity: super::Identity,
+    pub size: Option<u64>,
 }
 
 impl Discovery {
@@ -62,8 +69,11 @@ impl Discovery {
         Self {
             status: ScanStatus::Cancelled,
             files: Vec::new(),
+            generation: None,
+            next_offset: None,
             examined: 0,
             unavailable: 0,
+            persistence: None,
         }
     }
 }
@@ -76,15 +86,16 @@ pub(super) fn scan(
     let mut result = Discovery {
         status: ScanStatus::Complete,
         files: Vec::new(),
+        generation: None,
+        next_offset: None,
         examined: 0,
         unavailable: 0,
+        persistence: None,
     };
     let mut entries = Vec::new();
-    // Reserve space for the serialized envelope, counters and separators.
-    let mut remaining = MAX_RESPONSE - 4096;
 
     root.visit(
-        &mut || !cancelled.load(Ordering::Acquire) && started.elapsed() < Duration::from_secs(2),
+        &mut || !cancelled.load(Ordering::Acquire) && started.elapsed() < Duration::from_secs(10),
         &mut |entry| {
             if result.examined == MAX_EXAMINED {
                 result.status = ScanStatus::Truncated;
@@ -114,21 +125,13 @@ pub(super) fn scan(
                         extension,
                         size_bytes: size.filter(|size| *size <= 9_007_199_254_740_991),
                     };
-                    let cost = serde_json::to_vec(&metadata)
-                        .expect("serializable metadata")
-                        .len()
-                        + 1;
-                    if cost > remaining {
-                        result.status = ScanStatus::Truncated;
-                        return false;
-                    }
-                    remaining -= cost;
                     entries.push((
                         metadata,
                         Resource {
                             id: file_id,
                             name,
                             identity,
+                            size,
                         },
                     ));
                 }
@@ -142,7 +145,7 @@ pub(super) fn scan(
     if cancelled.load(Ordering::Acquire) {
         return Ok((Discovery::cancelled(), Vec::new()));
     }
-    if started.elapsed() >= Duration::from_secs(2) {
+    if started.elapsed() >= Duration::from_secs(10) {
         result.status = ScanStatus::Truncated;
     } else if matches!(result.status, ScanStatus::Complete) && result.unavailable != 0 {
         result.status = ScanStatus::Partial;
@@ -155,4 +158,83 @@ pub(super) fn scan(
     let (files, resources) = entries.into_iter().unzip();
     result.files = files;
     Ok((result, resources))
+}
+
+impl Discovery {
+    pub(super) fn catalog_scan(
+        &self,
+        root_key: Vec<u8>,
+        label: String,
+        resources: &[Resource],
+    ) -> Option<crate::persistence::catalog::Scan> {
+        use crate::persistence::catalog::{Observation, Scan};
+        let status = match self.status {
+            ScanStatus::Complete => "complete",
+            ScanStatus::Partial => "partial",
+            ScanStatus::Truncated => "truncated",
+            ScanStatus::Cancelled => return None,
+        };
+        let files = self
+            .files
+            .iter()
+            .zip(resources)
+            .map(|(file, resource)| {
+                #[cfg(target_os = "macos")]
+                let (object_key, stamp) = super::macos::catalog_keys(resource.identity);
+                #[cfg(windows)]
+                let (object_key, stamp) = super::windows::catalog_keys(resource.identity);
+                #[cfg(not(any(target_os = "macos", windows)))]
+                let (object_key, stamp) = (Vec::new(), Vec::new());
+                #[cfg(windows)]
+                let name_key = {
+                    use std::os::windows::ffi::OsStrExt;
+                    resource
+                        .name
+                        .encode_wide()
+                        .flat_map(u16::to_le_bytes)
+                        .collect()
+                };
+                #[cfg(not(windows))]
+                let name_key = resource.name.as_encoded_bytes().to_vec();
+                let preparation_suffix = std::path::Path::new(&resource.name)
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                Observation {
+                    object_key,
+                    stamp,
+                    name_key,
+                    preparation_suffix,
+                    display_name: file.display_name.clone(),
+                    extension: file.extension.clone(),
+                    size: file.size_bytes.and_then(|size| size.try_into().ok()),
+                }
+            })
+            .collect();
+        Some(Scan {
+            root_key,
+            label,
+            status,
+            files,
+        })
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListingPage {
+    files: Vec<FileMetadata>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) next_offset: Option<usize>,
+}
+
+impl ListingPage {
+    pub(super) fn new(files: &[FileMetadata], offset: usize) -> Self {
+        let end = (offset + PAGE_SIZE).min(files.len());
+        Self {
+            files: files[offset..end].to_vec(),
+            next_offset: (end < files.len()).then_some(end),
+        }
+    }
 }

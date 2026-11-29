@@ -1,3 +1,4 @@
+import { createAnalysisController, needsKey } from "../application/controller";
 import {
   semanticCategory,
   unclassifiedLabel,
@@ -19,14 +20,25 @@ import type { CredentialSettings } from "../../inference/application/provider";
 import type { Failure } from "../../inference/application/contracts";
 import { Flip, gsap, useGSAP } from "../../../components/motion/engine";
 import { analysisMotionSignal } from "./analysisMotionSignal";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import type {
   Discovery,
   FileId,
   ScopeId,
 } from "../../discovery/application/contracts";
 import { formatMismatch, suggestedName } from "../application/contracts";
-import type { Entry, ImageMode, Ready } from "../application/contracts";
+import type {
+  Entry,
+  ImageMode,
+  SemanticFileAnalysis,
+} from "../application/contracts";
 import { ReviewPreview } from "./ReviewPreview";
 import { fileAnalysisPolicy } from "../application/workflow";
 import type { FileAnalysis, FileProgress } from "../application/workflow";
@@ -54,7 +66,6 @@ const displayMoney = (nanodollars: number) => {
     maximumFractionDigits: 3,
   }).format(dollars);
 };
-const eligible = (entry: Entry): entry is Ready => entry.status === "ready";
 
 function description(entry: Entry) {
   if (entry.status === "excluded") {
@@ -143,6 +154,8 @@ function failureMessage(code: Failure["code"]) {
       return "Meta is limiting requests. Try again shortly.";
     case "timeout":
       return "Meta did not respond in time.";
+    case "persistenceUnavailable":
+      return "Local persistence is unavailable. File analysis has stopped.";
     case "budgetExceeded":
       return "The provider request limit has been reached.";
     case "staleSession":
@@ -153,16 +166,6 @@ function failureMessage(code: Failure["code"]) {
     default:
       return "A file could not be analyzed. See file details.";
   }
-}
-
-function needsKey(code?: Failure["code"]) {
-  return (
-    code === "credentialMissing" ||
-    code === "authentication" ||
-    code === "invalidCredential" ||
-    code === "credentialConfiguration" ||
-    code === "credentialStore"
-  );
 }
 
 export function FileAnalysisPanel({
@@ -244,8 +247,10 @@ export function FileAnalysisPanel({
   const [message, setMessage] = useState("");
   const [imageMode, setImageMode] = useState(loadImageMode);
   const [budget, setBudget] = useState(fileAnalysisPolicy.defaultBudget);
-  const operation = useRef<AbortController | undefined>(undefined);
-  const plan = useRef<string | undefined>(undefined);
+  const controller = useMemo(
+    () => createAnalysisController(analysis, credentials),
+    [analysis, credentials],
+  );
   const [cancelling, setCancelling] = useState(false);
   const analysisVisual = useRef<HTMLDivElement>(null);
   const flipState = useRef<ReturnType<typeof Flip.getState> | undefined>(
@@ -277,144 +282,126 @@ export function FileAnalysisPanel({
     { dependencies: [review, motionEnabled], revertOnUpdate: true },
   );
   const [batch, setBatch] = useState<FileId[]>([]);
-
-  useEffect(
-    () => () => {
-      operation.current?.abort();
-      if (plan.current) void analysis.port.discard(plan.current);
+  const restoration = useRef<AbortController | undefined>(undefined);
+  const [, refreshUsageView] = useState(0);
+  const [hydrationPass, resumeHydration] = useState(0);
+  const [restoredIds, setRestoredIds] = useState<FileId[]>([]);
+  const restore = useCallback(
+    (items: Entry[], results: Map<FileId, SemanticFileAnalysis>) => {
+      setEntries((previous) => {
+        const incoming = new Set(items.map((item) => item.fileId));
+        return [
+          ...previous.filter((item) => !incoming.has(item.fileId)),
+          ...items,
+        ];
+      });
+      setProgress((previous) => {
+        const next = { ...previous };
+        for (const [id, result] of results) {
+          next[id] = {
+            state: "finished",
+            attempt: { dispatch: "local", result },
+          };
+        }
+        return next;
+      });
+      setRestoredIds((previous) => [
+        ...new Set([...previous, ...results.keys()]),
+      ]);
     },
-    [analysis],
+    [],
   );
+  useEffect(() => {
+    if (resetSignal.aborted) return;
+    const abort = new AbortController();
+    const stop = () => abort.abort();
+    resetSignal.addEventListener("abort", stop, { once: true });
+    restoration.current = abort;
+    void controller
+      .restore(scope, files, imageMode, abort.signal, restore)
+      .catch(() => {
+        if (!abort.signal.aborted)
+          setMessage("Could not restore saved analysis.");
+      });
+    return () => {
+      resetSignal.removeEventListener("abort", stop);
+      stop();
+    };
+  }, [
+    controller,
+    files,
+    hydrationPass,
+    imageMode,
+    resetSignal,
+    restore,
+    scope,
+  ]);
+
+  useEffect(() => {
+    let active = true;
+    void controller
+      .refreshUsage()
+      .then(() => {
+        if (active) refreshUsageView((value) => value + 1);
+      })
+      .catch(() => {
+        if (active) setMessage("Local persistence is unavailable.");
+      });
+    return () => {
+      active = false;
+      controller.cancel();
+    };
+  }, [controller]);
 
   async function startAnalysis(ids = selection) {
-    if (operation.current || resetSignal.aborted || !ids.length) return;
-    const submission = { ids: [...ids], imageMode, budget };
-    const controller = new AbortController();
-    const { signal } = controller;
-    let id: string | undefined;
-    const abort = () => {
-      controller.abort();
-      if (id) void analysis.port.discard(id);
-    };
-    operation.current = controller;
-    resetSignal.addEventListener("abort", abort, { once: true });
-    onBusy(true);
-    setCancelling(false);
-    setStage("checking");
-    setMessage("");
-    setFailure(undefined);
-    setCancelledRun(false);
-    try {
-      const credential = await credentials.status();
-      if (signal.aborted) {
-        setMessage("Preparation cancelled.");
-        return;
-      }
-      if (!credential.ok || credential.value.source === "missing") {
-        const code = credential.ok
-          ? "credentialMissing"
-          : credential.error.code;
-        setFailure(code);
-        setMessage(failureMessage(code));
-        return;
-      }
-      const result = await analysis.port.prepare(
-        scope,
-        submission.ids,
-        signal,
-        submission.imageMode,
-      );
-      if ("manifest" in result) {
-        id = result.manifest.planId;
-        plan.current = id;
-      }
-      if (signal.aborted) {
-        setMessage("Preparation cancelled.");
-        return;
-      }
-      if ("error" in result) {
-        setMessage(
-          result.error === "resourceChanged" || result.error === "unknownFile"
-            ? "The folder contents changed. Start over to read the files again."
-            : "Could not prepare the selected files. Try again.",
-        );
-        return;
-      }
-      const prepared = result.manifest;
-      setEntries((previous) => [
-        ...previous.filter(
-          (entry) =>
-            !prepared.items.some((item) => item.fileId === entry.fileId),
-        ),
-        ...prepared.items,
-      ]);
-      const items = prepared.items.filter(eligible);
-      if (!items.length) {
-        setMessage("None of the selected files can be sent. See file details.");
-        return;
-      }
-
-      setStage("authorizing");
-      const approved = await analysis.port.approve(prepared.planId);
-      if (!approved || signal.aborted) {
-        setMessage("Transmission cancelled.");
-        return;
-      }
-      setFilter(undefined);
-      setPage(0);
-      onAnalysisStarted();
-      setBatch(items.map(({ fileId }) => fileId));
-      setProgress((previous) => ({
-        ...previous,
-        ...Object.fromEntries(
-          items.map(({ fileId }) => [fileId, { state: "queued" }]),
-        ),
-      }));
-      setStage("running");
-      let failedCode: Failure["code"] | undefined;
-      const status = await analysis.run(
-        prepared.planId,
-        items,
-        submission.budget,
-        signal,
-        (file, value) => {
-          setProgress((previous) => ({ ...previous, [file]: value }));
-          if (
-            value.state === "finished" &&
-            "error" in value.attempt &&
-            value.attempt.error.code !== "cancelled"
-          ) {
-            const code = value.attempt.error.code;
-            if (!failedCode || needsKey(code)) failedCode = code;
-          }
+    restoration.current?.abort();
+    await controller.start(
+      { scope, ids, imageMode, budget, resetSignal, files },
+      {
+        started() {
+          onBusy(true);
+          setCancelling(false);
+          setMessage("");
+          setFailure(undefined);
+          setCancelledRun(false);
         },
-      );
-      setFailure(failedCode);
-      setCancelledRun(signal.aborted);
-      setMessage(
-        signal.aborted
-          ? "Remaining work cancelled. Meta may still process a dispatched request."
-          : failedCode
-            ? failureMessage(failedCode)
-            : status,
-      );
-    } catch {
-      setMessage(
-        signal.aborted
-          ? "Analysis cancelled."
-          : "Analysis was interrupted. Try again.",
-      );
-    } finally {
-      try {
-        if (id) await analysis.port.discard(id);
-      } finally {
-        resetSignal.removeEventListener("abort", abort);
-        plan.current = undefined;
-        operation.current = undefined;
-        setStage(undefined);
-        onBusy(false);
-      }
-    }
+        stage: setStage,
+        restored: restore,
+        prepared(items) {
+          const updated = new Set(items.map((item) => item.fileId));
+          setEntries((previous) => [
+            ...previous.filter((entry) => !updated.has(entry.fileId)),
+            ...items,
+          ]);
+        },
+        running(ids) {
+          setFilter(undefined);
+          setPage(0);
+          onAnalysisStarted();
+          setBatch(ids);
+          setProgress((previous) => ({
+            ...previous,
+            ...Object.fromEntries(ids.map((id) => [id, { state: "queued" }])),
+          }));
+        },
+        progress: (file, value) =>
+          setProgress((previous) => ({ ...previous, [file]: value })),
+        finished(outcome) {
+          if ("failure" in outcome && outcome.failure) {
+            setFailure(outcome.failure);
+            setMessage(failureMessage(outcome.failure));
+          } else {
+            setMessage(outcome.message);
+          }
+          setCancelledRun(outcome.cancelled);
+        },
+        idle() {
+          if (!resetSignal.aborted) resumeHydration((value) => value + 1);
+          setStage(undefined);
+          onBusy(false);
+        },
+      },
+    );
   }
 
   function toggle(file: FileId) {
@@ -480,7 +467,8 @@ export function FileAnalysisPanel({
       revertOnUpdate: true,
     },
   );
-  const activeBatch = new Set(batch);
+  const visibleAnalysisIds = [...new Set([...batch, ...restoredIds])];
+  const activeBatch = new Set(visibleAnalysisIds);
   const categories = new Map<FileId, string>();
   const classifications = [];
   let unclassified = 0;
@@ -504,7 +492,7 @@ export function FileAnalysisPanel({
       }[tone],
     };
   };
-  for (const id of batch) {
+  for (const id of visibleAnalysisIds) {
     const outcome = progress[id];
     if (outcome?.state !== "finished" || !("result" in outcome.attempt))
       continue;
@@ -670,8 +658,7 @@ export function FileAnalysisPanel({
             disabled={cancelling}
             onClick={() => {
               setCancelling(true);
-              operation.current?.abort();
-              if (plan.current) void analysis.port.discard(plan.current);
+              controller.cancel();
               setMessage("Cancelling…");
             }}
           >
@@ -707,7 +694,7 @@ export function FileAnalysisPanel({
           </button>
         </div>
       )}
-      {canReview && !discovering && (
+      {canReview && (
         <button
           className={
             configure
@@ -785,13 +772,11 @@ export function FileAnalysisPanel({
                         setBudget(Number(event.target.value))
                       }
                     >
-                      {[5_000_000, 10_000_000, 20_000_000, 50_000_000].map(
-                        (limit) => (
-                          <option key={limit} value={limit}>
-                            {displayMoney(limit)}
-                          </option>
-                        ),
-                      )}
+                      {fileAnalysisPolicy.budgets.map((limit) => (
+                        <option key={limit} value={limit}>
+                          {displayMoney(limit)}
+                        </option>
+                      ))}
                     </select>
                   </label>
                   <label>
@@ -802,6 +787,29 @@ export function FileAnalysisPanel({
                         const mode = event.target.checked
                           ? "original"
                           : "prepared";
+                        const imageIds = new Set(
+                          entries
+                            .filter(
+                              (entry) =>
+                                entry.status === "ready" &&
+                                (entry.format === "png" ||
+                                  entry.format === "jpeg"),
+                            )
+                            .map((entry) => entry.fileId),
+                        );
+                        setEntries((previous) =>
+                          previous.filter(
+                            (entry) => !imageIds.has(entry.fileId),
+                          ),
+                        );
+                        setProgress((previous) => {
+                          const next = { ...previous };
+                          for (const id of imageIds) delete next[id];
+                          return next;
+                        });
+                        setRestoredIds((previous) =>
+                          previous.filter((id) => !imageIds.has(id)),
+                        );
                         setImageMode(mode);
                         try {
                           window.localStorage.setItem(imageSubmissionKey, mode);

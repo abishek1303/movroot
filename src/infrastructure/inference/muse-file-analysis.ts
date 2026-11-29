@@ -1,3 +1,4 @@
+import { publish } from "../persistence/tauri-file-analysis-persistence";
 import { invoke } from "@tauri-apps/api/core";
 import { z } from "zod";
 import config from "../../../fixtures/file-semantic-v1.json";
@@ -14,6 +15,8 @@ import type { createMuseConnection } from "./tauri-muse-transport";
 
 const nativeReply = z.strictObject({
   dispatched: z.boolean(),
+  receipt: z.uuid().optional(),
+  candidate: z.unknown().optional(),
   error: failureSchema.nullable(),
   reply: z
     .strictObject({
@@ -26,6 +29,7 @@ const nativeReply = z.strictObject({
 export function createMuseFileAnalysis(
   connection: ReturnType<typeof createMuseConnection>,
 ): FileAnalysisPort {
+  const scopes = new Map<string, string>();
   return {
     async prepare(scope, files, signal, imageMode) {
       try {
@@ -49,6 +53,7 @@ export function createMuseFileAnalysis(
           await this.discard(manifest.planId);
           return { error: "cancelled" };
         }
+        scopes.set(manifest.planId, scope);
         return { manifest };
       } catch (error) {
         return {
@@ -56,16 +61,17 @@ export function createMuseFileAnalysis(
         };
       }
     },
-    async approve(planId) {
+    async approve(planId, budget) {
       return z.boolean().parse(
         await invoke("approve_file_analysis", {
-          request: { sessionId: connection.session(), planId },
+          request: { sessionId: connection.session(), planId, budget },
         }),
       );
     },
-    async discard(planId) {
+    async discard(planId, cancelled) {
+      scopes.delete(planId);
       await invoke("discard_file_analysis", {
-        request: { sessionId: connection.session(), planId },
+        request: { sessionId: connection.session(), planId, cancelled },
       }).catch(() => undefined);
     },
     async infer(planId, fileId, signal) {
@@ -80,6 +86,7 @@ export function createMuseFileAnalysis(
         );
       };
       signal.addEventListener("abort", cancel, { once: true });
+      const scope = scopes.get(planId);
       const start = performance.now();
       try {
         const result = nativeReply.parse(
@@ -108,9 +115,41 @@ export function createMuseFileAnalysis(
           metrics,
           semanticAnalysis,
         );
-        return parsed.ok
-          ? { dispatch, result: parsed.value, metrics: parsed.metrics }
-          : { dispatch, error: parsed.error, metrics: parsed.metrics };
+        if (result.receipt && scope) {
+          const validated = semanticAnalysis.safeParse(result.candidate);
+          const accepted = parsed.ok && validated.success;
+          const saved = await publish(
+            scope,
+            fileId,
+            result.receipt,
+            accepted,
+          ).catch(() => undefined);
+          if (saved === undefined)
+            return {
+              dispatch,
+              error: { code: "persistenceUnavailable" },
+              metrics: parsed.metrics,
+            };
+          if (accepted && saved)
+            return {
+              dispatch,
+              result: validated.data,
+              metrics: parsed.metrics,
+            };
+          if (parsed.ok)
+            return {
+              dispatch,
+              error: { code: accepted ? "resourceChanged" : "schemaMismatch" },
+              metrics: parsed.metrics,
+            };
+        } else if (parsed.ok) {
+          return {
+            dispatch,
+            error: { code: "persistenceUnavailable" },
+            metrics: parsed.metrics,
+          };
+        }
+        return { dispatch, error: parsed.error, metrics: parsed.metrics };
       } catch {
         return { dispatch: "ambiguous", error: { code: "transportError" } };
       } finally {
