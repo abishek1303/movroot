@@ -1,0 +1,299 @@
+import { useEffect, useState, type ReactNode } from "react";
+import type {
+  HistoryPage,
+  HistoryQuery,
+  HistoryRepository,
+  HistoryRow,
+} from "../application/history";
+
+const when = (time: number) => new Date(time).toLocaleString();
+const money = (cost: number) => `$${(cost / 1_000_000_000).toFixed(6)}`;
+const label = (status: string) =>
+  status === "awaitingValidation"
+    ? "Awaiting validation"
+    : status[0].toUpperCase() + status.slice(1);
+
+function Usage({
+  value,
+}: {
+  value: Pick<HistoryRow<"runs">, "cost" | "reserve" | "upperEstimate">;
+}) {
+  return (
+    <span className="history-meta">
+      {value.cost !== null && (
+        <span>
+          {value.upperEstimate ? "Upper estimate" : "Estimated usage"}{" "}
+          {money(value.cost)}
+        </span>
+      )}
+      {value.reserve !== null && (
+        <span>Outstanding reserve {money(value.reserve)}</span>
+      )}
+      {value.cost === null && value.reserve === null && (
+        <span>No usage recorded</span>
+      )}
+    </span>
+  );
+}
+
+function Paged<Q extends HistoryQuery>({
+  repository,
+  query,
+  empty,
+  render,
+}: {
+  repository: HistoryRepository;
+  query: Q;
+  empty: string;
+  render: (row: HistoryRow<Q["kind"]>) => ReactNode;
+}) {
+  const [trail, setTrail] = useState<number[]>([]);
+  const [retry, setRetry] = useState(0);
+  const before = trail.at(-1);
+  const [result, setResult] = useState<{
+    before?: number;
+    retry: number;
+    page?: HistoryPage<Q["kind"]>;
+  }>();
+  useEffect(() => {
+    let active = true;
+    void repository.read(query, before).then(
+      (page) => {
+        if (active) setResult({ before, retry, page });
+      },
+      () => {
+        if (active) setResult({ before, retry });
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [before, query, repository, retry]);
+  const current =
+    result?.before === before && result?.retry === retry ? result : undefined;
+  return (
+    <>
+      {!current ? (
+        <p role="status">Loading history…</p>
+      ) : !current.page ? (
+        <p role="status">
+          Could not load history.{" "}
+          <button type="button" onClick={() => setRetry(retry + 1)}>
+            Retry
+          </button>
+        </p>
+      ) : current.page.rows.length ? (
+        <ul className="history-list">
+          {current.page.rows.map((row) => (
+            <li key={row.id}>{render(row)}</li>
+          ))}
+        </ul>
+      ) : (
+        <p>{empty}</p>
+      )}
+      {(trail.length > 0 || current?.page?.next) && (
+        <nav className="history-actions" aria-label="History pages">
+          <button
+            type="button"
+            disabled={!trail.length}
+            onClick={() => setTrail(trail.slice(0, -1))}
+          >
+            Previous
+          </button>
+          <span>Page {trail.length + 1}</span>
+          <button
+            type="button"
+            disabled={!current?.page?.next}
+            onClick={() => {
+              const next = current?.page?.next;
+              if (next) setTrail([...trail, next]);
+            }}
+          >
+            Next
+          </button>
+        </nav>
+      )}
+    </>
+  );
+}
+
+const workspaces = { kind: "workspaces" } as const;
+
+export function HistoryScreen({
+  repository,
+  reopen,
+}: {
+  repository: HistoryRepository;
+  reopen(): void;
+}) {
+  const [workspace, setWorkspace] = useState<HistoryRow<"workspaces">>();
+  const [detail, setDetail] = useState<
+    { kind: "scanFiles"; scanId: number } | { kind: "runFiles"; runId: string }
+  >();
+  const [mode, setMode] = useState<"scans" | "runs">("scans");
+
+  return (
+    <section className="history" aria-labelledby="history-title">
+      <h2 id="history-title">History</h2>
+      {workspace ? (
+        <>
+          <div className="history-actions">
+            <button
+              type="button"
+              onClick={() => {
+                if (detail) setDetail(undefined);
+                else setWorkspace(undefined);
+              }}
+            >
+              {detail ? "Back to runs" : "All workspaces"}
+            </button>
+            <button type="button" onClick={reopen}>
+              Reopen with picker
+            </button>
+          </div>
+          <h3>{workspace.name}</h3>
+          {detail?.kind === "scanFiles" ? (
+            <Paged
+              key={`scan-${detail.scanId}`}
+              repository={repository}
+              query={detail}
+              empty="No files recorded in this scan."
+              render={(row) => (
+                <>
+                  <strong>{row.name}</strong>
+                  <span className="history-meta">
+                    Revision {row.revision}
+                    {row.size === null
+                      ? ""
+                      : ` · ${row.size.toLocaleString()} bytes`}
+                  </span>
+                  {row.summary && <p>{row.summary}</p>}
+                </>
+              )}
+            />
+          ) : detail?.kind === "runFiles" ? (
+            <Paged
+              key={detail.runId}
+              repository={repository}
+              query={detail}
+              empty="No files recorded in this run."
+              render={(row) => (
+                <>
+                  <strong>{row.name}</strong>
+                  <span className="history-meta">
+                    {label(row.status)} · Revision {row.revision}
+                    {row.historicalName ? "" : " · Catalog filename"}
+                  </span>
+                  {row.failure && <p>{row.failure}</p>}
+                  {row.summary && <p>{row.summary}</p>}
+                  <Usage value={row} />
+                </>
+              )}
+            />
+          ) : (
+            <>
+              <div className="history-actions">
+                <button
+                  type="button"
+                  aria-pressed={mode === "scans"}
+                  onClick={() => setMode("scans")}
+                >
+                  Discovery scans
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={mode === "runs"}
+                  onClick={() => setMode("runs")}
+                >
+                  Analysis runs
+                </button>
+              </div>
+              {mode === "scans" ? (
+                <Paged
+                  key={`scans-${workspace.id}`}
+                  repository={repository}
+                  query={{ kind: "scans", workspaceId: workspace.id }}
+                  empty="No historical scans recorded for this workspace."
+                  render={(row) => (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setDetail({ kind: "scanFiles", scanId: row.id })
+                        }
+                      >
+                        {when(row.at)}
+                      </button>
+                      <span className="history-meta">
+                        {label(row.status)} · {row.files} files · {row.analyzed}{" "}
+                        analyzed · {row.examined} examined
+                        {row.unavailable
+                          ? ` · ${row.unavailable} unavailable`
+                          : ""}
+                      </span>
+                      <span className="history-meta">
+                        Started {when(row.startedAt)}
+                      </span>
+                    </>
+                  )}
+                />
+              ) : (
+                <Paged
+                  key={`runs-${workspace.id}`}
+                  repository={repository}
+                  query={{ kind: "runs", workspaceId: workspace.id }}
+                  empty="No analysis runs recorded for this workspace."
+                  render={(row) => (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setDetail({ kind: "runFiles", runId: row.id })
+                        }
+                      >
+                        {when(row.startedAt)}
+                      </button>
+                      <span className="history-meta">
+                        {label(row.status)} · {row.model} · {row.analyzed}/
+                        {row.files} successful
+                      </span>
+                      {row.at !== null && (
+                        <span className="history-meta">
+                          Ended {when(row.at)}
+                        </span>
+                      )}
+                      <Usage value={row} />
+                    </>
+                  )}
+                />
+              )}
+            </>
+          )}
+        </>
+      ) : (
+        <Paged
+          repository={repository}
+          query={workspaces}
+          empty="No workspaces scanned yet."
+          render={(row) => (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setMode("scans");
+                  setWorkspace(row);
+                }}
+              >
+                {row.name}
+              </button>
+              <span className="history-meta">
+                Last scan {when(row.at)} · {label(row.status)} · {row.files}{" "}
+                known files · {row.analyzed} analyzed
+              </span>
+            </>
+          )}
+        />
+      )}
+    </section>
+  );
+}

@@ -4,6 +4,8 @@
   "windows": ["main"],
   "permissions": [
     "allow-select-device-scope",
+    "allow-read-workspace-history",
+
     "allow-clear-device-scope",
     "allow-discover-device-files",
     "allow-read-device-listing-page",

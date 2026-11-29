@@ -11,6 +11,8 @@ import { InferencePanel } from "../features/inference/ui/InferencePanel";
 import { createMuseEmber } from "../infrastructure/inference/muse-ember";
 import { createMuseConnection } from "../infrastructure/inference/tauri-muse-transport";
 import { DiscoveryScreen } from "../features/discovery/ui/DiscoveryScreen";
+import { HistoryScreen } from "../features/history/ui/HistoryScreen";
+import { tauriHistory } from "../infrastructure/persistence/tauri-history";
 import { tauriDevice } from "../infrastructure/device/tauri-device";
 
 import type { Appearance } from "./appearance";
@@ -23,6 +25,7 @@ const fileAnalysis = createFileAnalysis(
 const provider = createMuseEmber(muse.send);
 
 export function App() {
+  const picker = useRef<{ open(): void }>(null);
   const [tab, setTab] = useState<"organize" | "history">("organize");
   const [control, setControl] = useState<"appearance" | "settings">();
 
@@ -340,6 +343,7 @@ export function App() {
         <div className="workspace" hidden={tab !== "organize"}>
           <DiscoveryScreen
             actionHost={discoverActions}
+            pickerRef={picker}
             device={tauriDevice}
             analysis={fileAnalysis}
             credentials={muse.credentials}
@@ -347,13 +351,15 @@ export function App() {
             motionEnabled={tab === "organize" && motionEnabled}
           />
         </div>
-        <section
-          className="history"
-          aria-label="History"
-          hidden={tab !== "history"}
-        >
-          <p>No operations yet</p>
-        </section>
+        {tab === "history" && (
+          <HistoryScreen
+            repository={tauriHistory}
+            reopen={() => {
+              setTab("organize");
+              picker.current?.open();
+            }}
+          />
+        )}
       </main>
       <div className="discover-action-host" ref={setDiscoverActions} />
     </div>

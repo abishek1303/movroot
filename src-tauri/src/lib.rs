@@ -45,6 +45,7 @@ pub fn run() {
         .manage(inference::State::default())
         .invoke_handler(tauri::generate_handler![
             commands::device::select_device_scope,
+            commands::history::read_workspace_history,
             commands::device::clear_device_scope,
             commands::device::discover_device_files,
             commands::device::read_device_listing_page,

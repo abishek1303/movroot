@@ -2,6 +2,7 @@ fn main() {
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
         tauri_build::AppManifest::new().commands(&[
             "select_device_scope",
+            "read_workspace_history",
             "clear_device_scope",
             "discover_device_files",
             "read_device_listing_page",

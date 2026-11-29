@@ -7,7 +7,6 @@ test("starts at folder selection with History available and diagnostics closed",
   expect(markup).toContain("Movroot</h1>");
   expect(markup).toContain("Choose folder");
   expect(markup).toContain('aria-current="step"');
-  expect(markup).toContain("No operations yet");
   expect(markup).not.toContain("Discovered files and thumbnails");
   expect(markup).not.toContain("Muse Ember diagnostics");
 });

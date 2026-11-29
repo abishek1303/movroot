@@ -78,8 +78,9 @@ impl Store {
                     file.version
                 };
                 transaction.execute(
-                    "INSERT INTO analysis_run_items(id, run_id, file_version_id, ordinal, representation, state)
-                     VALUES (?1, ?2, ?3, ?4, ?5, 'queued')",
+                    "INSERT INTO analysis_run_items(id, run_id, file_version_id, ordinal, representation, state, display_name)
+                     SELECT ?1, ?2, ?3, ?4, ?5, 'queued', f.display_name FROM file_versions v
+                     JOIN files f ON f.id = v.file_id WHERE v.id = ?3",
                     params![item.to_string(), id, version, ordinal as i64, file.representation],
                 )?;
                 items.push(item);
@@ -264,6 +265,9 @@ mod tests {
                     root_key: vec![1],
                     label: "Fixture".into(),
                     status: "complete",
+                    started_at: now(),
+                    examined: 1,
+                    unavailable: 0,
                     files: (1..=2)
                         .map(|number| Observation {
                             object_key: vec![number],
@@ -291,9 +295,11 @@ mod tests {
                     digest: [0; 32],
                 });
             }
+            let run_id = Uuid::new_v4();
+            let workspace_id = Uuid::parse_str(&workspace).unwrap();
             let items = store
                 .begin_run(Run {
-                    id: Uuid::new_v4(),
+                    id: run_id,
                     workspace,
                     process: Uuid::new_v4(),
                     provider: "meta",
@@ -347,6 +353,31 @@ mod tests {
                 store.reserve(retry, 2_912_000, "test").await.unwrap(),
                 Reservation::Unavailable
             ));
+            use crate::persistence::history::HistoryQuery;
+            let runs = serde_json::to_value(
+                store
+                    .history(HistoryQuery::Runs { workspace_id }, None)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(runs["rows"][0]["cost"], 11_000);
+            let files = serde_json::to_value(
+                store
+                    .history(HistoryQuery::RunFiles { run_id }, None)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(files["rows"][0]["name"], "2.txt");
+            assert_eq!(files["rows"][0]["historicalName"], 1);
+            assert!(
+                files["rows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|item| item["status"] == "skipped")
+            );
         });
     }
 }

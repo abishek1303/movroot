@@ -103,6 +103,9 @@
                   capabilities: ["discover", "read"],
                 },
               };
+            case "read_workspace_history":
+              return { rows: [], next: null };
+
             case "discover_device_files": {
               const listing = await hold("scan");
               listedFiles = listing.files;
@@ -279,7 +282,7 @@
       };
       const flip = async () => {
         click("History");
-        await wait(() => visible("No operations yet"));
+        await wait(() => visible("No workspaces scanned yet."));
         click("Organize");
       };
       async function capture(name) {
@@ -530,7 +533,7 @@
           click("Choose folder");
           await wait(() => pending.scan);
           click("History");
-          await wait(() => visible("No operations yet"));
+          await wait(() => visible("No workspaces scanned yet."));
           pending.scan({
             status: "complete",
             files: [],
@@ -764,7 +767,7 @@
             command.startsWith("cancel_"),
           ).length;
           click("History");
-          await wait(() => visible("No operations yet"));
+          await wait(() => visible("No workspaces scanned yet."));
           requireState(!activeGlyph(), "History left an animated glyph active");
           click("Organize");
           const names = {

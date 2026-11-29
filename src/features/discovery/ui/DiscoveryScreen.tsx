@@ -3,7 +3,13 @@ import type { CredentialSettings } from "../../inference/application/provider";
 import { gsap, useGSAP } from "../../../components/motion/engine";
 import type { FileAnalysis } from "../../file-analysis/application/workflow";
 import { FileAnalysisPanel } from "../../file-analysis/ui/FileAnalysisPanel";
-import { useEffect, useRef, useState } from "react";
+import {
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+  type Ref,
+} from "react";
 import type { DeviceScope, Discovery, FileId } from "../application/contracts";
 import type { DeviceAdapter } from "../application/device";
 
@@ -14,6 +20,7 @@ export function DiscoveryScreen({
   motionEnabled,
   credentials,
   onConfigure,
+  pickerRef,
 }: {
   actionHost: HTMLDivElement | null;
   device: DeviceAdapter;
@@ -21,6 +28,7 @@ export function DiscoveryScreen({
   motionEnabled: boolean;
   credentials: CredentialSettings;
   onConfigure: () => void;
+  pickerRef?: Ref<{ open(): void }>;
 }) {
   const [scope, setScope] = useState<DeviceScope>();
   const [review, setReview] = useState(false);
@@ -146,7 +154,19 @@ export function DiscoveryScreen({
     }
   }
 
+  useImperativeHandle(pickerRef, () => ({
+    open() {
+      void selectFolder();
+    },
+  }));
+
   async function selectFolder() {
+    if (selecting || scan.current || analysisBusy || reset) {
+      setStatus(
+        "Finish or cancel the current operation before choosing another folder.",
+      );
+      return;
+    }
     const request = ++revision.current;
     setSelecting(true);
     setStatus("");

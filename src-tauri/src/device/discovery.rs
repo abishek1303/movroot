@@ -163,6 +163,7 @@ pub(super) fn scan(
 impl Discovery {
     pub(super) fn catalog_scan(
         &self,
+        started_at: i64,
         root_key: Vec<u8>,
         label: String,
         resources: &[Resource],
@@ -213,6 +214,9 @@ impl Discovery {
             })
             .collect();
         Some(Scan {
+            started_at,
+            examined: self.examined,
+            unavailable: self.unavailable,
             root_key,
             label,
             status,

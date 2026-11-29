@@ -142,6 +142,9 @@ mod tests {
                     root_key: vec![1],
                     label: "Crash fixture".into(),
                     status: "complete",
+                    started_at: now(),
+                    examined: 1,
+                    unavailable: 0,
                     files: vec![Observation {
                         object_key: vec![1],
                         name_key: b"file.txt".to_vec(),

@@ -255,8 +255,7 @@ button[aria-pressed="true"] {
   background: var(--accent-base);
   filter: brightness(1.09);
 }
-.folder-start,
-.history {
+.folder-start {
   flex: 1;
   display: grid;
   place-content: center;
@@ -277,7 +276,6 @@ button[aria-pressed="true"] {
   font-weight: 650;
   border-radius: 0.9rem;
 }
-.history,
 .organize-body > p {
   color: var(--muted);
 }
@@ -2151,4 +2149,41 @@ input[type="checkbox"] {
   border: 0;
   padding: 0;
   margin: 0;
+}
+
+.history {
+  width: min(100%, 56rem);
+  min-height: 0;
+  margin-inline: auto;
+  padding: var(--space-4);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.history-list {
+  display: grid;
+  gap: var(--space-2);
+  padding: 0;
+  list-style: none;
+}
+.history-list li {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-1);
+  padding-block: var(--space-2);
+  border-bottom: 1px solid var(--border);
+}
+.history-list p {
+  margin: 0;
+}
+.history-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  color: var(--muted);
+}
+.history-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
 }

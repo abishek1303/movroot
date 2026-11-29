@@ -15,6 +15,9 @@ pub(crate) struct Observation {
 pub(crate) struct Scan {
     pub root_key: Vec<u8>,
     pub label: String,
+    pub started_at: i64,
+    pub examined: usize,
+    pub unavailable: usize,
     pub status: &'static str,
     pub files: Vec<Observation>,
 }
@@ -128,6 +131,31 @@ fn reconcile(transaction: &rusqlite::Transaction<'_>, scan: Scan) -> Result<Stri
          )",
         [&workspace],
     )?;
+    let status = if scan.status == "complete" && !complete {
+        "partial"
+    } else {
+        scan.status
+    };
+    if status != scan.status {
+        transaction.execute(
+            "UPDATE workspaces SET last_scan_status = ?2 WHERE id = ?1",
+            params![workspace, status],
+        )?;
+    }
+    let scan_id: i64 = transaction.query_row(
+        "INSERT INTO discovery_runs(workspace_id, started_at, finished_at, status, examined, unavailable, file_count)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, count(*) FROM scan_entries RETURNING id",
+        params![workspace, scan.started_at, observed, status, scan.examined as i64, scan.unavailable as i64],
+        |row| row.get(0),
+    )?;
+    transaction.execute(
+        "INSERT INTO discovery_run_files(scan_id, file_version_id, display_name, size_bytes)
+         SELECT ?1, v.id, s.display_name, s.size_bytes FROM scan_entries s
+         JOIN files f ON f.workspace_id = ?2 AND f.object_key = s.object_key
+         JOIN file_versions v ON v.file_id = f.id AND v.superseded_at IS NULL
+         ORDER BY s.display_name, s.name_key",
+        params![scan_id, workspace],
+    )?;
     transaction.execute("DELETE FROM scan_entries", [])?;
     Ok(workspace)
 }
@@ -221,6 +249,9 @@ mod tests {
         Scan {
             root_key: vec![1],
             label: "Fixture".to_owned(),
+            started_at: now(),
+            examined: files.len(),
+            unavailable: 0,
             status,
             files,
         }
@@ -335,6 +366,121 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(versions, 10_000);
+        });
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+    use crate::persistence::{MIGRATIONS, history::HistoryQuery, migrate, tests::Directory};
+
+    #[test]
+    fn history_upgrade_preserves_the_catalog_without_creating_old_scans() {
+        tauri::async_runtime::block_on(async {
+            let directory = Directory::new();
+            std::fs::create_dir_all(&directory.0).unwrap();
+            let workspace = Uuid::new_v4();
+            let file = Uuid::new_v4();
+            {
+                let mut db =
+                    rusqlite::Connection::open(directory.0.join("movroot.sqlite3")).unwrap();
+                migrate(&mut db, &MIGRATIONS[..1]).unwrap();
+                db.execute("INSERT INTO workspaces(id, root_key, label, created_at, last_opened_at, last_scan_at, last_scan_status)
+                    VALUES (?1, X'01', 'Fixture', 1, 2, 2, 'complete')", [workspace.to_string()]).unwrap();
+                db.execute("INSERT INTO files(id, workspace_id, object_key, name_key, display_name, last_seen_at)
+                    VALUES (?1, ?2, X'01', X'01', 'pre-migration.txt', 2)",
+                    params![file.to_string(), workspace.to_string()]).unwrap();
+            }
+            let store = Store::start(&directory.0).unwrap();
+            let page = serde_json::to_value(
+                store
+                    .history(
+                        HistoryQuery::Scans {
+                            workspace_id: workspace,
+                        },
+                        None,
+                    )
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(page["rows"], serde_json::json!([]));
+            let page =
+                serde_json::to_value(store.history(HistoryQuery::Workspaces, None).await.unwrap())
+                    .unwrap();
+            assert_eq!(page["rows"][0]["files"], 1);
+
+            for index in 0..26 {
+                let name = format!("observation-{index}.txt");
+                store
+                    .reconcile(Scan {
+                        root_key: vec![1],
+                        label: "Fixture".into(),
+                        status: "complete",
+                        started_at: now(),
+                        examined: 1,
+                        unavailable: 0,
+                        files: vec![Observation {
+                            object_key: vec![1],
+                            name_key: name.as_bytes().to_vec(),
+                            display_name: name,
+                            stamp: vec![index],
+                            preparation_suffix: "txt".into(),
+                            extension: Some("txt".into()),
+                            size: Some(index.into()),
+                        }],
+                    })
+                    .await
+                    .unwrap();
+            }
+            let first_page = serde_json::to_value(
+                store
+                    .history(
+                        HistoryQuery::Scans {
+                            workspace_id: workspace,
+                        },
+                        None,
+                    )
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(first_page["rows"].as_array().unwrap().len(), 25);
+            let last_page = serde_json::to_value(
+                store
+                    .history(
+                        HistoryQuery::Scans {
+                            workspace_id: workspace,
+                        },
+                        first_page["next"].as_i64(),
+                    )
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(last_page["rows"].as_array().unwrap().len(), 1);
+            let scan_id = last_page["rows"][0]["id"].as_i64().unwrap();
+            let earliest = serde_json::to_value(
+                store
+                    .history(HistoryQuery::ScanFiles { scan_id }, None)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(earliest["rows"][0]["name"], "observation-0.txt");
+            assert_eq!(earliest["rows"][0]["revision"], 1);
+            let latest_file = store
+                .read(move |db| {
+                    Ok(db.query_row(
+                        "SELECT display_name FROM files WHERE id = ?1",
+                        [file.to_string()],
+                        |r| r.get::<_, String>(0),
+                    )?)
+                })
+                .await
+                .unwrap();
+            assert_eq!(latest_file, "observation-25.txt");
         });
     }
 }

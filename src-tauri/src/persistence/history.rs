@@ -1,0 +1,136 @@
+use super::{Result, Store};
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+const PAGE_SIZE: usize = 25;
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub(crate) enum HistoryQuery {
+    Workspaces,
+    Scans { workspace_id: Uuid },
+    Runs { workspace_id: Uuid },
+    ScanFiles { scan_id: i64 },
+    RunFiles { run_id: Uuid },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HistoryPage {
+    rows: Vec<Value>,
+    next: Option<i64>,
+}
+
+impl Store {
+    pub(crate) async fn history(
+        &self,
+        query: HistoryQuery,
+        before: Option<i64>,
+    ) -> Result<HistoryPage> {
+        self.read(move |db| {
+            // The renderer supplies filters and a cursor. Query text and page size stay native.
+            let (sql, filter) = match query {
+                HistoryQuery::Workspaces => (WORKSPACES, String::new()),
+                HistoryQuery::Scans { workspace_id } => (SCANS, workspace_id.to_string()),
+                HistoryQuery::Runs { workspace_id } => (RUNS, workspace_id.to_string()),
+                HistoryQuery::ScanFiles { scan_id } => (SCAN_FILES, scan_id.to_string()),
+                HistoryQuery::RunFiles { run_id } => (RUN_FILES, run_id.to_string()),
+            };
+            let mut statement = db.prepare_cached(sql)?;
+            let rows = statement
+                .query_map(params![filter, before, PAGE_SIZE as i64 + 1], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })?;
+            let mut values = Vec::new();
+            let mut next = None;
+            for row in rows {
+                let (id, row) = row?;
+                if values.len() == PAGE_SIZE {
+                    return Ok(HistoryPage { rows: values, next });
+                }
+                values.push(serde_json::from_str(&row).map_err(|_| super::Error::Unavailable)?);
+                next = Some(id);
+            }
+            Ok(HistoryPage {
+                rows: values,
+                next: None,
+            })
+        })
+        .await
+    }
+}
+
+const WORKSPACES: &str = "
+SELECT w.rowid, json_object(
+    'id', w.id, 'name', w.label, 'at', w.last_scan_at,
+    'status', w.last_scan_status,
+    'files', (SELECT count(*) FROM files f WHERE f.workspace_id = w.id AND f.removed_at IS NULL),
+    'analyzed', (SELECT count(*) FROM files f JOIN file_versions v ON v.file_id = f.id
+        WHERE f.workspace_id = w.id AND f.removed_at IS NULL AND v.superseded_at IS NULL
+          AND EXISTS (SELECT 1 FROM analysis_results a WHERE a.file_version_id = v.id AND a.state = 'published'))
+)
+FROM workspaces w WHERE ?1 = '' AND w.last_scan_at IS NOT NULL
+    AND w.rowid <= coalesce(?2 - 1, 9223372036854775807)
+ORDER BY w.rowid DESC LIMIT ?3";
+
+const SCANS: &str = "
+SELECT s.id, json_object(
+    'id', s.id, 'startedAt', s.started_at, 'at', s.finished_at, 'status', s.status,
+    'files', s.file_count, 'examined', s.examined, 'unavailable', s.unavailable,
+    'analyzed', (SELECT count(*) FROM discovery_run_files m WHERE m.scan_id = s.id AND EXISTS (
+        SELECT 1 FROM analysis_results a WHERE a.file_version_id = m.file_version_id AND a.state = 'published'))
+)
+FROM discovery_runs s WHERE s.workspace_id = ?1 AND s.id <= coalesce(?2 - 1, 9223372036854775807)
+ORDER BY s.id DESC LIMIT ?3";
+
+const RUNS: &str = "
+SELECT r.rowid, json_object(
+    'id', r.id, 'startedAt', r.started_at, 'at', r.finished_at, 'status', r.state,
+    'model', p.model_key,
+    'files', (SELECT count(*) FROM analysis_run_items i WHERE i.run_id = r.id),
+    'analyzed', (SELECT count(*) FROM analysis_run_items i WHERE i.run_id = r.id AND i.state = 'succeeded'),
+    'cost', (SELECT sum(a.estimated_nanos) FROM inference_attempts a JOIN analysis_run_items i
+        ON i.id = a.run_item_id WHERE i.run_id = r.id),
+    'reserve', (SELECT sum(a.reserve_nanos) FROM inference_attempts a JOIN analysis_run_items i
+        ON i.id = a.run_item_id WHERE i.run_id = r.id AND a.accounting_state = 'outstanding'),
+    'upperEstimate', (SELECT max(a.upper_estimate) FROM inference_attempts a JOIN analysis_run_items i
+        ON i.id = a.run_item_id WHERE i.run_id = r.id)
+)
+FROM analysis_runs r JOIN analysis_profiles p ON p.id = r.profile_id
+WHERE r.workspace_id = ?1 AND r.rowid <= coalesce(?2 - 1, 9223372036854775807)
+ORDER BY r.rowid DESC LIMIT ?3";
+
+const SCAN_FILES: &str = "
+SELECT m.id, json_object(
+    'id', m.id, 'name', m.display_name, 'revision', v.revision, 'size', m.size_bytes,
+    'summary', (SELECT substr(json_extract(a.semantic_json, '$.summary'), 1, 512)
+       FROM analysis_results a WHERE a.file_version_id = v.id AND a.state = 'published'
+       ORDER BY a.published_at DESC, a.id DESC LIMIT 1)
+)
+FROM discovery_run_files m JOIN file_versions v ON v.id = m.file_version_id
+WHERE m.scan_id = cast(?1 AS INTEGER) AND m.id <= coalesce(?2 - 1, 9223372036854775807)
+ORDER BY m.id DESC LIMIT ?3";
+
+const RUN_FILES: &str = "
+SELECT i.rowid, json_object(
+    'id', i.rowid, 'name', coalesce(i.display_name, f.display_name),
+    'historicalName', CASE WHEN i.display_name IS NULL THEN 0 ELSE 1 END,
+    'revision', v.revision, 'status', i.state, 'failure', i.failure_code,
+    'summary', (SELECT substr(json_extract(a.semantic_json, '$.summary'), 1, 512)
+       FROM analysis_results a JOIN inference_attempts t ON t.id = a.source_attempt_id
+       WHERE t.run_item_id = i.id AND a.state = 'published' ORDER BY t.attempt_no DESC LIMIT 1),
+    'cost', (SELECT sum(t.estimated_nanos) FROM inference_attempts t WHERE t.run_item_id = i.id),
+    'reserve', (SELECT sum(t.reserve_nanos) FROM inference_attempts t WHERE t.run_item_id = i.id
+        AND t.accounting_state = 'outstanding'),
+    'upperEstimate', (SELECT max(t.upper_estimate) FROM inference_attempts t WHERE t.run_item_id = i.id)
+)
+FROM analysis_run_items i JOIN file_versions v ON v.id = i.file_version_id JOIN files f ON f.id = v.file_id
+WHERE i.run_id = ?1 AND i.rowid <= coalesce(?2 - 1, 9223372036854775807)
+ORDER BY i.rowid DESC LIMIT ?3";

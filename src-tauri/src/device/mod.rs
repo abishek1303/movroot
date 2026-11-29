@@ -381,6 +381,7 @@ impl DeviceState {
         work: Work,
         persistence: Option<&Result<crate::persistence::Store, crate::persistence::Error>>,
     ) -> Result<Discovery, DeviceError> {
+        let started_at = crate::persistence::now();
         let scanned =
             std::panic::catch_unwind(|| discovery::scan(&work.root, &work.operation.cancelled))
                 .unwrap_or(Err(DeviceError::Unavailable));
@@ -405,7 +406,7 @@ impl DeviceState {
         if let Some(persistence) = persistence {
             let reconciled = match (persistence, work.root.persistent_key()) {
                 (Ok(store), Ok(key)) => result
-                    .catalog_scan(key, label, &resources)
+                    .catalog_scan(started_at, key, label, &resources)
                     .map(|scan| {
                         workspace = tauri::async_runtime::block_on(store.reconcile(scan)).ok();
                         workspace.is_some()
