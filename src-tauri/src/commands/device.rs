@@ -23,9 +23,11 @@ pub async fn select_device_scope(
     }
     let SelectRequest {} = request;
     let app = window.app_handle().clone();
+    let modal = super::file_analysis::ReviewSlot::acquire()?;
     let ticket = app.state::<DeviceState>().begin_picker()?;
     let worker_app = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
+        let _modal = modal;
         let app = worker_app;
         let path = app
             .dialog()
@@ -34,7 +36,11 @@ pub async fn select_device_scope(
             .set_can_create_directories(false)
             .blocking_pick_folder()
             .and_then(|path| path.into_path().ok());
-        app.state::<DeviceState>().finish_picker(ticket, path)
+        let selected = app.state::<DeviceState>().finish_picker(ticket, path)?;
+        if matches!(&selected, Selection::Selected { .. }) {
+            app.state::<crate::analysis::run::Registry>().revoke(None);
+        }
+        Ok(selected)
     })
     .await;
     result.unwrap_or_else(|_| {
@@ -48,7 +54,13 @@ pub fn clear_device_scope(window: WebviewWindow, request: ClearRequest) -> Resul
     if window.label() != "main" {
         return Err(DeviceError::PermissionDenied);
     }
-    window.state::<DeviceState>().clear(&request.scope_id)
+    window.state::<DeviceState>().clear(&request.scope_id)?;
+    if let Ok(scope) = uuid::Uuid::parse_str(&request.scope_id) {
+        window
+            .state::<crate::analysis::run::Registry>()
+            .revoke(Some(scope));
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -73,6 +85,12 @@ pub async fn discover_device_files(
     else {
         return Ok(crate::device::Discovery::cancelled());
     };
+    if let Ok(scope) = uuid::Uuid::parse_str(&request.scope_id) {
+        window
+            .state::<crate::analysis::run::Registry>()
+            .drain_scope(scope)
+            .await;
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let store = window.state::<Result<crate::persistence::Store, crate::persistence::Error>>();
         window
@@ -125,7 +143,12 @@ pub async fn read_device_file(
             Some(&request.file_id),
         )?
         .ok_or(DeviceError::Cancelled)?;
+    let read = crate::device::resources::READS
+        .acquire()
+        .await
+        .map_err(|_| DeviceError::Unavailable)?;
     tauri::async_runtime::spawn_blocking(move || {
+        let _read = read;
         window
             .state::<DeviceState>()
             .run_read(work, request.max_bytes, request.mode)

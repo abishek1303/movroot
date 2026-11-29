@@ -135,3 +135,21 @@ The provider panel uses the existing native credential status and diagnostic ses
 Rust commits a file-analysis reserve before entering transport. The reservation transaction combines current-process reconciled estimates with outstanding file-analysis reserves across all launches. A failed request can still reconcile valid usage when Meta returns it. A request that may have been sent and has no usable usage retains its allowance. The shared pricing fixture retains the dated estimate rules and the synthetic diagnostic keeps its separate usage controls.
 
 For a bounded successful provider response, Rust extracts the semantic object and stages it in the same transaction as usage reconciliation. The TypeScript adapter validates the exact staged object with Zod and sends a receipt and verdict. Publication verifies the current scoped resource and source digest. An interrupted session can return a staged result to Zod after the user reopens the matching folder. Compatible published results can be reused without external submission or credentials. Deployment of a new model, wire schema, or semantic/preparation pipeline revision invalidates reuse for that profile. Neither the application database nor its migrations handle API credentials.
+
+### Durable send boundary
+
+The native file path commits a possible-send marker before entering transport. Cancellation, timeout and network loss after that boundary retain the reserve when usage is unknown. Startup releases new-format reservations that never reached the boundary and retains ambiguous legacy reserves on migration. This change uses the existing serial file workflow and pricing policy.
+
+Each paid file batch now requires a native confirmation that shows the eligible count and local threshold. File and synthetic diagnostic starts share 500 ms minimum spacing. HTTP 429 uses at least 30 seconds of cooldown and can extend an existing deadline. The multi-request probing policy belongs to the pending scheduler.
+
+## M3.3 native file-analysis runs
+
+The desktop Analyze path uses native cohort review and bounded scheduling. File jobs use the same Meta profile and pricing as M3.2. Native transport reads bounded error bodies for usable usage and stages semantics only for successful, valid envelopes. TypeScript applies Zod to the exact staged semantic value and returns a receipt verdict. Scoped publication is checked again on the writer before commit.
+
+The process shares minimum 500 ms dispatch pacing and throttling state between diagnostic and file sends. File runs use bounded concurrency and probe for recovery with a fresh item after a coalesced 429 cooldown. Previous possibly sent attempts require explicit per-file retry consent. The local budget threshold includes current estimates and outstanding reserves and is checked transactionally before each send. The milestone uses synthetic fixtures and offline tests.
+
+## M4 organization requests
+
+Organization uses the same native HTTP client and `muse-ember-1.0` credential lease as Analyze. Its Responses requests are stateless text-only calls with `store`, `stream` and `background` disabled, no tools, and four strict stage schemas in `fixtures/organization-v1.json`. The scopes, output budgets and evidence differ from individual analysis. Native preflight checks the source digests and builds semantic cards from compatible published analysis. The request omits source bytes, filenames, disk paths and durable file identities. A separate native consent dialog covers paid generation and discloses new estimates, retained holds and continuation exposure.
+
+Organization shares 500 ms provider pacing, cooldown, the durable ledger, and the possible-send marker. Individual organization requests have a 150-second timeout and share the existing 256 KiB response cap. A valid structured candidate is staged and must pass a matching renderer validation receipt before publication. A malformed or exhausted stage still settles usable usage. Unknown usage retains the possible-send reserve. The fake provider used in native tests does not run in production.

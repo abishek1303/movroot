@@ -23,13 +23,20 @@ pub(crate) struct Scan {
 }
 
 impl Store {
+    #[cfg(test)]
     pub(crate) async fn reconcile(&self, scan: Scan) -> Result<String> {
+        self.reconcile_bound(scan)
+            .await
+            .map(|(workspace, _)| workspace)
+    }
+
+    pub(crate) async fn reconcile_bound(&self, scan: Scan) -> Result<(String, i64)> {
         self.write(move |transaction| reconcile(transaction, scan))
             .await
     }
 }
 
-fn reconcile(transaction: &rusqlite::Transaction<'_>, scan: Scan) -> Result<String> {
+fn reconcile(transaction: &rusqlite::Transaction<'_>, scan: Scan) -> Result<(String, i64)> {
     let observed = now();
     let workspace: String = transaction.query_row(
         "INSERT INTO workspaces(id, root_key, label, created_at, last_opened_at, last_scan_at, last_scan_status)
@@ -157,26 +164,43 @@ fn reconcile(transaction: &rusqlite::Transaction<'_>, scan: Scan) -> Result<Stri
         params![scan_id, workspace],
     )?;
     transaction.execute("DELETE FROM scan_entries", [])?;
-    Ok(workspace)
+    Ok((workspace, scan_id))
 }
 
 impl Store {
+    #[cfg(test)]
     pub(crate) async fn current_version(
         &self,
         workspace: String,
         object_key: Vec<u8>,
         stamp: Vec<u8>,
     ) -> Result<Option<String>> {
+        Ok(self
+            .versions_for_analysis(workspace, vec![(object_key, stamp)])
+            .await?
+            .pop()
+            .flatten())
+    }
+
+    pub(crate) async fn versions_for_analysis(
+        &self,
+        workspace: String,
+        identities: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<Vec<Option<String>>> {
         self.read(move |connection| {
-            Ok(connection
-                .query_row(
-                    "SELECT v.id FROM file_versions v JOIN files f ON f.id = v.file_id
+            let mut statement = connection.prepare_cached(
+                "SELECT v.id FROM file_versions v JOIN files f ON f.id = v.file_id
                  WHERE f.workspace_id = ?1 AND f.object_key = ?2 AND f.removed_at IS NULL
                    AND v.superseded_at IS NULL AND v.stat_stamp = ?3",
-                    params![workspace, object_key, stamp],
-                    |row| row.get(0),
-                )
-                .optional()?)
+            )?;
+            identities
+                .into_iter()
+                .map(|(object_key, stamp)| {
+                    Ok(statement
+                        .query_row(params![workspace, object_key, stamp], |row| row.get(0))
+                        .optional()?)
+                })
+                .collect()
         })
         .await
     }

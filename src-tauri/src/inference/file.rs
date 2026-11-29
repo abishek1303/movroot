@@ -169,8 +169,7 @@ pub(crate) static PRICING: LazyLock<Pricing> = LazyLock::new(|| {
         .expect("bundled Ember pricing configuration")
 });
 
-pub(crate) fn decode_usage(body: &str) -> Option<Usage> {
-    let root: serde_json::Value = serde_json::from_str(body).ok()?;
+pub(crate) fn decode_usage(root: &Value) -> Option<Usage> {
     if root.get("model")?.as_str()? != CONFIG.model {
         return None;
     }
@@ -225,60 +224,11 @@ pub(crate) fn decode_usage(body: &str) -> Option<Usage> {
     })
 }
 
-pub(crate) fn semantic_candidate(body: &str) -> Option<Value> {
-    let response: Value = serde_json::from_str(body).ok()?;
-    if response.get("model")?.as_str()? != CONFIG.model
-        || response.get("status")?.as_str()? != "completed"
-    {
-        return None;
-    }
-    let output = response.get("output")?.as_array()?;
-    if output.len() > 64 {
-        return None;
-    }
-    let mut text = String::new();
-    for item in output {
-        match item.get("type")?.as_str()? {
-            "reasoning" => continue,
-            "message" => {}
-            _ => return None,
-        }
-        if item.get("role")?.as_str()? != "assistant" {
-            return None;
-        }
-        let phase = item.get("phase").filter(|value| !value.is_null());
-        let status = item.get("status");
-        if phase.is_some_and(|value| !matches!(value.as_str(), Some("commentary" | "final_answer")))
-            || status.is_some_and(|value| {
-                !matches!(
-                    value.as_str(),
-                    Some("completed" | "incomplete" | "in_progress")
-                )
-            })
-        {
-            return None;
-        }
-        let content = item.get("content")?.as_array()?;
-        if content.len() > 32 {
-            return None;
-        }
-        let commentary = phase.and_then(Value::as_str) == Some("commentary");
-        if !commentary && status.is_some_and(|value| value.as_str() != Some("completed")) {
-            return None;
-        }
-        for part in content {
-            if part.get("type")?.as_str()? != "output_text" {
-                return None;
-            }
-            let part = part.get("text")?.as_str()?;
-            if !commentary {
-                text.push_str(part);
-            }
-        }
-    }
-    let value: Value = serde_json::from_str(&text).ok()?;
-    validate_semantic(&value)?;
-    Some(value)
+pub(crate) fn semantic_candidate(response: &Value) -> Result<Value, &'static str> {
+    let text = super::responses::final_text(response, &CONFIG.model)?;
+    let value: Value = serde_json::from_str(&text).map_err(|_| "invalidJson")?;
+    validate_semantic(&value).ok_or("schemaMismatch")?;
+    Ok(value)
 }
 
 pub(crate) fn validate_semantic(value: &Value) -> Option<()> {
@@ -349,12 +299,12 @@ mod tests {
                   "content": [{ "type": "output_text", "text": semantic.to_string() }] }
             ]
         });
-        assert_eq!(semantic_candidate(&response.to_string()), Some(semantic));
-        assert_eq!(decode_usage(&response.to_string()).unwrap().cost, 40_000);
+        assert_eq!(semantic_candidate(&response).ok(), Some(semantic));
+        assert_eq!(decode_usage(&response).unwrap().cost, 40_000);
         response["output"][2]["content"][0]["type"] = json!("refusal");
-        assert!(semantic_candidate(&response.to_string()).is_none());
-        assert_eq!(decode_usage(&response.to_string()).unwrap().cost, 40_000);
+        assert!(semantic_candidate(&response).ok().is_none());
+        assert_eq!(decode_usage(&response).unwrap().cost, 40_000);
         response["model"] = json!("different-model");
-        assert!(decode_usage(&response.to_string()).is_none());
+        assert!(decode_usage(&response).is_none());
     }
 }

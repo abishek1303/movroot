@@ -2,10 +2,14 @@ use super::{Error, Result, Store, now};
 use rusqlite::{OptionalExtension, params};
 use uuid::Uuid;
 
+#[derive(Clone)]
 pub(crate) struct RunFile {
     pub version: String,
     pub representation: &'static str,
     pub digest: [u8; 32],
+    pub reused: Option<Uuid>,
+    pub ordinal: Option<usize>,
+    pub excluded: Option<&'static str>,
 }
 
 pub(crate) struct Run {
@@ -19,6 +23,7 @@ pub(crate) struct Run {
     pub budget: i64,
     pub image_mode: &'static str,
     pub files: Vec<RunFile>,
+    pub parent: Option<Uuid>,
 }
 
 pub(crate) struct Usage {
@@ -39,11 +44,22 @@ pub(crate) struct Candidate {
 pub(crate) enum Reservation {
     Reserved(Uuid),
     BudgetExceeded,
+    WaitForSettlement,
     Unavailable,
 }
 
 impl Store {
+    #[cfg(test)]
     pub(crate) async fn begin_run(&self, run: Run) -> Result<Vec<Uuid>> {
+        Ok(self
+            .begin_run_bound(run)
+            .await?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect())
+    }
+
+    pub(crate) async fn begin_run_bound(&self, run: Run) -> Result<Vec<(Uuid, String)>> {
         self.write(move |transaction| {
             let profile: String = transaction.query_row(
                 "INSERT INTO analysis_profiles VALUES (?1, ?2, ?3, ?4, ?5)
@@ -55,9 +71,9 @@ impl Store {
             let id = run.id.to_string();
             transaction.execute(
                 "INSERT INTO analysis_runs(id, workspace_id, profile_id, process_id, state,
-                    budget_nanos, requested_image_mode, started_at)
-                 VALUES (?1, ?2, ?3, ?4, 'running', ?5, ?6, ?7)",
-                params![id, run.workspace, profile, run.process.to_string(), run.budget, run.image_mode, now()],
+                    budget_nanos, requested_image_mode, started_at, parent_run_id)
+                 VALUES (?1, ?2, ?3, ?4, 'running', ?5, ?6, ?7, ?8)",
+                params![id, run.workspace, profile, run.process.to_string(), run.budget, run.image_mode, now(), run.parent.map(|id| id.to_string())],
             )?;
             let mut items = Vec::with_capacity(run.files.len());
             for (ordinal, file) in run.files.into_iter().enumerate() {
@@ -68,7 +84,9 @@ impl Store {
                     params![file.version, run.workspace], |row| row.get(0),
                 ).optional()?;
                 let Some(expected) = expected else { return Err(Error::Unavailable); };
-                let version = if expected.as_deref().is_some_and(|digest| digest != file.digest) {
+                let version = if file.excluded.is_some() {
+                    file.version
+                } else if expected.as_deref().is_some_and(|digest| digest != file.digest) {
                     super::catalog::replace_digest(transaction, &file.version, file.digest)?
                 } else {
                     transaction.execute(
@@ -78,22 +96,47 @@ impl Store {
                     file.version
                 };
                 transaction.execute(
-                    "INSERT INTO analysis_run_items(id, run_id, file_version_id, ordinal, representation, state, display_name)
-                     SELECT ?1, ?2, ?3, ?4, ?5, 'queued', f.display_name FROM file_versions v
+                    "INSERT INTO analysis_run_items(id, run_id, file_version_id, ordinal, representation, state, display_name, reused_result_id, completion_source, failure_code)
+                     SELECT ?1, ?2, ?3, ?4, ?5, CASE WHEN ?7 IS NOT NULL THEN 'skipped' WHEN ?6 IS NULL THEN 'queued' ELSE 'succeeded' END, f.display_name,
+                            ?6, CASE WHEN ?6 IS NULL THEN NULL ELSE 'cache' END, ?7 FROM file_versions v
                      JOIN files f ON f.id = v.file_id WHERE v.id = ?3",
-                    params![item.to_string(), id, version, ordinal as i64, file.representation],
+                    params![item.to_string(), id, version, file.ordinal.unwrap_or(ordinal) as i64, file.representation, file.reused.map(|id| id.to_string()), file.excluded],
                 )?;
-                items.push(item);
+                items.push((item, version));
             }
             Ok(items)
         }).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn reserve(
         &self,
         item: Uuid,
         reserve: i64,
         pricing_revision: &'static str,
+    ) -> Result<Reservation> {
+        self.reserve_inner(item, reserve, pricing_revision, false, false)
+            .await
+    }
+
+    pub(crate) async fn reserve_scheduled(
+        &self,
+        item: Uuid,
+        reserve: i64,
+        pricing_revision: &'static str,
+        retry: bool,
+    ) -> Result<Reservation> {
+        self.reserve_inner(item, reserve, pricing_revision, true, retry)
+            .await
+    }
+
+    async fn reserve_inner(
+        &self,
+        item: Uuid,
+        reserve: i64,
+        pricing_revision: &'static str,
+        scheduled: bool,
+        retry: bool,
     ) -> Result<Reservation> {
         let write_failed = self.write_failed.clone();
         self.write(move |transaction| {
@@ -103,7 +146,15 @@ impl Store {
                 "SELECT r.process_id, r.budget_nanos
                  FROM analysis_run_items i JOIN analysis_runs r ON r.id = i.run_id
                  JOIN file_versions v ON v.id = i.file_version_id JOIN files f ON f.id = v.file_id
-                 WHERE i.id = ?1 AND i.state = 'queued' AND r.state = 'running'
+                 WHERE i.id = ?1 AND i.state = 'queued'
+                   AND (NOT ?2 OR ?3 OR NOT EXISTS (
+                       SELECT 1 FROM analysis_run_items prior
+                       JOIN analysis_runs prior_run ON prior.run_id = prior_run.id
+                       JOIN inference_attempts a ON a.run_item_id = prior.id
+                       WHERE prior.file_version_id = i.file_version_id
+                         AND prior.representation = i.representation AND prior_run.profile_id = r.profile_id
+                         AND a.transport_state NOT IN ('reserved', 'notSent')
+                   )) AND r.state = 'running'
                    AND v.superseded_at IS NULL AND f.removed_at IS NULL
                    AND NOT EXISTS (
                      SELECT 1 FROM analysis_results a WHERE a.file_version_id = v.id
@@ -114,25 +165,35 @@ impl Store {
                      WHERE competing.file_version_id = v.id AND competing.representation = i.representation
                        AND owner.profile_id = r.profile_id AND competing.state = 'claimed'
                    )",
-                [&item], |row| Ok((row.get(0)?, row.get(1)?)),
+                params![item, scheduled, retry], |row| Ok((row.get(0)?, row.get(1)?)),
             ).optional()?;
             let Some((process, budget)) = run else {
                 return Ok(Reservation::Unavailable);
             };
             let accounted: i64 = transaction.query_row(
-                "SELECT COALESCE(SUM(a.estimated_nanos), 0) FROM inference_attempts a
-                 JOIN analysis_run_items i ON i.id = a.run_item_id
-                 JOIN analysis_runs r ON r.id = i.run_id
-                 WHERE r.process_id = ?1 AND a.accounting_state = 'reconciled'",
+                "SELECT COALESCE((SELECT amount FROM admission_estimates WHERE process_id = ?1), 0)",
                 [process], |row| row.get(0),
             )?;
             let outstanding: i64 = transaction.query_row(
-                "SELECT COALESCE(SUM(reserve_nanos), 0) FROM inference_attempts
-                 WHERE accounting_state = 'outstanding'",
+                "SELECT amount FROM admission_outstanding",
                 [], |row| row.get(0),
             )?;
             if accounted.checked_add(outstanding).and_then(|value| value.checked_add(reserve))
                 .is_none_or(|value| value > budget) {
+                if scheduled {
+                    let live: i64 = transaction.query_row(
+                        "SELECT coalesce(sum(a.reserve_nanos), 0) FROM inference_attempts a
+                         JOIN analysis_run_items i ON i.id = a.run_item_id
+                         WHERE i.run_id = (SELECT run_id FROM analysis_run_items WHERE id = ?1)
+                           AND a.transport_state IN ('reserved', 'possibleSend')
+                           AND a.accounting_state = 'outstanding'", [&item], |row| row.get(0),
+                    )?;
+                    if live > 0 && outstanding.checked_sub(live).filter(|amount| *amount >= 0)
+                        .and_then(|amount| accounted.checked_add(amount))
+                        .and_then(|value| value.checked_add(reserve)).is_some_and(|value| value <= budget) {
+                        return Ok(Reservation::WaitForSettlement);
+                    }
+                }
                 transaction.execute(
                     "UPDATE analysis_run_items SET state = 'skipped', failure_code = 'budgetExceeded' WHERE id = ?1",
                     [&item],
@@ -153,6 +214,34 @@ impl Store {
         }).await
     }
 
+    pub(crate) async fn requires_retry(
+        &self,
+        version: String,
+        digest: [u8; 32],
+        representation: &'static str,
+    ) -> Result<bool> {
+        self.read(move |db| {
+            use crate::inference::file;
+            Ok(db.query_row("SELECT EXISTS (
+                SELECT 1 FROM file_versions v JOIN analysis_run_items i ON i.file_version_id = v.id
+                JOIN analysis_runs r ON r.id = i.run_id JOIN analysis_profiles p ON p.id = r.profile_id
+                JOIN inference_attempts a ON a.run_item_id = i.id
+                WHERE v.id = ?1 AND v.source_sha256 = ?2 AND i.representation = ?3
+                  AND p.provider_key = ?4 AND p.model_key = ?5 AND p.semantic_schema = ?6
+                  AND p.pipeline_revision = ?7 AND a.transport_state NOT IN ('reserved', 'notSent')
+                )", params![version, digest.as_slice(), representation, file::PROVIDER, file::CONFIG.model,
+                    file::CONFIG.name, file::CONFIG.pipeline_revision], |row| row.get(0))?)
+        }).await
+    }
+
+    pub(crate) async fn fail_queued(&self, item: Uuid, reason: &'static str) -> Result<()> {
+        self.write(move |db| {
+            db.execute("UPDATE analysis_run_items SET state = 'failed', failure_code = ?2 WHERE id = ?1 AND state = 'queued'",
+                params![item.to_string(), reason])?;
+            Ok(())
+        }).await
+    }
+
     pub(crate) async fn settle(
         &self,
         attempt: Uuid,
@@ -164,42 +253,10 @@ impl Store {
         self.write(move |transaction| {
             let attempt = attempt.to_string();
             let at = now();
-            let transport = if !sent {
-                "notSent"
-            } else if failure.is_some() {
-                "failed"
-            } else {
-                "reply"
-            };
-            let accounting = if !sent {
-                "released"
-            } else if usage.is_some() {
-                "reconciled"
-            } else {
-                "outstanding"
-            };
-            let updated = transaction.execute(
-                "UPDATE inference_attempts SET transport_state = ?2, accounting_state = ?3,
-                    failure_code = ?4, settled_at = ?5, dispatched_at = CASE WHEN ?6 THEN ?5 END,
-                    input_tokens = ?7, output_tokens = ?8, cached_input_tokens = ?9,
-                    reasoning_tokens = ?10, estimated_nanos = ?11, upper_estimate = ?12
-                 WHERE id = ?1 AND transport_state IN ('reserved', 'possibleSend')",
-                params![
-                    attempt,
-                    transport,
-                    accounting,
-                    failure,
-                    at,
-                    sent,
-                    usage.as_ref().map(|u| u.input),
-                    usage.as_ref().map(|u| u.output),
-                    usage.as_ref().and_then(|u| u.cached),
-                    usage.as_ref().and_then(|u| u.reasoning),
-                    usage.as_ref().map(|u| u.cost),
-                    usage.is_some_and(|u| u.upper_estimate)
-                ],
+            let updated = super::attempts::settle_attempt(
+                transaction, &attempt, at, sent, failure, usage.as_ref(),
             )?;
-            if updated == 1 {
+            if updated {
                 transaction.execute(
                     "UPDATE analysis_run_items SET state = ?2, failure_code = ?3
                      WHERE id = (SELECT run_item_id FROM inference_attempts WHERE id = ?1)
@@ -217,7 +274,7 @@ impl Store {
                     ],
                 )?;
             }
-            if updated == 1
+            if updated
                 && let Some(candidate) = candidate
             {
                 let id = Uuid::new_v4();
@@ -239,6 +296,11 @@ impl Store {
                         at
                     ],
                 )?;
+                if inserted == 0 {
+                    transaction.execute("UPDATE analysis_run_items SET state = 'failed', failure_code = 'resultConflict'
+                        WHERE id = (SELECT run_item_id FROM inference_attempts WHERE id = ?1)
+                        AND state = 'awaitingValidation'", [attempt])?;
+                }
                 return Ok((inserted == 1).then_some(id));
             }
             Ok(None)
@@ -254,6 +316,108 @@ mod tests {
         catalog::{Observation, Scan},
         tests::Directory,
     };
+
+    #[test]
+    fn scheduled_admission_waits_for_a_live_reserve_to_settle() {
+        tauri::async_runtime::block_on(async {
+            let directory = Directory::new();
+            let store = Store::start(&directory.0).unwrap();
+            let workspace = store
+                .reconcile(Scan {
+                    root_key: vec![1],
+                    label: "Fixture".into(),
+                    status: "complete",
+                    started_at: now(),
+                    examined: 1,
+                    unavailable: 0,
+                    files: (1..=2)
+                        .map(|number| Observation {
+                            object_key: vec![number],
+                            name_key: vec![number],
+                            display_name: format!("{number}.txt"),
+                            extension: Some("txt".into()),
+                            size: Some(1),
+                            stamp: vec![1],
+                            preparation_suffix: "txt".into(),
+                        })
+                        .collect(),
+                })
+                .await
+                .unwrap();
+            let mut files = Vec::new();
+            for number in 1..=2 {
+                let version = store
+                    .current_version(workspace.clone(), vec![number], vec![1])
+                    .await
+                    .unwrap()
+                    .unwrap();
+                files.push(RunFile {
+                    version,
+                    representation: "standard",
+                    digest: [0; 32],
+                    reused: None,
+                    ordinal: None,
+                    excluded: None,
+                });
+            }
+            let run_id = Uuid::new_v4();
+            let items = store
+                .begin_run(Run {
+                    id: run_id,
+                    workspace,
+                    process: Uuid::new_v4(),
+                    provider: "meta",
+                    model: "muse-ember-1.0".into(),
+                    schema: "file_semantic_v1".into(),
+                    pipeline: 1,
+                    budget: 5_000_000,
+                    image_mode: "prepared",
+                    parent: None,
+                    files,
+                })
+                .await
+                .unwrap();
+            let waiting_item = items[1];
+            let reserved = match store
+                .reserve_scheduled(items[0], 2_912_000, "test", false)
+                .await
+                .unwrap()
+            {
+                Reservation::Reserved(id) => id,
+                _ => panic!("first slot can reserve"),
+            };
+            assert!(matches!(
+                store
+                    .reserve_scheduled(waiting_item, 2_912_000, "test", false)
+                    .await
+                    .unwrap(),
+                Reservation::WaitForSettlement
+            ));
+            assert!(store.mark_possible_send(reserved).await.unwrap());
+            store
+                .settle(
+                    reserved,
+                    true,
+                    None,
+                    Some(Usage {
+                        input: 1,
+                        output: 1,
+                        cached: None,
+                        reasoning: None,
+                        cost: 11_000,
+                        upper_estimate: false,
+                    }),
+                    None,
+                )
+                .await
+                .unwrap();
+            let second = store
+                .reserve_scheduled(waiting_item, 2_912_000, "test", false)
+                .await
+                .unwrap();
+            assert!(matches!(second, Reservation::Reserved(_)));
+        });
+    }
 
     #[test]
     fn overlapping_admissions_cannot_overspend_and_replay_cannot_change_settlement() {
@@ -293,6 +457,9 @@ mod tests {
                     version,
                     representation: "standard",
                     digest: [0; 32],
+                    reused: None,
+                    ordinal: None,
+                    excluded: None,
                 });
             }
             let run_id = Uuid::new_v4();
@@ -308,6 +475,7 @@ mod tests {
                     pipeline: 1,
                     budget: 5_000_000,
                     image_mode: "prepared",
+                    parent: None,
                     files,
                 })
                 .await
@@ -321,6 +489,8 @@ mod tests {
                 (Reservation::BudgetExceeded, Reservation::Reserved(id)) => (id, items[0]),
                 _ => panic!("only one reserve may fit"),
             };
+            assert!(store.mark_possible_send(attempt).await.unwrap());
+            assert!(!store.mark_possible_send(attempt).await.unwrap());
             store
                 .settle(
                     attempt,
@@ -386,7 +556,8 @@ mod tests {
 pub(crate) enum RunEnd {
     Finished,
     Cancelled,
-    Interrupted,
+    Interrupted(&'static str),
+    Stopped(&'static str),
 }
 
 impl Store {
@@ -395,14 +566,13 @@ impl Store {
             let id = id.to_string();
             let has_stop: bool = transaction.query_row(
                 "SELECT EXISTS(SELECT 1 FROM analysis_run_items
-                 WHERE run_id = ?1 AND failure_code IN (
-                   'budgetExceeded', 'rateLimited', 'authentication', 'accessDenied', 'busy', 'staleSession'
-                 ))", [&id], |row| row.get(0),
+                 WHERE run_id = ?1 AND failure_code = 'budgetExceeded')", [&id], |row| row.get(0),
             )?;
             let (pending, proposed, reason) = match end {
                 RunEnd::Cancelled => ("cancelled", "cancelled", "cancelled"),
-                RunEnd::Interrupted => ("interrupted", "interrupted", "revoked"),
-                RunEnd::Finished if has_stop => ("skipped", "stopped", "admissionStopped"),
+                RunEnd::Interrupted(reason) => ("interrupted", "interrupted", reason),
+                RunEnd::Stopped(reason) => ("skipped", "stopped", reason),
+                RunEnd::Finished if has_stop => ("skipped", "stopped", "budgetExceeded"),
                 RunEnd::Finished => ("interrupted", "completed", "finished"),
             };
             transaction.execute(
@@ -445,18 +615,17 @@ impl Store {
         self.read(move |connection| {
             Ok(connection.query_row(
                 "SELECT
-                 COALESCE(sum(CASE WHEN r.process_id = ?1 THEN a.input_tokens END), 0),
-                 COALESCE(sum(CASE WHEN r.process_id = ?1 THEN a.output_tokens END), 0),
-                 COALESCE(sum(CASE WHEN r.process_id = ?1 THEN a.cached_input_tokens END), 0),
-                 COALESCE(sum(CASE WHEN r.process_id = ?1 THEN a.reasoning_tokens END), 0),
-                 COALESCE(sum(CASE WHEN r.process_id = ?1 THEN a.estimated_nanos END), 0),
-                 COALESCE(sum(CASE WHEN a.accounting_state = 'outstanding' AND a.transport_state <> 'reserved' THEN a.reserve_nanos END), 0),
-                 COALESCE(sum(CASE WHEN a.accounting_state = 'outstanding' AND a.transport_state = 'reserved' THEN a.reserve_nanos END), 0),
+                 COALESCE(sum(CASE WHEN owner.process_id = ?1 THEN a.input_tokens END), 0),
+                 COALESCE(sum(CASE WHEN owner.process_id = ?1 THEN a.output_tokens END), 0),
+                 COALESCE(sum(CASE WHEN owner.process_id = ?1 THEN a.cached_input_tokens END), 0),
+                 COALESCE(sum(CASE WHEN owner.process_id = ?1 THEN a.reasoning_tokens END), 0),
+                 COALESCE(sum(CASE WHEN owner.process_id = ?1 THEN a.estimated_nanos END), 0),
+                 COALESCE(sum(CASE WHEN a.accounting_state = 'outstanding' AND NOT (owner.run_state = 'running' AND owner.owner_state = 'claimed' AND a.transport_state IN ('reserved', 'possibleSend')) THEN a.reserve_nanos END), 0),
+                 COALESCE(sum(CASE WHEN a.accounting_state = 'outstanding' AND owner.run_state = 'running' AND owner.owner_state = 'claimed' AND a.transport_state IN ('reserved', 'possibleSend') THEN a.reserve_nanos END), 0),
                  count(CASE WHEN a.accounting_state = 'outstanding' AND a.transport_state IN ('reply', 'failed') THEN 1 END),
-                 count(CASE WHEN a.accounting_state = 'outstanding' AND a.transport_state IN ('interrupted', 'possibleSend') THEN 1 END),
-                 COALESCE(max(CASE WHEN r.process_id = ?1 THEN a.upper_estimate END), 0)
-                 FROM inference_attempts a JOIN analysis_run_items i ON i.id = a.run_item_id
-                 JOIN analysis_runs r ON r.id = i.run_id",
+                 count(CASE WHEN a.accounting_state = 'outstanding' AND (a.transport_state = 'interrupted' OR (a.transport_state = 'possibleSend' AND owner.run_state <> 'running')) THEN 1 END),
+                 COALESCE(max(CASE WHEN owner.process_id = ?1 THEN a.upper_estimate END), 0)
+                 FROM inference_attempts a JOIN inference_attempt_context owner ON owner.attempt_id = a.id",
                 [process], |row| Ok(UsageSummary {
                     input: row.get(0)?, output: row.get(1)?, cached: row.get(2)?, reasoning: row.get(3)?,
                     estimated: row.get(4)?, reserved: row.get(5)?, in_flight: row.get(6)?, unresolved: row.get(7)?,

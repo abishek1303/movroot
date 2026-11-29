@@ -58,6 +58,7 @@ export const failureCodeSchema = z.enum([
   "requestLimit",
   "responseLimit",
   "budgetExceeded",
+  "retryRequired",
   "cancelled",
   "timeout",
   "network",
@@ -82,7 +83,7 @@ export const failureCodeSchema = z.enum([
 export const failureSchema = z.strictObject({
   code: failureCodeSchema,
   httpStatus: z.number().int().min(100).max(599).nullish(),
-  retryAfterSeconds: z.number().int().min(0).max(3600).nullish(),
+  retryAfterSeconds: z.number().int().min(0).max(4_294_967_295).nullish(),
 });
 export type Failure = z.infer<typeof failureSchema>;
 export type InferenceInput = z.infer<typeof inferenceInputSchema>;

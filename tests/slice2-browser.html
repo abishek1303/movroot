@@ -84,6 +84,8 @@
       };
       let listedFiles = [];
       const listingGeneration = "7843be3d-30b1-47c6-afbb-925aa87685c7";
+      let scheduled;
+      const nativeSession = "c7b199e7-e40b-4159-b13d-b10979ad60cf";
       let allow = false;
       let credential = "environment";
       const hold = (name) =>
@@ -116,7 +118,7 @@
                     generation: listingGeneration,
                     nextOffset: 256,
                   }
-                : listing;
+                : { ...listing, generation: listingGeneration };
             }
             case "read_device_listing_page": {
               const offset = payload.request.offset;
@@ -132,11 +134,139 @@
                 source: credential,
                 remainingDispatches: 20,
               };
-            case "prepare_file_analysis":
-              preparedSelections.push(payload.request.fileIds);
-              return hold("check");
-            case "approve_file_analysis":
-              return allow;
+            case "file_analysis_session":
+              return nativeSession;
+            case "start_file_analysis_run": {
+              const { scopeId, listingGeneration, fileIds } = payload.request;
+              preparedSelections.push(fileIds);
+              scheduled = {
+                phase: "preflight",
+                changes: [],
+                reason: null,
+                candidate: null,
+              };
+              const run = scheduled;
+              if (credential === "missing") {
+                run.phase = "terminal";
+                run.reason = "credentialMissing";
+              } else {
+                void hold("check").then((manifest) => {
+                  if (run.phase !== "preflight") return;
+                  run.changes = manifest.items.map((entry, index) => ({
+                    fileId: entry.fileId,
+                    sequence: index + 1,
+                    state: entry.status,
+                    entry,
+                    error: null,
+                    receipt: null,
+                    result: null,
+                  }));
+                  run.phase = manifest.items.some(
+                    (entry) => entry.status === "ready",
+                  )
+                    ? "awaitingConsent"
+                    : "terminal";
+                });
+              }
+              return {
+                scopeId,
+                listingGeneration,
+                sessionId: nativeSession,
+                runId: manifest.planId,
+              };
+            }
+            case "approve_file_analysis_run": {
+              const run = scheduled;
+              if (!allow) {
+                run.phase = "terminal";
+                run.reason = "declined";
+              } else {
+                run.phase = "running";
+                void hold("infer").then((outcome) => {
+                  if (outcome.dispatched) {
+                    const usage =
+                      outcome.reply && JSON.parse(outcome.reply.body).usage;
+                    if (usage) {
+                      ledger.input += usage.input_tokens;
+                      ledger.output += usage.output_tokens;
+                      ledger.estimated +=
+                        usage.input_tokens * 100 + usage.output_tokens * 500;
+                      ledger.upperEstimate = true;
+                    } else {
+                      ledger.reserved += 2912000;
+                      ledger.unresolved++;
+                    }
+                  }
+                  if (run.phase !== "running") return;
+                  if (outcome.reply && !outcome.error) {
+                    const envelope = JSON.parse(outcome.reply.body);
+                    const value =
+                      outcome.candidate ??
+                      JSON.parse(envelope.output[0].content[0].text);
+                    run.candidate = {
+                      receipt: outcome.receipt ?? manifest.planId,
+                      value,
+                    };
+                  } else {
+                    run.changes.push({
+                      fileId: run.changes.find((row) => row.state === "ready")
+                        .fileId,
+                      sequence: run.changes.length + 1,
+                      state: "failed",
+                      entry: null,
+                      error: outcome.error?.code ?? "invalidResponse",
+                      receipt: null,
+                      result: null,
+                    });
+                    run.phase = "terminal";
+                  }
+                });
+              }
+              return undefined;
+            }
+            case "file_analysis_run_updates":
+              return {
+                binding: payload.binding,
+                phase: scheduled.phase,
+                reason: scheduled.reason,
+                cursor: scheduled.changes.length,
+                highWater: scheduled.changes.length,
+                counts: {},
+                finalSequence:
+                  scheduled.phase === "terminal"
+                    ? scheduled.changes.length
+                    : null,
+                rows: scheduled.changes.filter(
+                  (row) => row.sequence > payload.afterSequence,
+                ),
+                candidates: scheduled.candidate ? [scheduled.candidate] : [],
+              };
+            case "validate_file_analysis_results": {
+              const candidate = scheduled.candidate;
+              const accepted = payload.verdicts[0]?.accepted;
+              scheduled.changes.push({
+                fileId: scheduled.changes.find((row) => row.state === "ready")
+                  .fileId,
+                sequence: scheduled.changes.length + 1,
+                state: accepted ? "succeeded" : "failed",
+                entry: null,
+                error: accepted ? null : "schemaMismatch",
+                receipt: candidate.receipt,
+                result: accepted ? candidate.value : null,
+              });
+              scheduled.candidate = null;
+              scheduled.phase = "terminal";
+              return payload.verdicts.map(() => true);
+            }
+            case "cancel_file_analysis_run":
+              if (scheduled.phase !== "terminal") {
+                scheduled.phase = "terminal";
+                scheduled.reason = "cancelled";
+                scheduled.candidate = null;
+              }
+              return undefined;
+            case "get_file_analysis_result":
+              return result;
             case "set_muse_ember_key":
               if (credential === "environment")
                 throw Error("Shadowed credential edit");
@@ -156,7 +286,6 @@
 
             case "cancel_device_operation":
             case "cancel_muse_ember_inference":
-            case "discard_file_analysis":
               return undefined;
             case "infer_muse_ember":
               return {
@@ -189,26 +318,8 @@
               return [];
             case "load_file_analysis_cache":
               return { entries: [], examined: payload.request.fileIds.length };
-            case "publish_file_analysis":
+            case "validate_recovered_file_analysis":
               return true;
-            case "infer_muse_ember_file": {
-              const outcome = await hold("infer");
-              if (outcome.dispatched) {
-                const usage =
-                  outcome.reply && JSON.parse(outcome.reply.body).usage;
-                if (usage) {
-                  ledger.input += usage.input_tokens;
-                  ledger.output += usage.output_tokens;
-                  ledger.estimated +=
-                    usage.input_tokens * 100 + usage.output_tokens * 500;
-                  ledger.upperEstimate = true;
-                } else {
-                  ledger.reserved += 2912000;
-                  ledger.unresolved++;
-                }
-              }
-              return outcome;
-            }
             default:
               throw new Error(command);
           }
@@ -642,7 +753,7 @@
             () => document.querySelectorAll(".browser-row").length === 80,
           );
           requireState(
-            !calls.includes("prepare_file_analysis"),
+            !calls.includes("start_file_analysis_run"),
             "Discovery started preparation",
           );
           document.querySelector("input[type=checkbox]").click();
@@ -655,10 +766,8 @@
           click("Analyze");
           await wait(() => visible("Configure API key"));
           requireState(
-            !calls.includes("prepare_file_analysis") &&
-              !calls.includes("approve_file_analysis") &&
-              !calls.includes("infer_muse_ember_file"),
-            "Missing key reached preparation, approval, or dispatch",
+            !calls.includes("approve_file_analysis_run") && !pending.infer,
+            "Missing key reached approval or dispatch",
           );
           await capture("missing-key");
           click("Configure API key");
@@ -678,10 +787,7 @@
           await flip();
           pending.check(manifest);
           await wait(() => visible("Transmission cancelled"));
-          requireState(
-            !calls.includes("infer_muse_ember_file"),
-            "Decline dispatched",
-          );
+          requireState(!pending.infer, "Decline dispatched");
           allow = true;
           delete pending.check;
           click("Analyze");

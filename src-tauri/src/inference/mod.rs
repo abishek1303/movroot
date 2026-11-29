@@ -1,16 +1,19 @@
 pub mod credentials;
 pub mod file;
+mod governor;
+pub(crate) mod responses;
 pub mod transport;
 
 use serde::Serialize;
 use std::{
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
 const DEFAULT_DISPATCH_LIMIT: u8 = 20;
+const MINIMUM_START_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,18 +37,30 @@ impl Failure {
 struct Session {
     id: Option<Uuid>,
     active: bool,
+    file_run: bool,
     requests: u32,
     cancel_next: bool,
     dispatches: u8,
     cooldown: Option<Instant>,
+    last_start: Option<Instant>,
+    recovery: governor::Recovery,
     cancellation: Option<(u32, oneshot::Sender<()>)>,
 }
 
-pub struct State(Mutex<Session>, u8);
+#[derive(Clone)]
+pub struct State(Arc<Mutex<Session>>, u8);
 
 impl Default for State {
     fn default() -> Self {
         Self::with_limit(DEFAULT_DISPATCH_LIMIT)
+    }
+}
+
+pub(crate) struct FileLease<'a>(&'a State);
+
+impl Drop for FileLease<'_> {
+    fn drop(&mut self) {
+        self.0.0.lock().unwrap().file_run = false;
     }
 }
 
@@ -56,18 +71,87 @@ pub struct Lease<'a> {
 
 impl State {
     pub fn with_limit(limit: u8) -> Self {
-        Self(Mutex::new(Session::default()), limit.clamp(1, 30))
+        Self(Arc::new(Mutex::new(Session::default())), limit.clamp(1, 30))
+    }
+
+    pub(crate) fn page_session(&self) -> Option<Uuid> {
+        self.0.lock().unwrap().id
+    }
+
+    pub(crate) fn begin_file_run(&self, id: Uuid) -> Result<FileLease<'_>, Failure> {
+        let mut state = self.0.lock().unwrap();
+        if state.id != Some(id) {
+            return Err(Failure::new("staleSession"));
+        }
+        if state.active || state.file_run {
+            return Err(Failure::new("busy"));
+        }
+        state.file_run = true;
+        Ok(FileLease(self))
+    }
+
+    pub(crate) fn file_send_delay(&self) -> Duration {
+        let state = self.0.lock().unwrap();
+        let now = Instant::now();
+        let pace = pacing_delay(state.last_start, now).unwrap_or_default();
+        pace.max(state.recovery.delay(now)).max(
+            state
+                .cooldown
+                .and_then(|until| until.checked_duration_since(now))
+                .unwrap_or_default(),
+        )
+    }
+
+    pub(crate) fn claim_file_send(&self, id: Uuid) -> Result<(), Failure> {
+        let mut state = self.0.lock().unwrap();
+        if state.id != Some(id) || !state.file_run {
+            return Err(Failure::new("staleSession"));
+        }
+        if state
+            .cooldown
+            .is_some_and(|deadline| deadline > Instant::now())
+        {
+            return Err(Failure::new("rateLimited"));
+        }
+        if pacing_delay(state.last_start, Instant::now()).is_some() {
+            return Err(Failure::new("busy"));
+        }
+        if !state.recovery.claim(Instant::now()) {
+            return Err(Failure::new("busy"));
+        }
+        state.last_start = Some(Instant::now());
+        Ok(())
+    }
+
+    pub(crate) fn finish_file_send(
+        &self,
+        status: Option<u16>,
+        code: Option<&str>,
+        hint: Option<u32>,
+    ) -> bool {
+        let transient = matches!(code, Some("network" | "timeout" | "providerUnavailable"));
+        self.0
+            .lock()
+            .unwrap()
+            .recovery
+            .complete(Instant::now(), status, transient, hint)
     }
 
     pub fn matches_session(&self, id: Uuid) -> bool {
         self.0.lock().unwrap().id == Some(id)
     }
 
-    pub fn observe_failure(&self, failure: &Failure) {
+    #[cfg(test)]
+    fn observe_failure(&self, failure: &Failure) {
         if failure.code == "rateLimited" {
-            let seconds = failure.retry_after_seconds.unwrap_or(30).max(1);
-            self.0.lock().unwrap().cooldown =
-                Some(Instant::now() + Duration::from_secs(seconds.into()));
+            let seconds = failure.retry_after_seconds.unwrap_or(30).max(30);
+            let deadline = Instant::now() + Duration::from_secs(seconds.into());
+            let mut session = self.0.lock().unwrap();
+            session.cooldown = Some(
+                session
+                    .cooldown
+                    .map_or(deadline, |active| active.max(deadline)),
+            );
         }
     }
 
@@ -94,7 +178,7 @@ impl State {
             .id
             .filter(|id| expected.is_none_or(|expected| expected == *id))
             .ok_or_else(|| Failure::new("staleSession"))?;
-        if session.active {
+        if session.active || (expected.is_some() && session.file_run) {
             return Err(Failure::new("busy"));
         }
         session.active = true;
@@ -117,7 +201,7 @@ impl State {
         if std::mem::take(&mut session.cancel_next) {
             return Err(Failure::new("cancelled"));
         }
-        if session.active {
+        if session.active || session.file_run {
             return Err(Failure::new("busy"));
         }
         if session.dispatches >= self.1 {
@@ -148,6 +232,13 @@ impl State {
     }
 }
 
+fn pacing_delay(last_start: Option<Instant>, now: Instant) -> Option<Duration> {
+    last_start
+        .and_then(|start| start.checked_add(MINIMUM_START_INTERVAL))
+        .and_then(|ready| ready.checked_duration_since(now))
+        .filter(|delay| !delay.is_zero())
+}
+
 impl Lease<'_> {
     pub fn session_id(&self) -> Uuid {
         self.id
@@ -161,6 +252,13 @@ impl Lease<'_> {
         Ok(self.state.1 - session.dispatches)
     }
 
+    pub async fn wait_for_pacing(&self) {
+        let last_start = self.state.0.lock().unwrap().last_start;
+        if let Some(delay) = pacing_delay(last_start, Instant::now()) {
+            tokio::time::sleep(delay).await;
+        }
+    }
+
     pub fn dispatch(&self) -> Result<(), Failure> {
         let mut session = self.state.0.lock().unwrap();
         if session.id != Some(self.id) || session.cancellation.is_none() {
@@ -168,6 +266,12 @@ impl Lease<'_> {
         }
         if session.dispatches >= self.state.1 {
             return Err(Failure::new("budgetExceeded"));
+        }
+        let recovery_delay = session.recovery.delay(Instant::now());
+        if !recovery_delay.is_zero() {
+            let mut failure = Failure::new("rateLimited");
+            failure.retry_after_seconds = u32::try_from(recovery_delay.as_secs()).ok();
+            return Err(failure);
         }
         if let Some(remaining) = session
             .cooldown
@@ -177,7 +281,11 @@ impl Lease<'_> {
             failure.retry_after_seconds = Some((remaining.as_secs() as u32 + 1).min(3600));
             return Err(failure);
         }
+        if !session.recovery.claim(Instant::now()) {
+            return Err(Failure::new("rateLimited"));
+        }
         session.dispatches += 1;
+        session.last_start = Some(Instant::now());
         Ok(())
     }
 }
@@ -193,6 +301,31 @@ impl Drop for Lease<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pacing_uses_the_last_admission_and_does_not_accumulate_a_burst() {
+        let start = Instant::now();
+        assert_eq!(pacing_delay(None, start), None);
+        assert_eq!(
+            pacing_delay(Some(start), start + Duration::from_millis(150)),
+            Some(Duration::from_millis(350))
+        );
+        let idle = start + Duration::from_secs(30);
+        assert_eq!(pacing_delay(Some(start), idle), None);
+        assert_eq!(pacing_delay(Some(idle), idle), Some(MINIMUM_START_INTERVAL));
+    }
+
+    #[test]
+    fn a_shorter_rate_limit_reply_cannot_shorten_existing_cooldown() {
+        let state = State::default();
+        let mut failure = Failure::new("rateLimited");
+        failure.retry_after_seconds = Some(120);
+        state.observe_failure(&failure);
+        let deadline = state.0.lock().unwrap().cooldown;
+        failure.retry_after_seconds = Some(1);
+        state.observe_failure(&failure);
+        assert_eq!(state.0.lock().unwrap().cooldown, deadline);
+    }
+
     #[test]
     fn reload_cancels_pending_inference_and_preserves_serialization() {
         let state = State::default();

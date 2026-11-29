@@ -1,6 +1,6 @@
 import type { MotionSignal } from "../../../components/motion/signals";
 import { categoryForResult } from "../application/preview";
-import type { FileProgress } from "../application/workflow";
+import type { FileProgress } from "../application/run";
 
 export function analysisMotionSignal(
   progress: FileProgress,

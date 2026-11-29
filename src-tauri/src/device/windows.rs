@@ -58,6 +58,15 @@ fn open_component(
     name: &OsStr,
     access: u32,
 ) -> Result<OwnedHandle, DeviceError> {
+    open_component_checked(parent, name, access, false)
+}
+
+fn open_component_checked(
+    parent: &OwnedHandle,
+    name: &OsStr,
+    access: u32,
+    report_missing: bool,
+) -> Result<OwnedHandle, DeviceError> {
     let mut name: Vec<u16> = name.encode_wide().collect();
     if name.is_empty()
         || name.len() > 255
@@ -107,6 +116,9 @@ fn open_component(
         }
         // This conversion takes a scalar NTSTATUS and has no pointer arguments.
         let code = unsafe { RtlNtStatusToDosError(status) };
+        if report_missing && code == 2 {
+            return Err(DeviceError::UnknownFile);
+        }
         return Err(io_error(io::Error::from_raw_os_error(code as i32)));
     }
     if child.is_null() || child == INVALID_HANDLE_VALUE {
@@ -517,4 +529,64 @@ pub(super) fn catalog_keys(identity: Identity) -> (Vec<u8>, Vec<u8>) {
             .flat_map(|v| v.to_le_bytes()),
     );
     (object, stamp)
+}
+
+impl Root {
+    pub(super) fn destination_absent(&self, name: &str) -> Result<bool, DeviceError> {
+        match open_component_checked(
+            &self._handle,
+            OsStr::new(name),
+            fs::FILE_READ_ATTRIBUTES,
+            true,
+        ) {
+            Ok(_) => Ok(false),
+            Err(DeviceError::UnknownFile) => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl Root {
+    pub(super) fn probe_destination(
+        &self,
+        parts: &[&str],
+    ) -> Result<super::Destination, DeviceError> {
+        use super::Destination;
+        let root: fs::FILE_ID_INFO = query(self._handle.as_raw_handle(), fs::FileIdInfo)?;
+        let mut owned = None;
+        for (index, part) in parts.iter().enumerate() {
+            let parent = owned.as_ref().unwrap_or(&self._handle);
+            let handle = match open_component_checked(
+                parent,
+                OsStr::new(part),
+                fs::FILE_READ_ATTRIBUTES | fs::FILE_TRAVERSE,
+                true,
+            ) {
+                Ok(handle) => handle,
+                Err(DeviceError::UnknownFile) => return Ok(Destination::Missing),
+                Err(error) => return Err(error),
+            };
+            let info: fs::FILE_ID_INFO = query(handle.as_raw_handle(), fs::FileIdInfo)?;
+            if info.VolumeSerialNumber != root.VolumeSerialNumber {
+                return Err(DeviceError::UnsupportedResource);
+            }
+            if attributes(&handle)? & fs::FILE_ATTRIBUTE_DIRECTORY == 0 {
+                return if index + 1 == parts.len() {
+                    Ok(Destination::Occupied)
+                } else {
+                    Err(DeviceError::UnsupportedResource)
+                };
+            }
+            if index + 1 == parts.len() {
+                let basic: fs::FILE_BASIC_INFO = query(handle.as_raw_handle(), fs::FileBasicInfo)?;
+                let mut key = vec![2];
+                key.extend(info.VolumeSerialNumber.to_le_bytes());
+                key.extend(info.FileId.Identifier);
+                key.extend(basic.CreationTime.to_le_bytes());
+                return Ok(Destination::Directory(key));
+            }
+            owned = Some(handle);
+        }
+        Err(DeviceError::InvalidRequest)
+    }
 }

@@ -87,7 +87,10 @@ export const tauriDevice: DeviceAdapter = {
         next = page.nextOffset;
       }
       if (signal.aborted) return { ok: false, error: "cancelled" };
-      return { ok: true, value: listing };
+      return {
+        ok: true,
+        value: { ...listing, ...(generation && { generation }) },
+      };
     } catch (error) {
       return { ok: false, error: normalizeError(error) };
     } finally {

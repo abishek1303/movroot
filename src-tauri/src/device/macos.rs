@@ -307,3 +307,66 @@ pub(super) fn catalog_keys(identity: Identity) -> (Vec<u8>, Vec<u8>) {
     );
     (object, stamp)
 }
+
+impl Root {
+    pub(super) fn destination_absent(&self, name: &str) -> Result<bool, DeviceError> {
+        match fs::statat(&self._fd, name, fs::AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => Ok(false),
+            Err(Errno::NOENT) => Ok(true),
+            Err(error) => Err(io_error(error)),
+        }
+    }
+}
+
+impl Root {
+    pub(super) fn probe_destination(
+        &self,
+        parts: &[&str],
+    ) -> Result<super::Destination, DeviceError> {
+        use super::Destination;
+        let root = fs::fstat(&self._fd).map_err(io_error)?;
+        let mut owned = None;
+        for (index, part) in parts.iter().enumerate() {
+            let parent = owned.as_ref().unwrap_or(&self._fd);
+            let info = match fs::statat(parent, *part, fs::AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(info) => info,
+                Err(Errno::NOENT) => return Ok(Destination::Missing),
+                Err(error) => return Err(io_error(error)),
+            };
+            if info.st_dev != root.st_dev || info.st_flags & 0x4000_0000 != 0 {
+                return Err(DeviceError::UnsupportedResource);
+            }
+            if fs::FileType::from_raw_mode(info.st_mode) != fs::FileType::Directory {
+                return if index + 1 == parts.len() {
+                    Ok(Destination::Occupied)
+                } else {
+                    Err(DeviceError::UnsupportedResource)
+                };
+            }
+            let fd = fs::openat(
+                parent,
+                *part,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(io_error)?;
+            let actual = fs::fstat(&fd).map_err(io_error)?;
+            if actual.st_dev != info.st_dev
+                || actual.st_ino != info.st_ino
+                || actual.st_flags & 0x4000_0000 != 0
+            {
+                return Err(DeviceError::ResourceChanged);
+            }
+            if index + 1 == parts.len() {
+                let mut key = vec![1];
+                key.extend((actual.st_dev as i64).to_le_bytes());
+                key.extend(actual.st_ino.to_le_bytes());
+                key.extend(actual.st_birthtime.to_le_bytes());
+                key.extend(actual.st_birthtime_nsec.to_le_bytes());
+                return Ok(Destination::Directory(key));
+            }
+            owned = Some(fd);
+        }
+        Err(DeviceError::InvalidRequest)
+    }
+}

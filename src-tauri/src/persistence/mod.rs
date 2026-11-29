@@ -1,3 +1,4 @@
+mod attempts;
 pub(crate) mod catalog;
 pub(crate) mod history;
 pub(crate) mod results;
@@ -18,6 +19,8 @@ const VERSION: i32 = MIGRATIONS.len() as i32;
 const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0001_initial.sql"),
     include_str!("migrations/0002_history.sql"),
+    include_str!("migrations/0003_scalable_inference.sql"),
+    include_str!("migrations/0004_semantic_organization.sql"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +49,7 @@ pub(crate) fn now() -> i64 {
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 type Result<T> = std::result::Result<T, Error>;
 
+#[derive(Clone)]
 pub(crate) struct Store {
     jobs: mpsc::Sender<Job>,
     pub(crate) process: uuid::Uuid,
@@ -142,11 +146,57 @@ fn open(directory: &Path) -> Result<(File, Connection)> {
     migrate(&mut connection, MIGRATIONS)?;
     connection.pragma_update(None, "journal_mode", "DELETE")?;
     recover(&mut connection)?;
+    connection.execute_batch(
+        "CREATE TEMP TABLE admission_outstanding (
+             amount INTEGER NOT NULL CHECK (amount >= 0)
+         ) STRICT;
+         INSERT INTO admission_outstanding
+         SELECT COALESCE(sum(reserve_nanos), 0) FROM inference_attempts
+         WHERE accounting_state = 'outstanding';
+         CREATE TEMP TABLE admission_estimates (
+             process_id TEXT PRIMARY KEY, amount INTEGER NOT NULL CHECK (amount >= 0)
+         ) STRICT;
+         INSERT INTO admission_estimates
+         SELECT owner.process_id, sum(a.estimated_nanos)
+         FROM inference_attempts a JOIN inference_attempt_context owner ON owner.attempt_id = a.id
+         WHERE a.accounting_state = 'reconciled' GROUP BY owner.process_id;
+         CREATE TEMP TRIGGER admission_estimate_settle
+         AFTER UPDATE OF accounting_state ON main.inference_attempts
+         WHEN OLD.accounting_state = 'outstanding' AND NEW.accounting_state = 'reconciled' BEGIN
+             INSERT INTO admission_estimates(process_id, amount)
+             SELECT owner.process_id, NEW.estimated_nanos
+             FROM inference_attempt_context owner WHERE owner.attempt_id = NEW.id
+             ON CONFLICT(process_id) DO UPDATE SET amount = amount + excluded.amount;
+         END;
+         CREATE TEMP TRIGGER admission_outstanding_insert AFTER INSERT ON main.inference_attempts
+         WHEN NEW.accounting_state = 'outstanding' BEGIN
+             UPDATE admission_outstanding SET amount = amount + NEW.reserve_nanos;
+         END;
+         CREATE TEMP TRIGGER admission_outstanding_settle
+         AFTER UPDATE OF accounting_state ON main.inference_attempts
+         WHEN OLD.accounting_state = 'outstanding' AND NEW.accounting_state <> 'outstanding' BEGIN
+             UPDATE admission_outstanding SET amount = amount - OLD.reserve_nanos;
+         END;",
+    )?;
     Ok((lock, connection))
 }
 
 fn migrate(connection: &mut Connection, migrations: &[&str]) -> Result<()> {
     loop {
+        let version: i32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if matches!(version, 2 | 3) && migrations.len() > version as usize {
+            let application: i32 =
+                connection.pragma_query_value(None, "application_id", |row| row.get(0))?;
+            if application != APPLICATION_ID {
+                return Err(Error::Incompatible);
+            }
+            connection.pragma_update(None, "foreign_keys", false)?;
+            let result =
+                migrate_referenced_table(connection, version, migrations[version as usize]);
+            connection.pragma_update(None, "foreign_keys", true)?;
+            result?;
+            continue;
+        }
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let application: i32 =
             transaction.pragma_query_value(None, "application_id", |row| row.get(0))?;
@@ -178,12 +228,45 @@ fn migrate(connection: &mut Connection, migrations: &[&str]) -> Result<()> {
     }
 }
 
+fn migrate_referenced_table(
+    connection: &mut Connection,
+    previous_version: i32,
+    migration: &str,
+) -> Result<()> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let application: i32 =
+        transaction.pragma_query_value(None, "application_id", |row| row.get(0))?;
+    let version: i32 = transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if application != APPLICATION_ID || version != previous_version {
+        return Err(Error::Incompatible);
+    }
+    transaction.execute_batch(migration)?;
+    let invalid: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
+        [],
+        |row| row.get(0),
+    )?;
+    if invalid {
+        return Err(Error::Incompatible);
+    }
+    transaction.pragma_update(None, "user_version", previous_version + 1)?;
+    transaction.commit()?;
+    Ok(())
+}
+
 fn recover(connection: &mut Connection) -> Result<()> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let recovered_at = now();
     transaction.execute(
-        "UPDATE inference_attempts SET transport_state = 'interrupted', settled_at = ?1
-         WHERE transport_state IN ('reserved', 'possibleSend')",
+        "UPDATE inference_attempts SET transport_state = 'notSent', accounting_state = 'released',
+             settled_at = ?1, failure_code = 'processExit'
+         WHERE transport_state = 'reserved'",
+        [recovered_at],
+    )?;
+    transaction.execute(
+        "UPDATE inference_attempts SET transport_state = 'interrupted', settled_at = ?1,
+             failure_code = 'processExit'
+         WHERE transport_state = 'possibleSend'",
         [recovered_at],
     )?;
     transaction.execute(
@@ -194,6 +277,17 @@ fn recover(connection: &mut Connection) -> Result<()> {
     )?;
     transaction.execute(
         "UPDATE analysis_runs SET state = 'interrupted', finished_at = ?1, stop_reason = 'processExit'
+         WHERE state = 'running'",
+        [recovered_at],
+    )?;
+    transaction.execute(
+        "UPDATE organization_steps SET state = 'interrupted'
+         WHERE state IN ('queued', 'claimed', 'awaitingValidation')
+           AND run_id IN (SELECT id FROM organization_runs WHERE state = 'running')",
+        [],
+    )?;
+    transaction.execute(
+        "UPDATE organization_runs SET state = 'interrupted', finished_at = ?1, stop_reason = 'processExit'
          WHERE state = 'running'",
         [recovered_at],
     )?;
@@ -223,7 +317,7 @@ mod tests {
     fn migration_configures_connection_and_refuses_newer_version() {
         let directory = Directory::new();
         {
-            let (_lock, connection) = open(&directory.0).unwrap();
+            let (lock, connection) = open(&directory.0).unwrap();
             for (pragma, expected) in [
                 ("user_version", VERSION),
                 ("foreign_keys", 1),
@@ -235,6 +329,8 @@ mod tests {
                 assert_eq!(actual, expected, "{pragma}");
             }
             assert!(matches!(open(&directory.0), Err(Error::Busy)));
+            drop(connection);
+            lock.unlock().unwrap();
         }
         {
             let (_lock, connection) = open(&directory.0).unwrap();
@@ -339,10 +435,122 @@ mod tests {
     }
 
     #[test]
-    fn recovery_retains_attempt_reserve_and_marks_work_interrupted() {
+    fn recovery_releases_new_unsent_reserves_and_preserves_legacy_reserves() {
+        for (version, transport, accounting) in [
+            (2, "interrupted", "outstanding"),
+            (3, "notSent", "released"),
+        ] {
+            check_recovery(version, transport, accounting);
+        }
+    }
+
+    #[test]
+    fn organization_attempts_use_shared_marker_settlement_and_restart_accounting() {
+        tauri::async_runtime::block_on(async {
+            use crate::persistence::{attempts::settle_attempt, runs::Usage};
+            let directory = Directory::new();
+            let store = Store::start(&directory.0).unwrap();
+            let attempt = uuid::Uuid::new_v4();
+            let pending = uuid::Uuid::new_v4();
+            let process = store.process.to_string();
+            store.write(move |transaction| {
+                transaction.execute_batch(
+                    "INSERT INTO workspaces(id, root_key, label, created_at, last_opened_at)
+                     VALUES ('workspace', X'01', 'Example', 1, 1);
+                     INSERT INTO discovery_runs(id, workspace_id, started_at, finished_at, status, examined, unavailable, file_count)
+                     VALUES (1, 'workspace', 1, 1, 'complete', 0, 0, 0);"
+                )?;
+                transaction.execute(
+                    "INSERT INTO organization_runs(id, workspace_id, scan_id, process_id, state, budget_nanos, manifest_json, started_at)
+                     VALUES ('org', 'workspace', 1, ?1, 'running', 50000000, '{}', 1)", [&process],
+                )?;
+                for (ordinal, id) in [attempt, pending].into_iter().enumerate() {
+                    let step = format!("step-{ordinal}");
+                    transaction.execute(
+                        "INSERT INTO organization_steps(id, run_id, kind, ordinal, state)
+                         VALUES (?1, 'org', 'assign', ?2, 'claimed')", rusqlite::params![step, ordinal as i64],
+                    )?;
+                    transaction.execute(
+                        "INSERT INTO inference_attempts(id, organization_step_id, attempt_no, transport_state, accounting_state, reserve_nanos, pricing_revision, reserved_at)
+                         VALUES (?1, ?2, 1, 'reserved', 'outstanding', 5000000, 'test', 1)",
+                        rusqlite::params![id.to_string(), step],
+                    )?;
+                }
+                Ok(())
+            }).await.unwrap();
+            assert!(store.mark_possible_send(attempt).await.unwrap());
+            assert!(!store.mark_possible_send(attempt).await.unwrap());
+            assert!(store.mark_possible_send(pending).await.unwrap());
+            store
+                .write(move |transaction| {
+                    let usage = Usage {
+                        input: 300,
+                        output: 20,
+                        cached: Some(0),
+                        reasoning: Some(0),
+                        cost: 40_000,
+                        upper_estimate: false,
+                    };
+                    assert!(settle_attempt(
+                        transaction,
+                        &attempt.to_string(),
+                        4,
+                        true,
+                        Some("invalidJson"),
+                        Some(&usage)
+                    )?);
+                    assert!(!settle_attempt(
+                        transaction,
+                        &attempt.to_string(),
+                        5,
+                        true,
+                        None,
+                        Some(&usage)
+                    )?);
+                    transaction.execute(
+                        "UPDATE organization_steps SET state = 'failed' WHERE id = 'step-0'",
+                        [],
+                    )?;
+                    let estimate: i64 = transaction.query_row(
+                        "SELECT amount FROM admission_estimates",
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    assert_eq!(estimate, 40_000);
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            // The Store owns the process lock until its writer exits.
+            drop(store);
+            let database = directory.0.join("movroot.sqlite3");
+            let mut connection = Connection::open(database).unwrap();
+            recover(&mut connection).unwrap();
+            let states: (String, String, String, i64) = connection.query_row(
+                "SELECT r.state, s.state, a.transport_state, a.reserve_nanos
+                 FROM inference_attempts a JOIN organization_steps s ON s.id = a.organization_step_id
+                 JOIN organization_runs r ON r.id = s.run_id
+                 WHERE a.id = ?1 AND a.accounting_state = 'outstanding'",
+                [pending.to_string()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            ).unwrap();
+            assert_eq!(
+                states,
+                (
+                    "interrupted".into(),
+                    "interrupted".into(),
+                    "interrupted".into(),
+                    5_000_000
+                )
+            );
+        });
+    }
+
+    fn check_recovery(version: usize, transport: &str, accounting: &str) {
         let directory = Directory::new();
+        std::fs::create_dir_all(&directory.0).unwrap();
         {
-            let (_lock, connection) = open(&directory.0).unwrap();
+            let mut connection = Connection::open(directory.0.join("movroot.sqlite3")).unwrap();
+            migrate(&mut connection, &MIGRATIONS[..version]).unwrap();
             connection.execute_batch(
                 "INSERT INTO workspaces(id, root_key, label, created_at, last_opened_at)
                    VALUES ('workspace', X'01', 'Example', 1, 1);
@@ -353,10 +561,16 @@ mod tests {
                  INSERT INTO analysis_profiles VALUES ('profile', 'meta', 'ember', 'file_semantic_v1', 1);
                  INSERT INTO analysis_runs(id, workspace_id, profile_id, process_id, state, budget_nanos, requested_image_mode, started_at)
                    VALUES ('run', 'workspace', 'profile', 'old-process', 'running', 10000000, 'prepared', 1);
+                 UPDATE analysis_runs SET rowid = 42 WHERE id = 'run';
                  INSERT INTO analysis_run_items(id, run_id, file_version_id, ordinal, representation, state)
                    VALUES ('item', 'run', 'version', 0, 'standard', 'claimed');
-                 INSERT INTO inference_attempts(id, run_item_id, attempt_no, transport_state, accounting_state, reserve_nanos, pricing_revision, reserved_at)
-                   VALUES ('attempt', 'item', 1, 'reserved', 'outstanding', 2912000, 'v1', 1);"
+                 INSERT INTO inference_attempts(rowid, id, run_item_id, attempt_no, transport_state, accounting_state, reserve_nanos, pricing_revision, reserved_at)
+                   VALUES (58, 'attempt', 'item', 1, 'reserved', 'outstanding', 2912000, 'v1', 1);
+                 INSERT INTO inference_attempts(rowid, id, run_item_id, attempt_no, transport_state, accounting_state, reserve_nanos,
+                     input_tokens, output_tokens, estimated_nanos, pricing_revision, reserved_at, dispatched_at, settled_at)
+                   VALUES (59, 'reply', 'item', 2, 'reply', 'reconciled', 2912000, 200, 30, 35000, 'v1', 2, 3, 4);
+                 INSERT INTO analysis_results VALUES ('result', 'version', 'profile', 'standard', 'reply',
+                     'published', 'text', '{}', '{}', 4, 5);"
             ).unwrap();
         }
         let (_lock, connection) = open(&directory.0).unwrap();
@@ -364,7 +578,7 @@ mod tests {
             .query_row(
                 "SELECT r.state, i.state, a.transport_state, a.accounting_state, a.reserve_nanos
                FROM analysis_runs r JOIN analysis_run_items i ON i.run_id = r.id
-               JOIN inference_attempts a ON a.run_item_id = i.id",
+               JOIN inference_attempts a ON a.run_item_id = i.id WHERE a.id = 'attempt'",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
@@ -374,10 +588,29 @@ mod tests {
             (
                 "interrupted".into(),
                 "interrupted".into(),
-                "interrupted".into(),
-                "outstanding".into(),
+                transport.into(),
+                accounting.into(),
                 2_912_000
             )
         );
+        let rowid: i64 = connection
+            .query_row("SELECT rowid FROM analysis_runs", [], |row| row.get(0))
+            .unwrap();
+        let attempt_rowid: i64 = connection.query_row(
+            "SELECT rowid FROM inference_attempts WHERE id = 'attempt' AND organization_step_id IS NULL",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(attempt_rowid, 58);
+        let historical_cost: (i64, i64, i64, i64) = connection.query_row(
+            "SELECT a.rowid, a.input_tokens, a.output_tokens, e.amount
+             FROM analysis_results r JOIN inference_attempts a ON a.id = r.source_attempt_id
+             JOIN admission_estimates e ON e.process_id = 'old-process'
+             WHERE r.id = 'result' AND a.organization_step_id IS NULL AND a.estimated_nanos = 35000",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        ).unwrap();
+        assert_eq!(historical_cost, (59, 200, 30, 35_000));
+        assert_eq!(rowid, 42);
     }
 }
+
+pub(crate) mod organization;

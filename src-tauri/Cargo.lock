@@ -2177,6 +2177,8 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "dotenvy",
+ "futures-util",
+ "icu_normalizer",
  "image",
  "keyring",
  "libc",

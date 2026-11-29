@@ -1,0 +1,100 @@
+import { z } from "zod";
+import type { FileId } from "../../discovery/application/contracts";
+
+export const organizationPlan = z.strictObject({
+  id: z.uuid(),
+  run: z.uuid(),
+  revision: z.number().int().nonnegative(),
+  approved: z.boolean(),
+  partial: z.boolean(),
+  folders: z
+    .array(
+      z.strictObject({
+        id: z.string(),
+        parent: z.string().nullable(),
+        name: z.string(),
+        kind: z.enum(["create", "existing"]),
+        why: z.string().nullable(),
+      }),
+    )
+    .max(128),
+  rows: z
+    .array(
+      z.strictObject({
+        file: z.uuid(),
+        version: z.uuid(),
+        listingFile: z.uuid().nullable(),
+        name: z.string(),
+        kind: z.enum([
+          "keep",
+          "place",
+          "review",
+          "held",
+          "reasoningIncomplete",
+          "inherited",
+        ]),
+        reason: z.string().nullable(),
+        folder: z.string().nullable(),
+        stem: z.string().nullable(),
+        useStem: z.boolean(),
+        decision: z.enum(["pending", "accepted", "rejected"]),
+        stale: z.boolean(),
+      }),
+    )
+    .max(10_000),
+});
+
+export type Plan = z.infer<typeof organizationPlan>;
+export type PlanRow = Plan["rows"][number];
+export type Decision = PlanRow["decision"];
+export type OrganizationScope = { scopeId: string; listingGeneration: string };
+export type Edit = {
+  plan: string;
+  revision: number;
+  file: FileId | string;
+  folder: string | null;
+  stem: string | null;
+  decision: Decision;
+};
+export interface OrganizationPort {
+  generate(
+    scope: OrganizationScope,
+    originalImages: boolean,
+    parent?: string,
+    base?: string,
+    excluded?: string[],
+  ): Promise<string>;
+  addFolder(
+    scope: OrganizationScope,
+    folder: NewOrganizationFolder,
+  ): Promise<void>;
+  cancel(scope: OrganizationScope): Promise<void>;
+  read(scope: OrganizationScope, plan?: string): Promise<Plan | null>;
+  edit(scope: OrganizationScope, edit: Edit): Promise<void>;
+  acceptMoves(
+    scope: OrganizationScope,
+    plan: string,
+    revision: number,
+  ): Promise<void>;
+  check(
+    scope: OrganizationScope,
+    plan: string,
+    revision: number,
+    acknowledged: boolean,
+  ): Promise<string>;
+  approve(
+    scope: OrganizationScope,
+    plan: string,
+    revision: number,
+    acknowledged: boolean,
+    validation: string,
+  ): Promise<void>;
+}
+
+export type NewOrganizationFolder = {
+  plan: string;
+  revision: number;
+  parent: string | null;
+  name: string;
+  existing: boolean;
+};

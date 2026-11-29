@@ -1,5 +1,20 @@
+import { z } from "zod";
 import type { FileId, ScopeId } from "../../discovery/application/contracts";
 import type { ImageMode, Ready, SemanticFileAnalysis } from "./contracts";
+
+const count = z.number().int().nonnegative();
+export const usageSchema = z.strictObject({
+  input: count,
+  output: count,
+  cached: count,
+  reasoning: count,
+  estimated: count,
+  reserved: count,
+  inFlight: count,
+  unresolved: count,
+  ambiguous: count,
+  upperEstimate: z.boolean(),
+});
 
 export const emptyTotals = {
   input: 0,
@@ -28,6 +43,7 @@ export interface FileAnalysisRepository {
       fileId: FileId;
       format: Ready["format"];
       coverage: Ready["coverage"];
+      receipt?: string;
       result: SemanticFileAnalysis;
     }[]
   >;

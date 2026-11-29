@@ -97,16 +97,32 @@ pub async fn infer_muse_ember(
         return Err(Failure::new("invalidCredential"));
     }
     let client = window.state::<reqwest::Client>();
-    tokio::select! {
+    let mut dispatched = false;
+    let result = tokio::select! {
         biased;
-        _ = &mut cancel => Err(Failure::new("cancelled")),
         reply = async {
+            lease.wait_for_pacing().await;
             lease.dispatch()?;
-            let reply = transport::send(&client, &key, body).await;
-            if let Err(failure) = &reply { binding.observe_failure(failure); }
-            reply
+            dispatched = true;
+            transport::send(&client, &key, body).await
         } => reply,
+        _ = &mut cancel => Err(Failure::new("cancelled")),
+    };
+    if dispatched {
+        match &result {
+            Ok(reply) => {
+                binding.finish_file_send(Some(reply.http_status), None, reply.cooldown);
+            }
+            Err(failure) => {
+                binding.finish_file_send(
+                    failure.http_status,
+                    Some(failure.code),
+                    failure.retry_after_seconds,
+                );
+            }
+        }
     }
+    result
 }
 
 #[tauri::command]

@@ -1,3 +1,6 @@
+import fileResponseFixtures from "../../../fixtures/file-analysis-responses.json";
+import { semanticAnalysis } from "../../features/file-analysis/application/contracts";
+import { interpretStructuredResponse } from "./muse-ember";
 import { describe, expect, it, vi } from "vitest";
 import fixtures from "../../../fixtures/inference-diagnostic.json";
 import { diagnosticInput } from "../../features/inference/application/diagnostic-input";
@@ -183,4 +186,23 @@ describe("Ember usage accounting", () => {
     ).toBeUndefined();
     expect(normalizeUsage({ ...usage, output_tokens: -1 })).toBeUndefined();
   });
+});
+
+it("keeps provider failure dispositions and pricing from shared fixtures", () => {
+  for (const fixture of fileResponseFixtures) {
+    const response = interpretStructuredResponse(
+      JSON.stringify({
+        ...fixture,
+        model,
+        usage: { input_tokens: 200, output_tokens: 40 },
+      }),
+      metrics,
+      semanticAnalysis,
+    );
+    expect(response).toMatchObject({
+      ok: false,
+      error: { code: fixture.expected },
+      metrics: { cost: { nanodollars: 40_000 } },
+    });
+  }
 });

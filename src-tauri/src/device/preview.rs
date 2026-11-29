@@ -16,6 +16,9 @@ pub(super) fn thumbnail(
     cancel: &AtomicBool,
     started: Instant,
 ) -> Result<Vec<u8>, DeviceError> {
+    let _image = super::resources::IMAGE
+        .lock()
+        .map_err(|_| DeviceError::Unavailable)?;
     read::check(cancel, started)?;
     let format = if input.starts_with(b"\x89PNG\r\n\x1a\n") {
         ImageFormat::Png

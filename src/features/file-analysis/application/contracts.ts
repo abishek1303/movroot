@@ -35,7 +35,7 @@ export const coverageSchema = z.discriminatedUnion("kind", [
   }),
 ]);
 const entry = { fileId: fileIdSchema, name: z.string(), extension: z.string() };
-const statuses = z.discriminatedUnion("status", [
+export const entrySchema = z.discriminatedUnion("status", [
   z.strictObject({
     ...entry,
     status: z.literal("ready"),
@@ -48,12 +48,7 @@ const statuses = z.discriminatedUnion("status", [
     error: deviceErrorSchema,
   }),
 ]);
-export const manifestSchema = z.strictObject({
-  planId: z.uuid(),
-  items: z.array(statuses).max(5),
-});
-export type Manifest = z.infer<typeof manifestSchema>;
-export type Entry = Manifest["items"][number];
+export type Entry = z.infer<typeof entrySchema>;
 export type Ready = Extract<Entry, { status: "ready" }>;
 
 const semanticIcon = z.enum([

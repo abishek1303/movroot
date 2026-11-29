@@ -1,307 +1,455 @@
+import type { FileProgress } from "../application/run";
+import type { OrganizationIntent } from "../../history/application/history";
+import { useEffect, useMemo, useState } from "react";
+import type { Discovery, FileId } from "../../discovery/application/contracts";
+import type {
+  Decision,
+  OrganizationPort,
+  OrganizationScope,
+  Plan,
+  PlanRow,
+} from "../../organization/application/organization";
 import { fileVisualKind } from "../../../components/motion/Artwork";
 import {
   FilesystemBrowser,
-  rowPageSize,
   FileTypeIcon,
+  rowPageSize,
 } from "./FilesystemBrowser";
-import { useLayoutEffect, useRef, useState } from "react";
-import type { Discovery, FileId } from "../../discovery/application/contracts";
-import { suggestedName } from "../application/contracts";
-import type { Entry } from "../application/contracts";
-import {
-  projectPreview,
-  selectableFiles,
-  selectionState,
-  toggleSelection,
-} from "../application/preview";
-import type { Draft, Drafts, ReviewNode } from "../application/preview";
-import type { FileProgress } from "../application/workflow";
 
-function IncludeCheckbox({
-  name,
-  ids,
-  excluded,
-  onToggle,
-}: {
-  name: string;
-  ids: FileId[];
-  excluded: ReadonlySet<FileId>;
-  onToggle: () => void;
-}) {
-  const { checked, mixed } = selectionState(ids, excluded);
-  if (!ids.length) return null;
-  return (
-    <input
-      type="checkbox"
-      aria-label={`Include ${name} in proposal`}
-      checked={checked}
-      ref={(input) => {
-        if (input) input.indeterminate = mixed;
-      }}
-      onChange={onToggle}
-    />
-  );
-}
+type File = Discovery["files"][number];
+type Leaf = { file: File; row?: PlanRow; name: string };
+type Branch = { id: string; name: string; folders: Branch[]; files: Leaf[] };
+
+const messages: Record<string, string> = {
+  analysisUnavailable: "Analyze files before generating a proposal.",
+  credentialMissing: "Add a Meta API key in Settings.",
+  resourceChanged:
+    "Some source files changed. Refresh the listing and analyze them again.",
+  destinationConflict:
+    "A proposed destination is already occupied. Edit or reject the affected placement.",
+  destinationUnverified: "Movroot could not verify a destination.",
+  invalidName: "Enter a filename that is valid on both platforms.",
+  stale: "The proposal is stale. Generate a fresh proposal.",
+  consentRequired:
+    "Saved stage inputs no longer match. Generate a fresh proposal.",
+  validationChanged:
+    "The checked destinations changed. Check the plan again before approving.",
+  budgetExceeded: "The organization run reached its admission limit.",
+  continuationChanged:
+    "The workspace or analyzed evidence changed. Generate a fresh proposal.",
+  cancelled: "Organization generation stopped.",
+  revisionConflict: "The proposal changed. Reload it before editing.",
+  persistenceUnavailable: "The local proposal store is unavailable.",
+};
 
 export function ReviewPreview({
+  organization,
+  intent,
+  scope,
   files,
   progress,
-  onBack,
+  originalImages,
   folder,
-  entries,
   busy,
+  onBack,
   onPreview,
   preview,
   onPreviewError,
   onPreviewLoad,
+  visible,
 }: {
-  files: Discovery["files"];
+  organization: OrganizationPort;
+  intent?: OrganizationIntent;
+  scope: OrganizationScope;
+  files: File[];
   progress: Partial<Record<FileId, FileProgress>>;
-  onBack: () => void;
+  originalImages: boolean;
   folder: string;
-  entries: Entry[];
   busy: boolean;
+  onBack: () => void;
   onPreview: (id: FileId, name: string) => void;
   preview?: { url: string; fileId: FileId };
   onPreviewError: () => void;
   onPreviewLoad: () => void;
+  visible: boolean;
 }) {
+  const [hasContinued, setHasContinued] = useState(false);
+  const continuation = hasContinued ? undefined : intent?.parent;
+  const [check, setCheck] = useState<{ revision: number; id: string }>();
+  const [plan, setPlan] = useState<Plan | null>(null);
+  const [excluded, setExcluded] = useState<Set<FileId>>(() => new Set());
+  const [processing, setProcessing] = useState(false);
+  const [generating, setGenerating] = useState(false);
+  const [message, setMessage] = useState("");
+  const [view, setView] = useState<"current" | "proposed">("current");
   const [query, setQuery] = useState("");
   const [page, setPage] = useState(0);
-  const [excluded, setExcluded] = useState<ReadonlySet<FileId>>(
-    () => new Set(),
-  );
-  const [edits, setEdits] = useState<Drafts>({});
   const [inspected, setInspected] = useState<FileId>();
-  const [form, setForm] = useState<Draft>();
-  const [message, setMessage] = useState("");
-  const tree = useRef<HTMLDivElement>(null);
-  const pendingFocus = useRef<{ id?: FileId; category?: string } | undefined>(
-    undefined,
-  );
-  const { unchanged, categories, drafts, destinations, issues } =
-    projectPreview(files, progress, edits, excluded);
-  const file = files.find((item) => item.fileId === inspected);
-  const entry = entries.find((item) => item.fileId === inspected);
-  const outcome = inspected ? progress[inspected] : undefined;
-  const result =
-    outcome?.state === "finished" && "result" in outcome.attempt
-      ? outcome.attempt.result
-      : undefined;
-  const draft = inspected ? drafts.get(inspected) : undefined;
+  const [form, setForm] = useState<{ folder: string; stem: string }>();
+  const [newFolder, setNewFolder] = useState("");
+  const [existing, setExisting] = useState(false);
+  const { scopeId, listingGeneration } = scope;
 
-  useLayoutEffect(() => {
-    const next = pendingFocus.current;
-    if (!next) return;
-    pendingFocus.current = undefined;
-    const inputs = [
-      ...(tree.current?.querySelectorAll<HTMLInputElement>("input") ?? []),
-    ];
-    const target = inputs.find((input) =>
-      next.id
-        ? input.closest("li")?.dataset.file === next.id
-        : input.closest("li")?.dataset.category === next.category,
+  useEffect(() => {
+    if (!visible) return;
+    let live = true;
+    void organization.read({ scopeId, listingGeneration }, intent?.plan).then(
+      (saved) => {
+        if (live) setPlan(saved);
+      },
+      () => {
+        if (live) setMessage("Could not open saved proposals.");
+      },
     );
-    (target ?? inputs[0])?.focus();
-  }, [excluded]);
+    return () => {
+      live = false;
+    };
+  }, [visible, organization, scopeId, listingGeneration, intent?.plan]);
 
-  function showFile(id: FileId) {
-    setInspected(id);
-    setForm(undefined);
+  function failure(error: unknown) {
+    setMessage(
+      messages[String(error)] ??
+        "Movroot could not complete this organization action.",
+    );
+  }
+
+  async function generate(extend = false, fresh = false) {
     setMessage("");
-  }
-
-  function saveDraft(id: FileId, value: Draft) {
-    const next = { ...edits, [id]: value };
-    const included = new Set(excluded);
-    included.delete(id);
-    const check = projectPreview(files, progress, next, included);
-    const issue = check.issues.get(id);
-    if (issue) {
-      setMessage(issue);
-      return;
-    }
-    setEdits(next);
-    setForm(undefined);
-    setMessage("");
-  }
-
-  function fileStatus(id: FileId) {
-    const state = progress[id];
-    if (issues.has(id)) return "Conflict";
-    if (excluded.has(id)) return "Not included";
-    if (state?.state === "finished") {
-      if ("error" in state.attempt)
-        return state.attempt.error.code === "cancelled"
-          ? "Cancelled"
-          : "Analysis failed";
-      return drafts.has(id) ? "" : "Unresolved";
-    }
-    if (
-      entries.some((item) => item.fileId === id && item.status === "excluded")
-    )
-      return "Excluded from analysis";
-    return state?.state === "skipped"
-      ? "Skipped"
-      : state?.state === "cancelled"
-        ? "Cancelled"
-        : "";
-  }
-
-  const leaf = (file: Discovery["files"][number]): ReviewNode => ({
-    kind: "file",
-    file,
-  });
-  const root: ReviewNode = {
-    kind: "folder",
-    name: folder,
-    children: [
-      ...[...categories].map(([name, children]): ReviewNode => ({
-        kind: "folder",
-        name,
-        children: children.map(leaf),
-      })),
-      ...unchanged.map(leaf),
-    ],
-  };
-  const moved = [...categories.values()].flat();
-  const originals = new Map(
-    files.map((file) => [file.fileId, file.displayName]),
-  );
-  const proposed = [...moved, ...unchanged];
-  const matching = proposed.filter((file) =>
-    [
-      file.displayName,
-      originals.get(file.fileId),
-      drafts.get(file.fileId)?.destination,
-    ].some((value) =>
-      value?.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()),
-    ),
-  );
-  const pageIds = new Set(
-    matching
-      .slice(page * rowPageSize, (page + 1) * rowPageSize)
-      .map((file) => file.fileId),
-  );
-  const renamed = proposed.filter(
-    (file) => file.displayName !== originals.get(file.fileId),
-  );
-  const changed = new Set([...moved, ...renamed].map((file) => file.fileId));
-  const includesPage = (node: ReviewNode): boolean =>
-    node.kind === "file"
-      ? pageIds.has(node.file.fileId)
-      : node.children.some(includesPage);
-
-  function renderNode(node: ReviewNode, isRoot = false) {
-    const ids = selectableFiles(node, drafts);
-    if (node.kind === "folder") {
-      const members = isRoot
-        ? ids
-        : [...drafts]
-            .filter(([, draft]) => draft.destination === node.name)
-            .map(([id]) => id);
-      return (
-        <li key={node.name} data-category={isRoot ? undefined : node.name}>
-          <div className="tree-folder">
-            <IncludeCheckbox
-              name={node.name}
-              ids={members}
-              excluded={excluded}
-              onToggle={() => {
-                if (!isRoot) pendingFocus.current = { category: node.name };
-                setExcluded(toggleSelection(members, excluded));
-              }}
-            />
-            <details open>
-              <summary>
-                <span className="folder-icon" aria-hidden="true" />
-                {node.name}{" "}
-                <small>
-                  {node.children.length}{" "}
-                  {isRoot ? "items" : "files · Proposed folder"}
-                </small>
-              </summary>
-              <ul>
-                {node.children
-                  .filter(includesPage)
-                  .map((child) => renderNode(child))}
-              </ul>
-            </details>
-          </div>
-        </li>
+    setProcessing(true);
+    setGenerating(true);
+    setCheck(undefined);
+    try {
+      const id = await organization.generate(
+        scope,
+        originalImages,
+        fresh ? undefined : continuation,
+        extend ? plan?.id : undefined,
+        extend || (!fresh && continuation) ? undefined : [...excluded],
       );
+      setPlan(await organization.read(scope, id));
+      if (continuation) setHasContinued(true);
+      setView("proposed");
+      setPage(0);
+      setForm(undefined);
+    } catch (error) {
+      failure(error);
+    } finally {
+      setGenerating(false);
+      setProcessing(false);
     }
-    const id = node.file.fileId;
-    const status = fileStatus(id);
+  }
+
+  const rows = useMemo(
+    () =>
+      new Map(
+        plan?.rows.flatMap((row) =>
+          row.listingFile ? [[row.listingFile, row] as const] : [],
+        ) ?? [],
+      ),
+    [plan],
+  );
+  const selected = inspected ? rows.get(inspected) : undefined;
+  const file = files.find((item) => item.fileId === inspected);
+  const analysis = inspected ? progress[inspected] : undefined;
+  const insight =
+    analysis?.state === "finished" && "result" in analysis.attempt
+      ? analysis.attempt.result
+      : undefined;
+  const folderNames = new Map<string, string>();
+  for (const node of plan?.folders ?? []) {
+    const parent = node.parent ? folderNames.get(node.parent) : undefined;
+    folderNames.set(node.id, parent ? `${parent} / ${node.name}` : node.name);
+  }
+  const root: Branch = { id: "", name: folder, folders: [], files: [] };
+  const branches = new Map(
+    plan?.folders.map((node) => [
+      node.id,
+      { id: node.id, name: node.name, folders: [], files: [] } satisfies Branch,
+    ]) ?? [],
+  );
+  for (const node of plan?.folders ?? []) {
+    const branch = branches.get(node.id);
+    if (branch)
+      ((node.parent && branches.get(node.parent)) || root).folders.push(branch);
+  }
+  const current = view === "current" || !plan;
+  const terms = query.trim().toLocaleLowerCase();
+  const leaves = files
+    .map((file): Leaf => {
+      const row = rows.get(file.fileId);
+      const use =
+        !current &&
+        row &&
+        !row.stale &&
+        row.decision !== "rejected" &&
+        (!plan?.approved || row.decision === "accepted");
+      const name =
+        use && row.useStem && row.stem
+          ? row.stem + (file.extension ? "." + file.extension : "")
+          : file.displayName;
+      return { file, row, name };
+    })
+    .filter((leaf) =>
+      [leaf.name, leaf.file.displayName].some((text) =>
+        text.toLocaleLowerCase().includes(terms),
+      ),
+    );
+  for (const leaf of leaves.slice(
+    page * rowPageSize,
+    (page + 1) * rowPageSize,
+  )) {
+    const row = leaf.row;
+    const branch =
+      !current &&
+      row &&
+      !row.stale &&
+      row.decision !== "rejected" &&
+      (!plan?.approved || row.decision === "accepted") &&
+      row.folder
+        ? branches.get(row.folder)
+        : null;
+    (branch || root).files.push(leaf);
+  }
+  if (current) root.folders = [];
+  const active =
+    plan?.rows.filter((row) => row.decision === "accepted").length ?? 0;
+  const pending = plan?.rows.some(
+    (row) => row.decision === "pending" && row.kind === "place",
+  );
+  const editable =
+    selected &&
+    !selected.stale &&
+    selected.kind !== "held" &&
+    selected.kind !== "inherited" &&
+    plan &&
+    !plan.approved;
+
+  async function edit(decision: Decision) {
+    if (!plan || !selected || !form) return;
+    setMessage("");
+    setProcessing(true);
+    try {
+      await organization.edit(scope, {
+        plan: plan.id,
+        revision: plan.revision,
+        file: selected.file,
+        folder: form.folder || null,
+        stem: form.stem.trim() || null,
+        decision,
+      });
+      setPlan(await organization.read(scope, plan.id));
+    } catch (error) {
+      failure(error);
+    } finally {
+      setProcessing(false);
+    }
+  }
+
+  function inspect(id: FileId) {
+    setInspected(id);
+    const row = rows.get(id);
+    setForm({
+      folder: row?.folder ?? "",
+      stem: row?.useStem ? (row.stem ?? "") : "",
+    });
+  }
+
+  async function addFolder() {
+    if (!plan || !form || !newFolder.trim()) return;
+    setMessage("");
+    setProcessing(true);
+    try {
+      await organization.addFolder(scope, {
+        plan: plan.id,
+        revision: plan.revision,
+        parent: form.folder || null,
+        name: newFolder.trim(),
+        existing,
+      });
+      setPlan(await organization.read(scope, plan.id));
+      setNewFolder("");
+    } catch (error) {
+      failure(error);
+    } finally {
+      setProcessing(false);
+    }
+  }
+
+  async function acceptMoves() {
+    if (!plan) return;
+    setProcessing(true);
+    setMessage("");
+    try {
+      await organization.acceptMoves(scope, plan.id, plan.revision);
+      setPlan(await organization.read(scope, plan.id));
+    } catch (error) {
+      failure(error);
+    } finally {
+      setProcessing(false);
+    }
+  }
+
+  async function approve(acknowledged: boolean) {
+    if (!plan) return;
+    setMessage("");
+    setProcessing(true);
+    try {
+      if (check?.revision === plan.revision) {
+        await organization.approve(
+          scope,
+          plan.id,
+          plan.revision,
+          acknowledged,
+          check.id,
+        );
+      } else {
+        const id = await organization.check(
+          scope,
+          plan.id,
+          plan.revision,
+          acknowledged,
+        );
+        setCheck({ revision: plan.revision, id });
+        setMessage("Destinations checked.");
+        return;
+      }
+      setPlan(await organization.read(scope, plan.id));
+      setMessage("Organization plan approved.");
+    } catch (error) {
+      setCheck(undefined);
+      failure(error);
+    } finally {
+      setProcessing(false);
+    }
+  }
+
+  function renderBranch(branch: Branch) {
     return (
-      <li key={id} data-file={id} className="tree-file">
-        <IncludeCheckbox
-          name={node.file.displayName}
-          ids={ids}
-          excluded={excluded}
-          onToggle={() => {
-            pendingFocus.current = { id };
-            setExcluded(toggleSelection(ids, excluded));
-          }}
-        />
-        <button
-          type="button"
-          aria-pressed={id === inspected}
-          onClick={() => showFile(id)}
-        >
-          <FileTypeIcon tone={fileVisualKind(node.file.extension)} />
-          {node.file.displayName}
-        </button>
-        {status && (
-          <small
-            data-status={
-              status === "Conflict" || status === "Analysis failed"
-                ? "error"
-                : undefined
-            }
-          >
-            {status}
-          </small>
-        )}
+      <li className="tree-folder" key={branch.id}>
+        <details open>
+          <summary>
+            <span className="folder-icon" aria-hidden="true" />
+            {branch.name}
+          </summary>
+          <ul>
+            {branch.folders.map(renderBranch)}
+            {branch.files.map(({ file, row, name }) => (
+              <li className="tree-file" key={file.fileId}>
+                <button
+                  type="button"
+                  aria-pressed={inspected === file.fileId}
+                  onClick={() => inspect(file.fileId)}
+                >
+                  <FileTypeIcon tone={fileVisualKind(file.extension)} />
+                  {name}
+                </button>
+                {row?.stale && <small data-status="error">Stale</small>}
+                {row?.kind === "review" && <small>Needs review</small>}
+                {row?.kind === "reasoningIncomplete" && (
+                  <small>Incomplete</small>
+                )}
+                {row?.decision === "rejected" && <small>Unchanged</small>}
+              </li>
+            ))}
+          </ul>
+        </details>
       </li>
     );
   }
 
   return (
     <section aria-label="Review changes" className="review-preview">
-      <div className="stage-count">
-        <strong>{changed.size.toLocaleString()}</strong> files with proposed
-        changes
+      <div className="workflow-dock">
+        <button
+          type="button"
+          aria-pressed={current}
+          onClick={() => {
+            setView("current");
+            setPage(0);
+          }}
+        >
+          Current
+        </button>
+        <button
+          type="button"
+          aria-pressed={!current}
+          disabled={!plan}
+          onClick={() => {
+            setView("proposed");
+            setPage(0);
+          }}
+        >
+          Proposed
+        </button>
+        <button
+          type="button"
+          disabled={busy || processing}
+          onClick={() => void generate()}
+        >
+          {continuation
+            ? "Continue organization"
+            : plan
+              ? "Generate fresh proposal"
+              : "Generate proposal"}
+        </button>
+        {plan?.approved && !intent?.parent && (
+          <button
+            type="button"
+            disabled={busy || processing}
+            onClick={() => void generate(true)}
+          >
+            Add to approved plan
+          </button>
+        )}
+        {continuation && (
+          <button
+            type="button"
+            disabled={busy || processing}
+            onClick={() => void generate(false, true)}
+          >
+            Generate fresh proposal
+          </button>
+        )}
+        {generating && (
+          <button
+            type="button"
+            onClick={() => void organization.cancel(scope).catch(failure)}
+          >
+            Cancel
+          </button>
+        )}
       </div>
-      <p className="outcome-row">
-        <span>
-          {moved.length} {moved.length === 1 ? "move" : "moves"}
-        </span>
-        <span>
-          {renamed.length} {renamed.length === 1 ? "rename" : "renames"}
-        </span>
-        <span>{files.length - changed.size} unchanged</span>
-        {issues.size > 0 && <span>{issues.size} conflicts</span>}
-      </p>
+      {generating && (
+        <p role="status">Checking analyses and generating a proposal…</p>
+      )}
+      {message && <p role="status">{message}</p>}
+      {plan?.partial && (
+        <p>
+          Some files could not be assigned. They remain at their original
+          location.
+        </p>
+      )}
       <div className="review-layout">
         <FilesystemBrowser
-          title="Proposed structure"
+          title={current ? "Current structure" : "Proposed structure"}
           query={query}
           onSearch={(value) => {
             setQuery(value);
             setPage(0);
           }}
-          scrollRef={tree}
           footer={
             <>
-              <span>{matching.length} files</span>
-              {matching.length > rowPageSize && (
+              <span>{leaves.length} files</span>
+              {leaves.length > rowPageSize && (
                 <div>
-                  <button disabled={!page} onClick={() => setPage(page - 1)}>
-                    Previous
-                  </button>{" "}
                   <button
-                    disabled={(page + 1) * rowPageSize >= matching.length}
+                    disabled={page === 0}
+                    onClick={() => setPage(page - 1)}
+                  >
+                    Previous
+                  </button>
+                  <button
+                    disabled={(page + 1) * rowPageSize >= leaves.length}
                     onClick={() => setPage(page + 1)}
                   >
                     Next
@@ -311,7 +459,7 @@ export function ReviewPreview({
             </>
           }
         >
-          <ul className="file-tree">{renderNode(root, true)}</ul>
+          <ul className="file-tree">{renderBranch(root)}</ul>
         </FilesystemBrowser>
         {file && (
           <aside className="review-inspector" aria-label="File details">
@@ -320,85 +468,138 @@ export function ReviewPreview({
               <dd>{file.displayName}</dd>
               <dt>Original location</dt>
               <dd>{folder}</dd>
-              {draft && (
+              {selected && (
                 <>
-                  <dt>Proposed name</dt>
-                  <dd>{draft.name}</dd>
-                  <dt>Destination</dt>
-                  <dd>
-                    {draft.destination
-                      ? `${folder} / ${draft.destination}`
-                      : folder}
-                  </dd>
+                  <dt>Decision</dt>
+                  <dd>{selected.decision}</dd>
                 </>
               )}
             </dl>
-            {draft && (
+            {selected?.folder &&
+              plan?.folders.find((node) => node.id === selected.folder)
+                ?.why && (
+                <p>
+                  {
+                    plan.folders.find((node) => node.id === selected.folder)
+                      ?.why
+                  }
+                </p>
+              )}
+            {current && !intent?.parent && !plan?.approved && (
+              <label>
+                <input
+                  type="checkbox"
+                  checked={excluded.has(file.fileId)}
+                  disabled={processing}
+                  onChange={(event) => {
+                    const choice = event.target.checked;
+                    setExcluded((previous) => {
+                      const next = new Set(previous);
+                      if (choice) next.add(file.fileId);
+                      else next.delete(file.fileId);
+                      return next;
+                    });
+                  }}
+                />
+                Exclude from next generation
+              </label>
+            )}
+            {editable && form && (
               <form
                 onSubmit={(event) => {
                   event.preventDefault();
-                  saveDraft(file.fileId, form ?? draft);
+                  void edit("accepted");
                 }}
               >
                 <label>
-                  Filename
+                  Filename stem
                   <input
-                    value={(form ?? draft).name}
+                    value={form.stem}
+                    placeholder="Keep original filename"
                     onChange={(event) =>
-                      setForm({ ...(form ?? draft), name: event.target.value })
+                      setForm({ ...form, stem: event.target.value })
                     }
                   />
                 </label>
+                {selected.stem && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setForm({ ...form, stem: selected.stem ?? "" })
+                    }
+                  >
+                    Use suggested name
+                  </button>
+                )}
                 <label>
                   Destination
                   <select
-                    value={(form ?? draft).destination}
+                    value={form.folder}
                     onChange={(event) =>
-                      setForm({
-                        ...(form ?? draft),
-                        destination: event.target.value,
-                      })
+                      setForm({ ...form, folder: event.target.value })
                     }
                   >
                     <option value="">{folder} (original folder)</option>
-                    {destinations.map((destination) => (
-                      <option key={destination}>{destination}</option>
+                    {plan.folders.map((node) => (
+                      <option key={node.id} value={node.id}>
+                        {node.name}
+                      </option>
                     ))}
                   </select>
                 </label>
-                <button type="submit">Update draft</button>
+                <button type="submit" disabled={processing}>
+                  Accept and save
+                </button>
+                <button
+                  type="button"
+                  disabled={processing}
+                  onClick={() => void edit("rejected")}
+                >
+                  Leave unchanged
+                </button>
               </form>
             )}
-            {(message || issues.get(file.fileId)) && (
-              <p role="status" data-status="error">
-                {message || issues.get(file.fileId)}
-              </p>
+            {editable && form && (
+              <details>
+                <summary>Add destination</summary>
+                <form
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void addFolder();
+                  }}
+                >
+                  <label>
+                    Folder name
+                    <input
+                      value={newFolder}
+                      onChange={(event) => setNewFolder(event.target.value)}
+                    />
+                  </label>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={existing}
+                      onChange={(event) => setExisting(event.target.checked)}
+                    />
+                    Use an existing folder
+                  </label>
+                  <button
+                    type="submit"
+                    disabled={processing || !newFolder.trim()}
+                  >
+                    Add under selected destination
+                  </button>
+                </form>
+              </details>
             )}
-            {fileStatus(file.fileId) && (
-              <p>{fileStatus(file.fileId)} · Original location retained</p>
-            )}
-            {result && (
-              <details open>
-                <summary>Classification</summary>
-                <p>{result.summary}</p>
-                {result.likelyPurpose && <p>{result.likelyPurpose}</p>}
-                {result.observations.length > 0 && (
-                  <ul>
-                    {result.observations.map((item, index) => (
-                      <li key={index}>{item}</li>
-                    ))}
-                  </ul>
-                )}
-                {result.uncertainty.map((item, index) => (
-                  <p key={index}>{item}</p>
+            {insight && (
+              <details>
+                <summary>Analysis</summary>
+                <p>{insight.summary}</p>
+                {insight.likelyPurpose && <p>{insight.likelyPurpose}</p>}
+                {insight.uncertainty.map((note, index) => (
+                  <p key={index}>{note}</p>
                 ))}
-                {entry?.status === "ready" && result.suggestedStem && (
-                  <p>
-                    Suggested filename ·{" "}
-                    {suggestedName(result.suggestedStem, entry) ??
-                      "Unavailable"}
-                  </p>
-                )}
               </details>
             )}
             {/^(png|jpe?g)$/i.test(file.extension ?? "") && (
@@ -422,12 +623,38 @@ export function ReviewPreview({
         )}
       </div>
       <div className="workflow-dock">
-        <strong>
-          {changed.size} {changed.size === 1 ? "change" : "changes"} selected
-        </strong>
-        <span>
-          {issues.size ? `${issues.size} conflicts · ` : ""}Read-only proposal
-        </span>
+        <strong>{active} accepted</strong>
+        <span>{plan?.approved ? "Approved plan" : "Read-only proposal"}</span>
+        {plan &&
+          !plan.approved &&
+          plan.rows.some(
+            (r) =>
+              r.kind === "place" &&
+              r.decision === "pending" &&
+              r.folder &&
+              !r.stale,
+          ) && (
+            <button
+              type="button"
+              disabled={busy || processing}
+              onClick={() => void acceptMoves()}
+            >
+              Accept suggested folders
+            </button>
+          )}
+        {plan && !plan.approved && (
+          <button
+            type="button"
+            disabled={busy || processing}
+            onClick={() => void approve(Boolean(pending || plan.partial))}
+          >
+            {check?.revision !== plan.revision
+              ? "Check destinations"
+              : pending || plan.partial
+                ? "Approve accepted changes only"
+                : "Approve plan"}
+          </button>
+        )}
         <button onClick={onBack}>Back to Analyze</button>
       </div>
     </section>

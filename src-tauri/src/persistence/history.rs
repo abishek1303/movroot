@@ -19,6 +19,8 @@ pub(crate) enum HistoryQuery {
     Runs { workspace_id: Uuid },
     ScanFiles { scan_id: i64 },
     RunFiles { run_id: Uuid },
+    OrganizationRuns { workspace_id: Uuid },
+    OrganizationFiles { plan_id: Uuid },
 }
 
 #[derive(Serialize)]
@@ -42,6 +44,12 @@ impl Store {
                 HistoryQuery::Runs { workspace_id } => (RUNS, workspace_id.to_string()),
                 HistoryQuery::ScanFiles { scan_id } => (SCAN_FILES, scan_id.to_string()),
                 HistoryQuery::RunFiles { run_id } => (RUN_FILES, run_id.to_string()),
+                HistoryQuery::OrganizationRuns { workspace_id } => {
+                    (ORGANIZATION_RUNS, workspace_id.to_string())
+                }
+                HistoryQuery::OrganizationFiles { plan_id } => {
+                    (ORGANIZATION_FILES, plan_id.to_string())
+                }
             };
             let mut statement = db.prepare_cached(sql)?;
             let rows = statement
@@ -93,7 +101,7 @@ ORDER BY s.id DESC LIMIT ?3";
 const RUNS: &str = "
 SELECT r.rowid, json_object(
     'id', r.id, 'startedAt', r.started_at, 'at', r.finished_at, 'status', r.state,
-    'model', p.model_key,
+    'model', p.model_key, 'parentRunId', r.parent_run_id, 'stopReason', r.stop_reason,
     'files', (SELECT count(*) FROM analysis_run_items i WHERE i.run_id = r.id),
     'analyzed', (SELECT count(*) FROM analysis_run_items i WHERE i.run_id = r.id AND i.state = 'succeeded'),
     'cost', (SELECT sum(a.estimated_nanos) FROM inference_attempts a JOIN analysis_run_items i
@@ -123,9 +131,11 @@ SELECT i.rowid, json_object(
     'id', i.rowid, 'name', coalesce(i.display_name, f.display_name),
     'historicalName', CASE WHEN i.display_name IS NULL THEN 0 ELSE 1 END,
     'revision', v.revision, 'status', i.state, 'failure', i.failure_code,
+    'completionSource', i.completion_source,
     'summary', (SELECT substr(json_extract(a.semantic_json, '$.summary'), 1, 512)
        FROM analysis_results a JOIN inference_attempts t ON t.id = a.source_attempt_id
-       WHERE t.run_item_id = i.id AND a.state = 'published' ORDER BY t.attempt_no DESC LIMIT 1),
+       WHERE (t.run_item_id = i.id OR a.id = i.reused_result_id) AND a.state = 'published'
+       ORDER BY t.attempt_no DESC LIMIT 1),
     'cost', (SELECT sum(t.estimated_nanos) FROM inference_attempts t WHERE t.run_item_id = i.id),
     'reserve', (SELECT sum(t.reserve_nanos) FROM inference_attempts t WHERE t.run_item_id = i.id
         AND t.accounting_state = 'outstanding'),
@@ -133,4 +143,66 @@ SELECT i.rowid, json_object(
 )
 FROM analysis_run_items i JOIN file_versions v ON v.id = i.file_version_id JOIN files f ON f.id = v.file_id
 WHERE i.run_id = ?1 AND i.rowid <= coalesce(?2 - 1, 9223372036854775807)
+ORDER BY i.rowid DESC LIMIT ?3";
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ContinuationMember {
+    pub name: String,
+    #[serde(skip)]
+    pub object: Vec<u8>,
+    #[serde(skip)]
+    pub stamp: Vec<u8>,
+    #[serde(skip)]
+    pub digest: Option<Vec<u8>>,
+    #[serde(skip)]
+    pub representation: String,
+}
+
+impl Store {
+    pub(crate) async fn continuation(
+        &self,
+        parent: Uuid,
+        workspace: String,
+    ) -> Result<Vec<ContinuationMember>> {
+        self.read(move |db| {
+            let mut query = db.prepare(
+                "SELECT coalesce(i.display_name, f.display_name), f.object_key, v.stat_stamp, v.source_sha256, i.representation
+                 FROM analysis_run_items i JOIN analysis_runs r ON r.id = i.run_id
+                 JOIN file_versions v ON v.id = i.file_version_id JOIN files f ON f.id = v.file_id
+                 JOIN analysis_profiles p ON p.id = r.profile_id
+                 WHERE r.id = ?1 AND r.workspace_id = ?2 AND r.state <> 'running'
+                   AND p.provider_key = ?3 AND p.model_key = ?4 AND p.semantic_schema = ?5 AND p.pipeline_revision = ?6
+                 ORDER BY i.ordinal LIMIT 10000",
+            )?;
+            use crate::inference::file;
+            let rows = query.query_map(params![parent.to_string(), workspace, file::PROVIDER,
+                file::CONFIG.model, file::CONFIG.name, file::CONFIG.pipeline_revision], |row| {
+                Ok(ContinuationMember { name: row.get(0)?, object: row.get(1)?, stamp: row.get(2)?,
+                    digest: row.get(3)?, representation: row.get(4)? })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        }).await
+    }
+}
+
+const ORGANIZATION_RUNS: &str = "
+SELECT r.rowid,json_object(
+  'id',r.id,'status',r.state,'at',r.started_at,'plan',p.id,'approved',p.approved_at,
+  'stopReason',r.stop_reason,'files',(SELECT count(*) FROM organization_members m WHERE m.run_id=r.id),
+  'cost',(SELECT sum(a.estimated_nanos) FROM inference_attempts a JOIN organization_steps s ON s.id=a.organization_step_id WHERE s.run_id=r.id),
+  'reserve',(SELECT sum(a.reserve_nanos) FROM inference_attempts a JOIN organization_steps s ON s.id=a.organization_step_id
+     WHERE s.run_id=r.id AND a.accounting_state='outstanding'),
+  'upperEstimate',(SELECT max(a.upper_estimate) FROM inference_attempts a JOIN organization_steps s ON s.id=a.organization_step_id WHERE s.run_id=r.id))
+FROM organization_runs r LEFT JOIN organization_plans p ON p.run_id=r.id
+WHERE r.workspace_id=?1 AND r.rowid<coalesce(?2,9223372036854775807)
+ORDER BY r.rowid DESC LIMIT ?3";
+
+const ORGANIZATION_FILES: &str = "
+SELECT i.rowid,json_object('id',i.rowid,'name',m.display_name,'status',i.disposition,'decision',i.decision,
+  'destination',(SELECT f.segment FROM organization_folders f WHERE f.plan_id=i.plan_id AND
+     f.id=CASE WHEN i.destination_edited=1 THEN i.edited_folder_id ELSE i.target_folder_id END),
+  'stem', CASE WHEN i.use_stem=1 THEN i.edited_stem ELSE NULL END)
+FROM organization_items i JOIN organization_members m ON m.run_id=i.run_id AND m.ordinal=i.member_ordinal
+WHERE i.plan_id=?1 AND i.rowid<coalesce(?2,9223372036854775807)
 ORDER BY i.rowid DESC LIMIT ?3";

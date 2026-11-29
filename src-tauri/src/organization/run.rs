@@ -1,0 +1,1231 @@
+use super::model::{self, Stage};
+use crate::{
+    device::{CatalogResource, DeviceState, resources::background_read},
+    inference::{State, file, transport},
+    persistence::{Store, organization::Member, results::Lookup},
+};
+use futures_util::{StreamExt, stream};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use uuid::Uuid;
+
+pub struct Scope {
+    pub session: Uuid,
+    pub scope: Uuid,
+    pub listing: Uuid,
+    pub device: DeviceState,
+    pub inference: State,
+    pub cancelled: Arc<AtomicBool>,
+    pub gate: Arc<super::verdict::Gate>,
+}
+impl Scope {
+    pub fn live(&self) -> bool {
+        !self.cancelled.load(Ordering::Acquire)
+            && self.inference.matches_session(self.session)
+            && self
+                .device
+                .with_listing(self.scope, self.listing, || ())
+                .is_ok()
+    }
+}
+
+pub struct Prepared {
+    pub members: Vec<Member>,
+    cards: Vec<Value>,
+    sources: Vec<(CatalogResource, [u8; 32])>,
+    frozen: Vec<Value>,
+    locked: Vec<Value>,
+    inherited: Vec<Value>,
+}
+
+fn private(text: &str) -> bool {
+    let s = text.to_ascii_lowercase();
+    s.contains('@')
+        || [
+            "password",
+            "secret key",
+            "private key",
+            "api key",
+            "bearer ",
+            "social security",
+            "routing number",
+            "credit card",
+        ]
+        .iter()
+        .any(|word| s.contains(word))
+        || s.split(|c: char| !c.is_ascii_digit()).any(|v| v.len() >= 7)
+}
+
+fn clip(text: &str, limit: usize) -> String {
+    let mut end = text.len().min(limit);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+fn card(alias: &str, result: &Value, coverage: &Value, format: &str) -> Option<Value> {
+    if file::validate_semantic(result).is_none()
+        || !result["sensitivity"].as_array().is_some_and(Vec::is_empty)
+    {
+        return None;
+    }
+    const FIELDS: [(&str, usize); 6] = [
+        ("semanticType", 40),
+        ("summary", 135),
+        ("topic", 60),
+        ("likelyPurpose", 56),
+        ("presentation", 16),
+        ("uncertainty", 45),
+    ];
+    let mut out = json!({"ref":alias,"coverage":match coverage["kind"].as_str() {
+        Some("text") if coverage["coveredBytes"]==coverage["sourceBytes"] => "fullText",
+        Some("text")=>"textExcerpt",
+        Some("image") if coverage["resized"]==true=>"scaledFrame",
+        Some("image")=>"fullFrame",
+        Some("original") if format=="pdf"=>"pdfUncertain",
+        Some("original")=>"originalImage",
+        _=>return None,
+    }});
+    let mut clipped = false;
+    for (key, bound) in FIELDS {
+        if let Some(text) = result[key]
+            .as_str()
+            .or_else(|| result[key].get(0).and_then(Value::as_str))
+        {
+            if private(text) {
+                return None;
+            }
+            clipped |= text.len() > bound;
+            out[key] = json!(clip(text, bound));
+        }
+    }
+    for key in ["entities", "observations", "tags"] {
+        if let Some(text) = result[key].get(0).and_then(Value::as_str) {
+            if private(text) {
+                return None;
+            }
+            clipped |= text.len() > 40 || result[key].as_array().is_some_and(|v| v.len() > 1);
+            out[key] = json!(clip(text, 40));
+        }
+    }
+    out["clipped"] = json!(clipped);
+    while json!(out.to_string()).to_string().len() > 704 {
+        let key = [
+            "observations",
+            "tags",
+            "entities",
+            "likelyPurpose",
+            "summary",
+        ]
+        .into_iter()
+        .find(|key| out.get(key).is_some())?;
+        out.as_object_mut()?.remove(key);
+        out["clipped"] = json!(true);
+    }
+    Some(out)
+}
+
+pub async fn prepare(
+    store: &Store,
+    scope: &Scope,
+    mut sources: Vec<CatalogResource>,
+    original: bool,
+    excluded: &HashSet<Uuid>,
+) -> Result<Prepared, &'static str> {
+    sources.sort_by(|a, b| a.object.cmp(&b.object));
+    let mut prepared = Prepared {
+        members: Vec::new(),
+        cards: Vec::new(),
+        sources: Vec::new(),
+        frozen: Vec::new(),
+        locked: Vec::new(),
+        inherited: Vec::new(),
+    };
+    for (ordinal, source) in sources.into_iter().enumerate() {
+        if !scope.live() {
+            return Err("cancelled");
+        }
+        let (file_id, version) = store
+            .organization_file(
+                source.workspace.clone(),
+                source.object.clone(),
+                source.stamp.clone(),
+            )
+            .await
+            .map_err(|_| "persistenceUnavailable")?
+            .ok_or("resourceChanged")?;
+        let alias = format!("f{}", ordinal + 1);
+        let mut m = Member {
+            alias: alias.clone(),
+            file: file_id,
+            version,
+            name: source.name(),
+            digest: None,
+            projection: None,
+            result: None,
+            hold: Some("analysisUnavailable"),
+            inherited: false,
+        };
+        if excluded.contains(&source.file_id()) {
+            m.hold = Some("userExcluded");
+            prepared.members.push(m);
+            continue;
+        }
+        let lookup = Lookup {
+            workspace: source.workspace.clone(),
+            object: source.object.clone(),
+            stamp: source.stamp.clone(),
+            image_representation: if original {
+                "originalImage"
+            } else {
+                "preparedImage"
+            },
+            provider: file::PROVIDER,
+            model: &file::CONFIG.model,
+            schema: &file::CONFIG.name,
+            pipeline: file::CONFIG.pipeline_revision,
+            receipt: None,
+        };
+        if let Some(a) = store
+            .lookup(lookup)
+            .await
+            .map_err(|_| "persistenceUnavailable")?
+            .filter(|a| a.published && a.version == m.version)
+        {
+            if let Some(card) = card(&alias, &a.result, &a.coverage, &a.format) {
+                if verify(source.clone(), a.digest).await {
+                    m.result = Some(a.receipt);
+                    m.digest = Some(a.digest);
+                    m.projection = Some(Sha256::digest(card.to_string()).into());
+                    m.hold = None;
+                    prepared.cards.push(card);
+                    prepared.sources.push((source, a.digest));
+                } else {
+                    m.hold = Some("resourceChanged");
+                }
+            } else {
+                m.hold = Some("privateOrInvalid");
+            }
+        }
+        prepared.members.push(m);
+    }
+    if prepared.cards.is_empty() {
+        return Err("analysisUnavailable");
+    }
+    Ok(prepared)
+}
+
+pub async fn verify(source: CatalogResource, hash: [u8; 32]) -> bool {
+    let Ok(permit) = background_read().await else {
+        return false;
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let _permit = permit;
+        source.digest().ok() == Some(hash)
+    })
+    .await
+    .unwrap_or(false)
+}
+
+fn compact(card: &Value) -> Value {
+    let mut compact = json!({"ref":card["ref"],"coverage":card["coverage"]});
+    for key in [
+        "semanticType",
+        "topic",
+        "summary",
+        "entities",
+        "uncertainty",
+    ] {
+        if let Some(value) = card[key].as_str() {
+            compact[key] = json!(clip(value, if key == "summary" { 64 } else { 32 }));
+            if json!(compact.to_string()).to_string().len() > 256 {
+                compact.as_object_mut().expect("card object").remove(key);
+            }
+        }
+    }
+    compact
+}
+
+pub enum Graph {
+    Direct,
+    Census(Vec<Value>),
+    Shards(Vec<Vec<Value>>),
+}
+impl Graph {
+    pub fn choose(p: &Prepared) -> Self {
+        let locked = p.model_locked();
+        let slots = 128usize.saturating_sub(p.frozen.len());
+        if Stage::Direct
+            .request(
+                &json!({"files":p.cards,"locked":locked,"folderSlots":slots}),
+                p.cards.len(),
+            )
+            .is_some()
+        {
+            return Self::Direct;
+        }
+        let mut compact = p.cards.iter().map(compact).collect::<Vec<_>>();
+        if Stage::Taxonomy
+            .request(
+                &json!({"files":compact,"locked":locked,"folderSlots":slots}),
+                0,
+            )
+            .is_some()
+        {
+            return Self::Census(compact);
+        }
+        let mut counts = HashMap::new();
+        for c in &compact {
+            if let Some(t) = c["topic"].as_str() {
+                *counts.entry(t.to_lowercase()).or_insert(0usize) += 1;
+            }
+        }
+        compact.sort_by_key(|c| {
+            let key = c["topic"].as_str().unwrap_or_default().to_lowercase();
+            (
+                counts
+                    .get(&key)
+                    .copied()
+                    .filter(|n| (2..=64).contains(n))
+                    .unwrap_or(usize::MAX),
+                key,
+            )
+        });
+        Self::Shards(compact.chunks(400).map(<[Value]>::to_vec).collect())
+    }
+    fn stages(&self, count: usize) -> Value {
+        match self {
+            Self::Direct => json!({"direct":1}),
+            Self::Census(_) => json!({"taxonomy":1,"assign":count.div_ceil(150)}),
+            Self::Shards(shards) => {
+                json!({"evidence":shards.len(),"taxonomy":1,"assign":count.div_ceil(150)})
+            }
+        }
+    }
+    pub fn consent(&self, count: usize) -> (&'static str, i64, usize) {
+        match self {
+            Self::Direct => ("direct", 50_000_000, 1),
+            Self::Census(_) => ("census", 250_000_000, 1 + count.div_ceil(150)),
+            Self::Shards(shards) => (
+                "sharded",
+                1_000_000_000,
+                shards.len() + 1 + count.div_ceil(150),
+            ),
+        }
+    }
+}
+
+type TransportFuture<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Result<transport::Reply, crate::inference::Failure>>
+            + Send
+            + 'a,
+    >,
+>;
+pub trait Provider: Send + Sync {
+    fn send<'a>(&'a self, key: &'a str, body: String) -> TransportFuture<'a>;
+}
+impl Provider for reqwest::Client {
+    fn send<'a>(&'a self, key: &'a str, body: String) -> TransportFuture<'a> {
+        Box::pin(transport::send_organization(self, key, body))
+    }
+}
+
+struct Execution<'a> {
+    store: &'a Store,
+    scope: &'a Scope,
+    run: Uuid,
+    provider: &'a dyn Provider,
+    key: Option<&'a str>,
+    parent: Option<Uuid>,
+    lane: tokio::sync::Mutex<()>,
+    settled: tokio::sync::Notify,
+    stopped: AtomicBool,
+}
+impl Execution<'_> {
+    async fn stage(
+        &self,
+        stage: Stage,
+        index: usize,
+        input: Value,
+        members: &[Value],
+        destinations: &[Value],
+    ) -> Result<Value, &'static str> {
+        let (body, reserve) = stage.request(&input, members.len()).ok_or("requestLimit")?;
+        let hash = Sha256::digest(body.as_bytes()).into();
+        if let Some(parent) = self.parent {
+            if let Some((receipt, output)) = self
+                .store
+                .reuse_organization_step(self.run, parent, stage.key(), index as i64, hash)
+                .await
+                .map_err(|_| "persistenceUnavailable")?
+            {
+                let output = self.validate(stage, output, members, destinations)?;
+                self.verdict(stage, receipt, output.clone()).await?;
+                return Ok(output);
+            }
+        }
+        if !self.scope.live() {
+            return Err("cancelled");
+        }
+        let key = self.key.ok_or("consentRequired")?;
+        let (attempt, lane) = loop {
+            let settled = self.settled.notified();
+            tokio::pin!(settled);
+            settled.as_mut().enable();
+            let lane = self.lane.lock().await;
+            if !self.scope.live() {
+                return Err("cancelled");
+            }
+            if self.stopped.load(Ordering::Acquire) {
+                return Err("admissionStopped");
+            }
+            let result = self
+                .store
+                .reserve_organization(self.run, stage.key(), index as i64, reserve, hash)
+                .await;
+            let reservation = result.map_err(|_| {
+                self.stopped.store(true, Ordering::Release);
+                self.settled.notify_waiters();
+                "persistenceUnavailable"
+            })?;
+            match reservation {
+                crate::persistence::runs::Reservation::Reserved(attempt) => break (attempt, lane),
+                crate::persistence::runs::Reservation::WaitForSettlement => {
+                    drop(lane);
+                    tokio::select! {_=settled=>{},_=tokio::time::sleep(Duration::from_millis(125))=>{}}
+                }
+                _ => return Err("budgetExceeded"),
+            }
+        };
+        let marked = self
+            .store
+            .mark_possible_send(attempt)
+            .await
+            .map_err(|_| "persistenceUnavailable")?;
+        if !marked {
+            return Err("persistenceUnavailable");
+        }
+        loop {
+            if !self.scope.live() {
+                self.store
+                    .settle_organization(attempt, false, Some("cancelled"), None, None)
+                    .await
+                    .map_err(|_| "persistenceUnavailable")?;
+                return Err("cancelled");
+            }
+            let claim =
+                self.scope
+                    .device
+                    .with_listing(self.scope.scope, self.scope.listing, || {
+                        self.scope.inference.claim_file_send(self.scope.session)
+                    });
+            if matches!(claim, Ok(Ok(()))) {
+                break;
+            }
+            let delay = self.scope.inference.file_send_delay();
+            if delay > Duration::from_secs(300) {
+                self.store
+                    .settle_organization(attempt, false, Some("rateLimited"), None, None)
+                    .await
+                    .map_err(|_| "persistenceUnavailable")?;
+                return Err("rateLimited");
+            }
+            tokio::time::sleep(delay.clamp(Duration::from_millis(20), Duration::from_millis(250)))
+                .await;
+        }
+        drop(lane);
+        let reply = tokio::select! {
+            biased;
+            result=self.provider.send(key,body)=>result,
+            _=async {while self.scope.live(){tokio::time::sleep(Duration::from_millis(125)).await;}}=>Err(crate::inference::Failure::new("cancelled"))
+        };
+        let (status, hint, usage, output) = match reply {
+            Ok(reply) => {
+                let envelope = super::json::strict_value(&reply.body).ok();
+                let usage = envelope.as_ref().and_then(file::decode_usage);
+                let output = if reply.http_status == 200 {
+                    envelope
+                        .ok_or("invalidResponse")
+                        .and_then(|value| stage.response(&value))
+                        .and_then(|output| self.validate(stage, output, members, destinations))
+                } else {
+                    Err(transport::http_failure(reply.http_status, reply.cooldown).code)
+                };
+                (Some(reply.http_status), reply.cooldown, usage, output)
+            }
+            Err(error) => (
+                error.http_status,
+                error.retry_after_seconds,
+                None,
+                Err(error.code),
+            ),
+        };
+        let stop =
+            self.scope
+                .inference
+                .finish_file_send(status, output.as_ref().err().copied(), hint);
+        if stop || matches!(output, Err("authentication" | "accessDenied")) {
+            self.stopped.store(true, Ordering::Release);
+        }
+        let receipt = self
+            .store
+            .settle_organization(
+                attempt,
+                true,
+                output.as_ref().err().copied(),
+                usage,
+                output.as_ref().ok().cloned(),
+            )
+            .await
+            .map_err(|_| {
+                self.stopped.store(true, Ordering::Release);
+                self.settled.notify_waiters();
+                "persistenceUnavailable"
+            })?;
+        self.settled.notify_waiters();
+        if let (Some(receipt), Ok(candidate)) = (receipt, &output) {
+            self.verdict(stage, receipt, candidate.clone()).await?;
+        }
+        output
+    }
+
+    async fn verdict(&self, stage: Stage, receipt: Uuid, value: Value) -> Result<(), &'static str> {
+        let reply = self.scope.gate.offer(super::verdict::Candidate {
+            receipt,
+            schema: stage.key(),
+            value,
+        });
+        let accepted = tokio::select! {
+            verdict=reply=>verdict.map_err(|_|"cancelled"),
+            _=tokio::time::sleep(Duration::from_secs(120))=>Err("validationTimeout"),
+            _=async{while self.scope.live(){tokio::time::sleep(Duration::from_millis(125)).await;}}=>Err("cancelled"),
+        };
+        self.scope.gate.discard(receipt);
+        let accepted = accepted?;
+        if !self.scope.live() {
+            return Err("cancelled");
+        }
+        if !self
+            .store
+            .organization_verdict(self.run, receipt, accepted)
+            .await
+            .map_err(|_| "persistenceUnavailable")?
+            || !accepted
+        {
+            return Err("schemaMismatch");
+        }
+        Ok(())
+    }
+
+    fn validate(
+        &self,
+        stage: Stage,
+        output: Value,
+        members: &[Value],
+        destinations: &[Value],
+    ) -> Result<Value, &'static str> {
+        let aliases = members
+            .iter()
+            .filter_map(|c| c["ref"].as_str())
+            .collect::<HashSet<_>>();
+        let empty = Vec::new();
+        let folders = output["folders"].as_array().unwrap_or(&empty);
+        if matches!(stage, Stage::Direct | Stage::Taxonomy)
+            && (!model::validate_folders(folders, &aliases, destinations)
+                || (matches!(stage, Stage::Direct) && folders.len() > members.len().min(32)))
+        {
+            return Err("schemaMismatch");
+        }
+        if folders
+            .iter()
+            .any(|f| private(&format!("{} {} {}", f["name"], f["rule"], f["why"])))
+        {
+            return Err("privateOutput");
+        }
+        if matches!(stage, Stage::Direct | Stage::Assign) {
+            let targets = folders
+                .iter()
+                .chain(destinations)
+                .filter_map(|v| v["id"].as_str())
+                .collect();
+            if !model::validate_choices(
+                output["choices"].as_array().ok_or("schemaMismatch")?,
+                &aliases,
+                &targets,
+            ) {
+                return Err("schemaMismatch");
+            }
+        }
+        if let Some(themes) = output["themes"].as_array() {
+            if themes.len() > 16
+                || themes.iter().any(|t| {
+                    let evidence = t["evidence"].as_array();
+                    !evidence.is_some_and(|items| {
+                        (1..=3).contains(&items.len())
+                            && items
+                                .iter()
+                                .all(|id| id.as_str().is_some_and(|id| aliases.contains(id)))
+                    }) || json!(t.to_string()).to_string().len() > 280
+                        || private(&format!("{} {}", t["label"], t["cue"]))
+                })
+            {
+                return Err("schemaMismatch");
+            }
+        }
+        Ok(output)
+    }
+}
+
+pub async fn generate(
+    store: &Store,
+    scope: Arc<Scope>,
+    run: Uuid,
+    prepared: Prepared,
+    graph: Graph,
+    provider: &dyn Provider,
+    key: Option<&str>,
+    parent: Option<Uuid>,
+) -> Result<Uuid, &'static str> {
+    let locked = prepared.model_locked();
+    let slots = 128usize.saturating_sub(prepared.frozen.len());
+    let runner = Execution {
+        store,
+        scope: &scope,
+        run,
+        provider,
+        key,
+        parent,
+        lane: Default::default(),
+        settled: Default::default(),
+        stopped: Default::default(),
+    };
+    let (folders, choices, partial) = match graph {
+        Graph::Direct => {
+            let result = runner
+                .stage(
+                    Stage::Direct,
+                    0,
+                    json!({"files":prepared.cards,"locked":locked,"folderSlots":slots}),
+                    &prepared.cards,
+                    &prepared.locked,
+                )
+                .await?;
+            (
+                result["folders"].as_array().cloned().unwrap_or_default(),
+                result["choices"].as_array().cloned().unwrap_or_default(),
+                false,
+            )
+        }
+        large => {
+            let result = match large {
+                Graph::Census(cards) => {
+                    runner
+                        .stage(
+                            Stage::Taxonomy,
+                            0,
+                            json!({"files":cards,"locked":locked,"folderSlots":slots}),
+                            &cards,
+                            &prepared.locked,
+                        )
+                        .await?
+                }
+                Graph::Shards(shards) => {
+                    let mut themes = Vec::new();
+                    let mut indexes = HashSet::new();
+                    let mut results = stream::iter((0..shards.len()).map(|index: usize| {
+                        let runner = &runner;
+                        let cards = &shards[index];
+                        async move {
+                            (
+                                index,
+                                runner
+                                    .stage(
+                                        Stage::Evidence,
+                                        index,
+                                        json!({"files":cards}),
+                                        cards,
+                                        &[],
+                                    )
+                                    .await,
+                            )
+                        }
+                    }))
+                    .buffer_unordered(4)
+                    .collect::<Vec<_>>()
+                    .await;
+                    results.sort_unstable_by_key(|(index, _)| *index);
+                    for (_, result) in results {
+                        let result = result?;
+                        for theme in result["themes"].as_array().into_iter().flatten() {
+                            for id in theme["evidence"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_str)
+                            {
+                                indexes.insert(id.to_owned());
+                            }
+                            themes.push(theme.clone());
+                        }
+                    }
+                    let bridges = cross_shard_examples(&shards);
+                    for anchor in &bridges {
+                        for card in anchor["examples"].as_array().into_iter().flatten() {
+                            if let Some(reference) = card["ref"].as_str() {
+                                indexes.insert(reference.to_owned());
+                            }
+                        }
+                    }
+                    let representatives = shards
+                        .iter()
+                        .flatten()
+                        .filter(|c| c["ref"].as_str().is_some_and(|id| indexes.contains(id)))
+                        .map(|c| json!({"ref":c["ref"]}))
+                        .collect::<Vec<_>>();
+                    if themes.is_empty() && bridges.is_empty() {
+                        json!({"folders":[]})
+                    } else {
+                        runner
+                            .stage(
+                                Stage::Taxonomy,
+                                0,
+                                json!({"themes":themes,"crossShard":bridges,"locked":locked,"folderSlots":slots}),
+                                &representatives,
+                                &prepared.locked,
+                            )
+                            .await?
+                    }
+                }
+                Graph::Direct => unreachable!(),
+            };
+            let folders = result["folders"].as_array().cloned().unwrap_or_default();
+            let active_folders = folders
+                .iter()
+                .chain(&prepared.locked)
+                .cloned()
+                .collect::<Vec<_>>();
+            let dictionary=active_folders.iter().map(|f|json!({"id":f["id"],"parent":f["parent"],"name":f["name"],"rule":f["rule"]})).collect::<Vec<_>>();
+            if dictionary
+                .iter()
+                .any(|f| private(&format!("{} {}", f["name"], f["rule"])))
+            {
+                return Err("privateOutput");
+            }
+            let mut outputs = Vec::new();
+            let mut missed = false;
+            let mut successful = 0;
+            let cards = &prepared.cards;
+            let mut results = stream::iter((0..cards.len().div_ceil(150)).map(|index: usize| {
+                let runner = &runner;
+                let cards = &cards[index * 150..((index + 1) * 150).min(cards.len())];
+                let input = json!({"files":cards,"folders":dictionary});
+                let active_folders = &active_folders;
+                async move {
+                    (
+                        index,
+                        runner
+                            .stage(Stage::Assign, index, input, cards, active_folders)
+                            .await,
+                    )
+                }
+            }))
+            .buffer_unordered(4)
+            .collect::<Vec<_>>()
+            .await;
+            results.sort_unstable_by_key(|(index, _)| *index);
+            for (_, result) in results {
+                match result {
+                    Ok(result) => {
+                        successful += 1;
+                        outputs.extend(result["choices"].as_array().into_iter().flatten().cloned());
+                    }
+                    Err(error @ ("cancelled" | "persistenceUnavailable")) => return Err(error),
+                    Err(_) => missed = true,
+                }
+            }
+            if successful == 0 {
+                return Err("assignmentFailed");
+            }
+            (folders, outputs, missed)
+        }
+    };
+    if folders.len() > slots {
+        return Err("schemaMismatch");
+    }
+    let mut aliases = prepared
+        .locked
+        .iter()
+        .filter_map(|f| {
+            Some((
+                f["id"].as_str()?.to_owned(),
+                f["durable"].as_str()?.to_owned(),
+            ))
+        })
+        .collect::<HashMap<_, _>>();
+    let mut final_folders = prepared.frozen;
+    for folder in &folders {
+        aliases.insert(
+            folder["id"].as_str().ok_or("schemaMismatch")?.to_owned(),
+            Uuid::new_v4().to_string(),
+        );
+    }
+    for mut folder in folders {
+        let id = aliases
+            .get(folder["id"].as_str().ok_or("schemaMismatch")?)
+            .ok_or("schemaMismatch")?;
+        let parent = folder["parent"]
+            .as_str()
+            .and_then(|id| aliases.get(id))
+            .cloned();
+        folder["id"] = json!(id);
+        folder["parent"] = json!(parent);
+        final_folders.push(folder);
+    }
+    let mut final_choices = choices;
+    for choice in &mut final_choices {
+        if let Some(id) = choice["d"].as_str() {
+            choice["d"] = json!(aliases.get(id).ok_or("schemaMismatch")?);
+        }
+    }
+    for (source, hash) in prepared.sources {
+        if !scope.live() {
+            return Err("cancelled");
+        }
+        if !verify(source, hash).await {
+            return Err("resourceChanged");
+        }
+    }
+    store
+        .publish_organization(
+            run,
+            final_folders,
+            final_choices,
+            prepared.inherited,
+            partial,
+            move || scope.live(),
+        )
+        .await
+        .map_err(|_| "publicationFailed")
+}
+
+fn cross_shard_examples(shards: &[Vec<Value>]) -> Vec<Value> {
+    let mut groups = std::collections::BTreeMap::<String, Vec<(usize, &Value)>>::new();
+    for (shard, cards) in shards.iter().enumerate() {
+        for card in cards {
+            for key in ["topic", "entities"] {
+                if let Some(anchor) = card[key].as_str() {
+                    let group = groups.entry(anchor.to_lowercase()).or_default();
+                    if !group
+                        .last()
+                        .is_some_and(|(_, prior)| prior["ref"] == card["ref"])
+                    {
+                        group.push((shard, card));
+                    }
+                }
+            }
+        }
+    }
+    let mut candidates = groups
+        .into_iter()
+        .filter(|(_, rows)| {
+            (2..=64).contains(&rows.len())
+                && rows.first().map(|(i, _)| i) != rows.last().map(|(i, _)| i)
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by(|(left, l), (right, r)| (l.len(), left).cmp(&(r.len(), right)));
+    let mut samples = Vec::new();
+    let mut bytes = 0;
+    for (anchor, rows) in candidates {
+        let mut seen = HashSet::new();
+        let examples=rows.into_iter().filter(|(shard,_)|seen.insert(*shard)).take(3)
+            .map(|(_,card)|json!({"ref":card["ref"],"summary":card["summary"],"coverage":card["coverage"]})).collect::<Vec<_>>();
+        let item = json!({"anchor":anchor,"examples":examples});
+        let addition = json!(item.to_string()).to_string().len() + 1;
+        if bytes + addition > 8192 {
+            continue;
+        }
+        bytes += addition;
+        samples.push(item);
+        if samples.len() == 24 {
+            break;
+        }
+    }
+    samples
+}
+
+impl Prepared {
+    pub fn count(&self) -> usize {
+        self.cards.len()
+    }
+}
+
+impl Prepared {
+    pub fn manifest(&self, graph: &Graph, strategy: &str, budget: i64, requests: usize) -> Value {
+        let digest: [u8; 32] =
+            Sha256::digest(serde_json::to_vec(&self.cards).expect("semantic data")).into();
+        json!({"revision":1,"provider":"meta","model":file::CONFIG.model,"strategy":strategy,
+            "budget":budget,"maxRequests":requests,"stages":graph.stages(self.cards.len()),"eligible":self.cards.len(),"projectionDigest":digest,"membersDigest":self.member_digest(),"locked":self.locked})
+    }
+}
+
+impl Prepared {
+    fn member_digest(&self) -> [u8; 32] {
+        let entries = self
+            .members
+            .iter()
+            .map(|m| {
+                json!([
+                    m.alias,
+                    m.file,
+                    m.version,
+                    m.digest,
+                    m.projection,
+                    m.result,
+                    m.hold,
+                    m.inherited
+                ])
+            })
+            .collect::<Vec<_>>();
+        Sha256::digest(serde_json::to_vec(&entries).expect("member data")).into()
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", windows)))]
+mod tests {
+    use super::*;
+    use crate::inference::transport::Reply;
+
+    struct Fake;
+    impl Provider for Fake {
+        fn send<'a>(&'a self, key: &'a str, body: String) -> TransportFuture<'a> {
+            Box::pin(async move {
+                assert_eq!(key, "fixture");
+                let request: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(request["text"]["format"]["name"], "org_direct_v1");
+                assert!(body.contains("Launch notes"));
+                assert!(!body.contains("private-name.txt"));
+                let value = json!({"folders":[{"id":"g1","parent":null,"name":"Launch","rule":"Launch records","why":"Product launch planning","evidence":["f1"]}],
+                    "choices":[{"f":"f1","k":"place","d":"g1","n":null,"r":"project"}]});
+                let envelope = json!({"model":file::CONFIG.model,"status":"completed","usage":{"input_tokens":200,"output_tokens":40},
+                    "output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":value.to_string()}]}]});
+                Ok(Reply {
+                    http_status: 200,
+                    body: envelope.to_string(),
+                    cooldown: None,
+                })
+            })
+        }
+    }
+
+    #[test]
+    fn scalable_graph_preserves_every_eligible_reference_and_rare_bridge() {
+        let mut prepared = Prepared {
+            members: Vec::new(),
+            cards: Vec::new(),
+            sources: Vec::new(),
+            locked: Vec::new(),
+            frozen: Vec::new(),
+            inherited: Vec::new(),
+        };
+        for n in 1..=10_000 {
+            prepared.cards.push(json!({"ref":format!("f{n}"),"coverage":"fullText",
+                "semanticType":"Document","topic":format!("Document topic {n}"),"summary":"Collection evidence to categorize."}));
+        }
+        let Graph::Shards(shards) = Graph::choose(&prepared) else {
+            panic!("expect sharded strategy")
+        };
+        assert_eq!(shards.len(), 25);
+        let aliases = shards
+            .iter()
+            .flatten()
+            .filter_map(|card| card["ref"].as_str())
+            .collect::<HashSet<_>>();
+        assert_eq!(aliases.len(), 10_000);
+        assert!(shards.iter().all(|cards| {
+            Stage::Evidence
+                .request(&json!({"files":cards}), cards.len())
+                .is_some()
+        }));
+        let shards = vec![
+            vec![json!({"ref":"f1","topic":"Shared project","summary":"Contract"})],
+            vec![json!({"ref":"f2","topic":"shared project","summary":"Review"})],
+        ];
+        let bridge = cross_shard_examples(&shards);
+        assert_eq!(bridge.len(), 1);
+        assert_eq!(bridge[0]["examples"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn fake_provider_publishes_only_after_bound_verdict() {
+        tauri::async_runtime::block_on(async {
+            #[cfg(target_os = "macos")]
+            let base = std::path::PathBuf::from("/private/tmp");
+            #[cfg(windows)]
+            let base = std::env::temp_dir();
+            let base = base.join(format!("movroot-org-{}", Uuid::new_v4()));
+            struct Cleanup(std::path::PathBuf);
+            impl Drop for Cleanup {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+            let _cleanup = Cleanup(base.clone());
+            let directory = base.join("scope");
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("private-name.txt"), b"test bytes").unwrap();
+            let device = DeviceState::default();
+            device.page_ready();
+            let chosen = device
+                .finish_picker(device.begin_picker().unwrap(), Some(directory))
+                .unwrap();
+            let selected = serde_json::to_value(chosen).unwrap();
+            let scope = Uuid::parse_str(selected["scope"]["scopeId"].as_str().unwrap()).unwrap();
+            let store = Store::start(&base.join("db")).unwrap();
+            let work = device.start(&scope.to_string(), 1, None).unwrap().unwrap();
+            let listing = tauri::async_runtime::spawn_blocking({
+                let device = device.clone();
+                let store = store.clone();
+                move || {
+                    device
+                        .discover_and_reconcile(work, Some(&Ok(store)))
+                        .unwrap()
+                }
+            })
+            .await
+            .unwrap();
+            let listing: Value = serde_json::to_value(listing).unwrap();
+            let generation = Uuid::parse_str(listing["generation"].as_str().unwrap()).unwrap();
+            let ids = device.listing_files(scope, generation).unwrap();
+            let (_, sources) = device.scoped_selection(scope, generation, &ids).unwrap();
+            let source = sources[0].clone();
+            assert!(source.destination_absent("Launch").unwrap());
+            assert!(!source.destination_absent("private-name.txt").unwrap());
+            let hash = source.digest().unwrap();
+            let workspace = source.workspace.clone();
+            let (_, version) = store
+                .organization_file(
+                    workspace.clone(),
+                    source.object.clone(),
+                    source.stamp.clone(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let fixture_workspace = workspace.clone();
+            store.write(move|db|{
+                db.execute("UPDATE file_versions SET source_sha256=?2 WHERE id=?1",rusqlite::params![version,hash.as_slice()])?;
+                db.execute("INSERT INTO analysis_profiles VALUES ('fixture-profile',?1,?2,?3,?4)", rusqlite::params![file::PROVIDER,file::CONFIG.model,file::CONFIG.name,file::CONFIG.pipeline_revision])?;
+                db.execute("INSERT INTO analysis_runs(id,workspace_id,profile_id,process_id,state,budget_nanos,requested_image_mode,started_at,finished_at)
+                    VALUES ('fixture-run',?1,'fixture-profile','fixture-process','completed',10000000,'prepared',1,2)",[fixture_workspace])?;
+                db.execute("INSERT INTO analysis_run_items(id,run_id,file_version_id,ordinal,representation,state)
+                    VALUES ('fixture-item','fixture-run',?1,0,'standard','succeeded')",[&version])?;
+                db.execute("INSERT INTO inference_attempts(id,run_item_id,attempt_no,transport_state,accounting_state,reserve_nanos,input_tokens,output_tokens,estimated_nanos,pricing_revision,reserved_at)
+                    VALUES ('fixture-attempt','fixture-item',1,'reply','reconciled',1,0,0,0,'test',1)",[])?;
+                let semantic=json!({"presentation":"document","semanticType":"Notes","summary":"Launch notes",
+                    "observations":[],"topic":"Launch","likelyPurpose":"Plan launch","tags":[],"entities":[],"suggestedStem":null,"sensitivity":[],"uncertainty":[]});
+                db.execute("INSERT INTO analysis_results VALUES (?1,?2,'fixture-profile','standard','fixture-attempt','published','text',?3,?4,1,2)",
+                    rusqlite::params![Uuid::new_v4().to_string(),version,json!({"kind":"text","sourceBytes":10,"coveredBytes":10}).to_string(),semantic.to_string()])?;
+                Ok(())
+            }).await.unwrap();
+            let inference = State::default();
+            inference.page_ready();
+            let session = inference.page_session().unwrap();
+            let scope = Arc::new(Scope {
+                session,
+                scope,
+                listing: generation,
+                device: device.clone(),
+                inference: inference.clone(),
+                cancelled: Default::default(),
+                gate: Default::default(),
+            });
+            let mut prepared = prepare(&store, &scope, sources, false, &HashSet::new())
+                .await
+                .unwrap();
+            let graph = Graph::choose(&prepared);
+            let manifest = prepared.manifest(&graph, "direct", 50_000_000, 1);
+            let id = Uuid::new_v4();
+            let scan = device.organization_scan(scope.scope, generation).unwrap();
+            store
+                .begin_organization(
+                    id,
+                    workspace.clone(),
+                    scan,
+                    std::mem::take(&mut prepared.members),
+                    manifest,
+                    50_000_000,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            let _lease = inference.begin_file_run(session).unwrap();
+            let task = tauri::async_runtime::spawn({
+                let store = store.clone();
+                let scope = scope.clone();
+                async move {
+                    generate(
+                        &store,
+                        scope,
+                        id,
+                        prepared,
+                        graph,
+                        &Fake,
+                        Some("fixture"),
+                        None,
+                    )
+                    .await
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let candidate = loop {
+                    if let Some(candidate) = scope.gate.candidate() {
+                        break candidate;
+                    }
+                    tokio::task::yield_now().await;
+                };
+                assert!(
+                    store
+                        .read_organization(workspace.clone(), None)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(!scope.gate.verdict(Uuid::new_v4(), true));
+                assert!(scope.gate.verdict(candidate.receipt, true));
+                assert!(!scope.gate.verdict(candidate.receipt, true));
+                let plan = task.await.unwrap().unwrap();
+                let saved = store
+                    .read_organization(workspace.clone(), Some(plan))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let row = &saved["rows"][0];
+                assert_eq!(row["folder"], saved["folders"][0]["id"]);
+                assert_eq!(row["decision"], "pending");
+                let file = Uuid::parse_str(row["file"].as_str().unwrap()).unwrap();
+                store
+                    .edit_organization(
+                        workspace.clone(),
+                        plan,
+                        0,
+                        file,
+                        row["folder"].as_str().map(str::to_owned),
+                        None,
+                        "accepted",
+                        || true,
+                    )
+                    .await
+                    .unwrap();
+                let saved = store
+                    .read_organization(workspace, Some(plan))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(saved["rows"][0]["decision"], "accepted");
+                assert_eq!(saved["revision"], 1);
+                let check = Uuid::new_v4();
+                store
+                    .save_organization_check(plan, 1, check, json!({"version":1}), [1; 32], || true)
+                    .await
+                    .unwrap();
+                store
+                    .approve_organization(plan, 1, check, json!({"version":1}), [1; 32], || true)
+                    .await
+                    .unwrap();
+            })
+            .await
+            .unwrap();
+        });
+    }
+}
+
+impl Prepared {
+    pub async fn inherit(
+        &mut self,
+        store: &Store,
+        workspace: &str,
+        base: Uuid,
+    ) -> Result<(), &'static str> {
+        let saved = store
+            .read_organization(workspace.into(), Some(base))
+            .await
+            .map_err(|_| "persistenceUnavailable")?
+            .filter(|v| v["approved"] == true)
+            .ok_or("planUnknown")?;
+        let prior = store
+            .organization_base_provenance(base)
+            .await
+            .map_err(|_| "persistenceUnavailable")?;
+        let mut protected = HashSet::new();
+        for row in saved["rows"].as_array().into_iter().flatten() {
+            if !matches!(row["decision"].as_str(), Some("accepted" | "rejected")) {
+                continue;
+            }
+            let id = row["file"].as_str().ok_or("invalidPlan")?;
+            if let Some(member) = self.members.iter_mut().find(|m| {
+                m.file == id
+                    && row["version"] == m.version
+                    && m.result.is_some_and(|result| {
+                        prior.get(id).is_some_and(|old| *old == result.to_string())
+                    })
+            }) {
+                member.inherited = true;
+                protected.insert(member.alias.clone());
+                self.inherited.push(row.clone());
+            }
+        }
+        self.cards.retain(|card| {
+            card["ref"]
+                .as_str()
+                .is_none_or(|id| !protected.contains(id))
+        });
+        let folder_rows = saved["folders"].as_array().ok_or("invalidPlan")?;
+        let mut allowed = HashMap::new();
+        for (index, folder) in folder_rows.iter().enumerate() {
+            let id = folder["id"].as_str().ok_or("invalidPlan")?;
+            let mut copy = folder.clone();
+            copy["origin"] = json!("base");
+            if folder["kind"] == "existing" {
+                copy["identity"] = json!(
+                    store
+                        .organization_folder_identity(base, id.into())
+                        .await
+                        .map_err(|_| "persistenceUnavailable")?
+                );
+            }
+            self.frozen.push(copy);
+            let parent = folder["parent"].as_str();
+            let name = folder["name"].as_str().ok_or("invalidPlan")?;
+            if private(name) || parent.is_some_and(|id| !allowed.contains_key(id)) {
+                continue;
+            }
+            let alias = format!("d{}", index + 1);
+            self.locked.push(
+                json!({"id":alias,"name":name,"parent":parent.and_then(|id|allowed.get(id)),
+                "rule":"Previously approved folder","durable":id}),
+            );
+            allowed.insert(id, alias);
+        }
+        Ok(())
+    }
+}
+
+impl Prepared {
+    fn model_locked(&self) -> Vec<Value> {
+        self.locked
+            .iter()
+            .map(|f| json!({"id":f["id"],"name":f["name"],"parent":f["parent"],"rule":f["rule"]}))
+            .collect()
+    }
+}

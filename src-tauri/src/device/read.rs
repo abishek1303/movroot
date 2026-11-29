@@ -44,20 +44,6 @@ pub(super) fn read(
     Ok(bytes)
 }
 
-pub(super) fn verify_digest(
-    root: &Root,
-    resource: &Resource,
-    expected: &[u8; 32],
-    cancel: &AtomicBool,
-    started: Instant,
-) -> Result<(), DeviceError> {
-    let actual = content_digest(root, resource, cancel, started)?;
-    if &actual != expected {
-        return Err(DeviceError::ResourceChanged);
-    }
-    Ok(())
-}
-
 pub(super) fn content_digest(
     root: &Root,
     resource: &Resource,

@@ -3,10 +3,17 @@ import type {
   FileId,
   ScopeId,
 } from "../../discovery/application/contracts";
-import type { Failure } from "../../inference/application/contracts";
-import type { CredentialSettings } from "../../inference/application/provider";
-import type { Entry, ImageMode, SemanticFileAnalysis } from "./contracts";
-import type { FileAnalysis, FileProgress } from "./workflow";
+import {
+  failureSchema,
+  type Failure,
+} from "../../inference/application/contracts";
+import {
+  semanticAnalysis,
+  type Entry,
+  type ImageMode,
+  type SemanticFileAnalysis,
+} from "./contracts";
+import type { Binding, FileAnalysis, FileProgress } from "./run";
 
 export function needsKey(code?: Failure["code"]) {
   return (
@@ -20,11 +27,13 @@ export function needsKey(code?: Failure["code"]) {
 
 interface Submission {
   scope: ScopeId;
+  generation?: string;
+  parentRunId?: string;
+  retryIds?: FileId[];
   ids: FileId[];
   imageMode: ImageMode;
   budget: number;
   resetSignal: AbortSignal;
-  files: Discovery["files"];
 }
 
 interface Observer {
@@ -32,7 +41,11 @@ interface Observer {
   stage(stage: "checking" | "authorizing" | "running"): void;
   prepared(items: Entry[]): void;
   running(ids: FileId[]): void;
-  restored(entries: Entry[], results: Map<FileId, SemanticFileAnalysis>): void;
+  restored(
+    entries: Entry[],
+    results: Map<FileId, SemanticFileAnalysis>,
+    receipts?: Map<FileId, string>,
+  ): void;
   progress(file: FileId, value: FileProgress): void;
   finished(outcome: {
     cancelled: boolean;
@@ -40,12 +53,10 @@ interface Observer {
     message: string;
   }): void;
   idle(): void;
+  usage?(): void;
 }
 
-export function createAnalysisController(
-  analysis: FileAnalysis,
-  credentials: CredentialSettings,
-) {
+export function createAnalysisController(analysis: FileAnalysis) {
   let active: (() => void) | undefined;
   let restoration:
     | {
@@ -107,11 +118,12 @@ export function createAnalysisController(
         return;
       const controller = new AbortController();
       const { signal } = controller;
-      let ids = [...submission.ids];
-      let planId: string | undefined;
+      const ids = [...submission.ids];
+      let binding: Binding | undefined;
       const abort = () => {
         controller.abort();
-        if (planId) void analysis.port.discard(planId, true);
+        if (binding)
+          void analysis.scheduler?.cancel(binding).catch(() => undefined);
       };
       const message = (text: string, cancelled = false) =>
         observer.finished({ message: text, cancelled });
@@ -120,87 +132,130 @@ export function createAnalysisController(
       observer.started();
       observer.stage("checking");
       try {
-        if (analysis.repository?.cached) {
-          const hits = await analysis.repository?.cached(
-            submission.scope,
-            ids,
-            submission.imageMode,
-            signal,
-          );
-          if (signal.aborted) return message("Preparation cancelled.");
-          if (hits.length) {
-            const cached = new Set(hits.map((hit) => hit.fileId));
-            ids = ids.filter((id) => !cached.has(id));
-            if (!ids.length) observer.running(submission.ids);
-            presentHits(submission.files, hits, observer.restored);
-            if (!ids.length) return message("");
-          }
-        }
-        const credential = await credentials.status();
-        if (signal.aborted) return message("Preparation cancelled.");
-        if (!credential.ok || credential.value.source === "missing") {
-          observer.finished({
-            failure: credential.ok
-              ? "credentialMissing"
-              : credential.error.code,
-            message: "",
-            cancelled: false,
-          });
-          return;
-        }
-        const result = await analysis.port.prepare(
+        const scheduler = analysis.scheduler;
+        if (!submission.generation)
+          return message("Refresh discovery before analyzing.");
+        binding = await scheduler.start(
           submission.scope,
+          submission.generation,
           ids,
-          signal,
           submission.imageMode,
-        );
-        if ("manifest" in result) planId = result.manifest.planId;
-        if (signal.aborted) return message("Preparation cancelled.");
-        if ("error" in result) {
-          return message(
-            result.error === "resourceChanged" || result.error === "unknownFile"
-              ? "The folder contents changed. Start over to read the files again."
-              : "Could not prepare the selected files. Try again.",
-          );
-        }
-        const { manifest } = result;
-        observer.prepared(manifest.items);
-        const items = manifest.items.filter((item) => item.status === "ready");
-        if (!items.length)
-          return message(
-            "None of the selected files can be sent. See file details.",
-          );
-        observer.stage("authorizing");
-        if (
-          !(await analysis.port.approve(manifest.planId, submission.budget)) ||
-          signal.aborted
-        )
-          return message("Transmission cancelled.");
-
-        observer.running(items.map(({ fileId }) => fileId));
-        observer.stage("running");
-        let failure: Failure["code"] | undefined;
-        const status = await analysis.run(
-          manifest.planId,
-          items,
           submission.budget,
-          signal,
-          (file, value) => {
-            observer.progress(file, value);
-            if (value.state !== "finished" || !("error" in value.attempt))
-              return;
-            const code = value.attempt.error.code;
-            if (code !== "cancelled" && (!failure || needsKey(code)))
-              failure = code;
-          },
+          submission.parentRunId,
+          submission.retryIds?.filter((id) => ids.includes(id)),
         );
-        if (signal.aborted) {
-          message(
-            "Remaining work cancelled. Meta may still process a dispatched request.",
-            true,
+        if (signal.aborted) await scheduler.cancel(binding);
+        let cursor = 0;
+        let approved = false;
+        let running = false;
+        let failure: Failure["code"] | undefined;
+        let updateFailures = 0;
+        while (true) {
+          const packet = await scheduler
+            .updates(binding, cursor)
+            .catch((error: unknown) => {
+              if (error === "scopeInactive" || ++updateFailures >= 5)
+                throw error;
+            });
+          if (!packet) {
+            await new Promise((resolve) => setTimeout(resolve, 200));
+            continue;
+          }
+          updateFailures = 0;
+          if (packet.usage) {
+            analysis.acceptUsage(packet.usage);
+            observer.usage?.();
+          }
+          if (
+            packet.phase === "awaitingConsent" &&
+            !approved &&
+            !signal.aborted
+          ) {
+            observer.stage("authorizing");
+            await scheduler.approve(binding);
+            approved = true;
+          }
+          if (packet.candidates.length && !signal.aborted) {
+            await scheduler
+              .validate(
+                binding,
+                packet.candidates.map(({ receipt, value }) => ({
+                  receipt,
+                  accepted: semanticAnalysis.safeParse(value).success,
+                })),
+              )
+              .catch(() => undefined);
+          }
+          if (
+            !running &&
+            ["running", "draining", "terminal"].includes(packet.phase)
+          ) {
+            observer.running(ids);
+            observer.stage("running");
+            running = true;
+          }
+          const entries = packet.rows.flatMap((row) =>
+            row.entry ? [row.entry] : [],
           );
-        } else {
-          observer.finished({ failure, message: status, cancelled: false });
+          if (entries.length) observer.prepared(entries);
+          for (const row of packet.rows) {
+            if (row.sequence <= cursor) continue;
+            if (
+              (row.state === "succeeded" || row.state === "reused") &&
+              row.result
+            ) {
+              observer.progress(row.fileId, {
+                state: "finished",
+                attempt: {
+                  dispatch: row.state === "reused" ? "local" : "dispatched",
+                  result: row.result,
+                  receipt: row.receipt ?? undefined,
+                  ...(row.metrics && { metrics: row.metrics }),
+                },
+              });
+            } else if (
+              row.state === "dispatching" ||
+              row.state === "awaitingValidation"
+            ) {
+              observer.progress(row.fileId, { state: "analyzing" });
+            } else if (row.state === "cancelled" || row.state === "skipped") {
+              observer.progress(row.fileId, { state: row.state });
+            } else if (row.state === "failed") {
+              const error = failureSchema.safeParse({ code: row.error });
+              const value = error.success
+                ? error.data
+                : { code: "transportError" as const };
+              failure ??= value.code;
+              observer.progress(row.fileId, {
+                state: "finished",
+                attempt: {
+                  dispatch: row.metrics ? "dispatched" : "local",
+                  error: value,
+                  metrics: row.metrics,
+                },
+              });
+            }
+          }
+          cursor = packet.cursor;
+          if (packet.finalSequence !== null && cursor >= packet.finalSequence) {
+            const status = failureSchema.safeParse({ code: packet.reason });
+            await analysis.refreshUsage().catch(() => undefined);
+            observer.finished({
+              cancelled:
+                signal.aborted ||
+                packet.reason === "cancelled" ||
+                packet.reason === "declined",
+              failure: status.success ? status.data.code : failure,
+              message:
+                packet.reason === "declined"
+                  ? "Transmission cancelled."
+                  : (packet.reason ?? ""),
+            });
+            return;
+          }
+          await new Promise((resolve) =>
+            setTimeout(resolve, cursor < packet.highWater ? 0 : 200),
+          );
         }
       } catch {
         message(
@@ -210,7 +265,8 @@ export function createAnalysisController(
         );
       } finally {
         try {
-          if (planId) await analysis.port.discard(planId, signal.aborted);
+          if (binding)
+            await analysis.scheduler?.cancel(binding).catch(() => undefined);
         } finally {
           submission.resetSignal.removeEventListener("abort", abort);
           active = undefined;
@@ -232,7 +288,8 @@ function presentHits(
   const byId = new Map(files.map((file) => [file.fileId, file]));
   const entries: Entry[] = [];
   const results = new Map<FileId, SemanticFileAnalysis>();
-  for (const { fileId, format, coverage, result } of hits) {
+  const receipts = new Map<FileId, string>();
+  for (const { fileId, format, coverage, result, receipt } of hits) {
     const file = byId.get(fileId);
     if (!file) continue;
     entries.push({
@@ -244,6 +301,10 @@ function presentHits(
       coverage,
     });
     results.set(fileId, result);
+    if (receipt) receipts.set(fileId, receipt);
   }
-  if (entries.length) restore(entries, results);
+  if (entries.length) {
+    if (receipts.size) restore(entries, results, receipts);
+    else restore(entries, results);
+  }
 }

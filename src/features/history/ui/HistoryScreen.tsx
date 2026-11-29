@@ -4,6 +4,7 @@ import type {
   HistoryQuery,
   HistoryRepository,
   HistoryRow,
+  OrganizationIntent,
 } from "../application/history";
 
 const when = (time: number) => new Date(time).toLocaleString();
@@ -122,15 +123,18 @@ const workspaces = { kind: "workspaces" } as const;
 export function HistoryScreen({
   repository,
   reopen,
+  reopenOrganization,
 }: {
   repository: HistoryRepository;
-  reopen(): void;
+  reopen(parentRunId?: string): void;
+  reopenOrganization(intent: OrganizationIntent): void;
 }) {
   const [workspace, setWorkspace] = useState<HistoryRow<"workspaces">>();
   const [detail, setDetail] = useState<
     { kind: "scanFiles"; scanId: number } | { kind: "runFiles"; runId: string }
   >();
-  const [mode, setMode] = useState<"scans" | "runs">("scans");
+  const [proposal, setProposal] = useState<string>();
+  const [mode, setMode] = useState<"scans" | "runs" | "organization">("scans");
 
   return (
     <section className="history" aria-labelledby="history-title">
@@ -147,7 +151,7 @@ export function HistoryScreen({
             >
               {detail ? "Back to runs" : "All workspaces"}
             </button>
-            <button type="button" onClick={reopen}>
+            <button type="button" onClick={() => reopen()}>
               Reopen with picker
             </button>
           </div>
@@ -185,6 +189,9 @@ export function HistoryScreen({
                     {row.historicalName ? "" : " · Catalog filename"}
                   </span>
                   {row.failure && <p>{row.failure}</p>}
+                  {row.completionSource === "cache" && (
+                    <p>Reused saved analysis</p>
+                  )}
                   {row.summary && <p>{row.summary}</p>}
                   <Usage value={row} />
                 </>
@@ -206,6 +213,16 @@ export function HistoryScreen({
                   onClick={() => setMode("runs")}
                 >
                   Analysis runs
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={mode === "organization"}
+                  onClick={() => {
+                    setMode("organization");
+                    setProposal(undefined);
+                  }}
+                >
+                  Organization
                 </button>
               </div>
               {mode === "scans" ? (
@@ -237,6 +254,82 @@ export function HistoryScreen({
                     </>
                   )}
                 />
+              ) : mode === "organization" ? (
+                proposal ? (
+                  <>
+                    <button onClick={() => setProposal(undefined)}>
+                      Back to organization runs
+                    </button>
+                    <Paged
+                      repository={repository}
+                      query={{ kind: "organizationFiles", planId: proposal }}
+                      empty="No proposal members."
+                      render={(row) => (
+                        <>
+                          <span>{row.name}</span>
+                          <span className="history-meta">
+                            {row.status} · {row.decision}
+                            {row.decision !== "rejected" && row.destination
+                              ? ` · ${row.destination}`
+                              : ""}
+                          </span>
+                        </>
+                      )}
+                    />
+                  </>
+                ) : (
+                  <Paged
+                    repository={repository}
+                    query={{
+                      kind: "organizationRuns",
+                      workspaceId: workspace.id,
+                    }}
+                    empty="No organization runs recorded for this workspace."
+                    render={(row) => (
+                      <>
+                        <span>{when(row.at)}</span>
+                        <span className="history-meta">
+                          {label(row.status)} · {row.files} files
+                          {row.approved ? " · Approved" : ""}
+                        </span>
+                        {row.stopReason && <p>{row.stopReason}</p>}
+                        <Usage value={row} />
+                        {row.plan && (
+                          <button
+                            onClick={() => setProposal(row.plan ?? undefined)}
+                          >
+                            View proposal
+                          </button>
+                        )}
+                        {row.plan && (
+                          <button
+                            onClick={() =>
+                              reopenOrganization({
+                                plan: row.plan ?? undefined,
+                              })
+                            }
+                          >
+                            Reopen with picker
+                          </button>
+                        )}
+                        {[
+                          "interrupted",
+                          "failed",
+                          "cancelled",
+                          "partial",
+                        ].includes(row.status) && (
+                          <button
+                            onClick={() =>
+                              reopenOrganization({ parent: row.id })
+                            }
+                          >
+                            Continue with picker
+                          </button>
+                        )}
+                      </>
+                    )}
+                  />
+                )
               ) : (
                 <Paged
                   key={`runs-${workspace.id}`}
@@ -262,7 +355,16 @@ export function HistoryScreen({
                           Ended {when(row.at)}
                         </span>
                       )}
+                      {row.stopReason && row.stopReason !== "finished" && (
+                        <p>{row.stopReason}</p>
+                      )}
+                      {row.parentRunId && <p>Continued from a previous run</p>}
                       <Usage value={row} />
+                      {row.status !== "running" && (
+                        <button type="button" onClick={() => reopen(row.id)}>
+                          Continue with picker
+                        </button>
+                      )}
                     </>
                   )}
                 />

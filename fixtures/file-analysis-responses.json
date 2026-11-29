@@ -1,0 +1,40 @@
+[
+  {
+    "status": "incomplete",
+    "incomplete_details": { "reason": "max_output_tokens" },
+    "output": [],
+    "expected": "outputExhausted"
+  },
+  {
+    "status": "failed",
+    "output": [],
+    "expected": "providerFailed"
+  },
+  {
+    "status": "completed",
+    "output": [],
+    "expected": "missingOutput"
+  },
+  {
+    "status": "completed",
+    "output": [
+      {
+        "type": "message",
+        "role": "assistant",
+        "content": [{ "type": "refusal", "refusal": "Fixture refusal." }]
+      }
+    ],
+    "expected": "refused"
+  },
+  {
+    "status": "completed",
+    "output": [
+      {
+        "type": "message",
+        "role": "assistant",
+        "content": [{ "type": "output_text", "text": "{invalid" }]
+      }
+    ],
+    "expected": "invalidJson"
+  }
+]

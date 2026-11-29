@@ -24,7 +24,7 @@ pub(super) enum Entry {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileMetadata {
-    file_id: Uuid,
+    pub(super) file_id: Uuid,
     display_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     extension: Option<String>,

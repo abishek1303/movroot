@@ -46,6 +46,7 @@ export const discoverySchema = z.strictObject({
       }),
     )
     .max(10_000),
+  generation: z.uuid().optional(),
   persistence: z.literal("unavailable").optional(),
   examined: z.number().int().min(0).max(40_000),
   unavailable: z.number().int().min(0).max(40_000),

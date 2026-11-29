@@ -10,6 +10,7 @@ mod discovery;
 mod preparation;
 mod preview;
 mod read;
+pub(crate) mod resources;
 pub use read::ReadMode;
 pub const MAX_READ_BYTES: usize = read::MAX_BYTES;
 use discovery::Resource;
@@ -104,6 +105,7 @@ struct Grant {
     resources: HashMap<Uuid, Resource>,
     listing: Option<(Uuid, Vec<discovery::FileMetadata>)>,
     workspace: Option<String>,
+    discovery_scan: Option<i64>,
     catalog_cancelled: Arc<AtomicBool>,
     last_request: u32,
     cancelled_next: bool,
@@ -117,6 +119,7 @@ impl Drop for Grant {
 
 #[derive(Clone)]
 struct Operation {
+    discovering: bool,
     scope: Uuid,
     request: u32,
     cancelled: Arc<AtomicBool>,
@@ -158,12 +161,12 @@ struct Session {
     accept_picker: bool,
     active: Option<Grant>,
     operation: Option<Operation>,
-    analysis: Option<analysis::Plan>,
 }
 
-#[derive(Default)]
-pub struct DeviceState(Mutex<Session>);
+#[derive(Clone, Default)]
+pub struct DeviceState(Arc<Mutex<Session>>);
 
+#[derive(Clone)]
 pub(crate) struct CatalogResource {
     pub workspace: String,
     pub object: Vec<u8>,
@@ -198,14 +201,12 @@ impl DeviceState {
         }
     }
 
-    pub fn page_loading(&self) -> Option<Uuid> {
+    pub fn page_loading(&self) {
         let mut session = self.0.lock().unwrap();
         session.ready = false;
-        let plan = session.analysis.take().map(|plan| plan.id());
         session.accept_picker = false;
         Self::cancel_active(&session);
         session.active = None;
-        plan
     }
 
     pub fn page_ready(&self) {
@@ -265,13 +266,13 @@ impl DeviceState {
         match opened.transpose()? {
             Some((scope, root)) => {
                 Self::cancel_active(&session);
-                session.analysis = None;
                 session.active = Some(Grant {
                     scope: scope.clone(),
                     root: Arc::new(root),
                     resources: HashMap::new(),
                     listing: None,
                     workspace: None,
+                    discovery_scan: None,
                     catalog_cancelled: Arc::new(AtomicBool::new(false)),
                     last_request: 0,
                     cancelled_next: false,
@@ -298,7 +299,6 @@ impl DeviceState {
         }
         Self::cancel_active(&session);
         session.active = None;
-        session.analysis = None;
         session.accept_picker = false;
         Ok(())
     }
@@ -359,6 +359,7 @@ impl DeviceState {
             .transpose()?;
         let root = Arc::clone(&grant.root);
         let operation = Operation {
+            discovering: file.is_none(),
             scope,
             request,
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -408,7 +409,8 @@ impl DeviceState {
                 (Ok(store), Ok(key)) => result
                     .catalog_scan(started_at, key, label, &resources)
                     .map(|scan| {
-                        workspace = tauri::async_runtime::block_on(store.reconcile(scan)).ok();
+                        workspace =
+                            tauri::async_runtime::block_on(store.reconcile_bound(scan)).ok();
                         workspace.is_some()
                     })
                     .unwrap_or(true),
@@ -430,8 +432,8 @@ impl DeviceState {
         };
         let generation = Uuid::new_v4();
         let mut files = std::mem::take(&mut result.files);
+        result.generation = Some(generation);
         if files.len() > discovery::PAGE_SIZE {
-            result.generation = Some(generation);
             result.next_offset = Some(discovery::PAGE_SIZE);
         }
         result.files = files[..files.len().min(discovery::PAGE_SIZE)].to_vec();
@@ -439,13 +441,34 @@ impl DeviceState {
         grant.catalog_cancelled.store(true, Ordering::Release);
         grant.catalog_cancelled = Arc::new(AtomicBool::new(false));
         grant.listing = Some((generation, files));
+        let (workspace, scan) = workspace.unzip();
         grant.workspace = workspace;
+        grant.discovery_scan = scan;
         grant.resources = resources
             .into_iter()
             .map(|resource| (resource.id, resource))
             .collect();
-        session.analysis = None;
         Ok(result)
+    }
+
+    pub(crate) fn organization_scan(
+        &self,
+        scope: Uuid,
+        generation: Uuid,
+    ) -> Result<i64, DeviceError> {
+        let state = self.0.lock().unwrap();
+        state
+            .active
+            .as_ref()
+            .filter(|grant| {
+                grant.scope.scope_id == scope
+                    && grant
+                        .listing
+                        .as_ref()
+                        .is_some_and(|(id, _)| *id == generation)
+            })
+            .and_then(|grant| grant.discovery_scan)
+            .ok_or(DeviceError::ScopeInactive)
     }
 
     pub(crate) fn catalog_workspace(&self, scope: &str) -> Result<String, DeviceError> {
@@ -780,5 +803,43 @@ mod tests {
             Err(DeviceError::ScopeInactive)
         ));
         std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
+impl CatalogResource {
+    pub(crate) fn exact_name(&self) -> Option<String> {
+        self.resource.name.to_str().map(str::to_owned)
+    }
+    pub(crate) fn destination_absent(&self, name: &str) -> Result<bool, DeviceError> {
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            self.root.destination_absent(name)
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            let _ = name;
+            Err(DeviceError::UnsupportedResource)
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Destination {
+    Missing,
+    Directory(Vec<u8>),
+    Occupied,
+}
+
+impl CatalogResource {
+    pub(crate) fn probe_destination(&self, parts: &[&str]) -> Result<Destination, DeviceError> {
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            self.root.probe_destination(parts)
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            let _ = parts;
+            Err(DeviceError::UnsupportedResource)
+        }
     }
 }

@@ -1,3 +1,5 @@
+import type { OrganizationIntent } from "../../history/application/history";
+import type { OrganizationPort } from "../../organization/application/organization";
 import { createAnalysisController, needsKey } from "../application/controller";
 import {
   semanticCategory,
@@ -16,7 +18,6 @@ import {
   rowPageSize,
 } from "./FilesystemBrowser";
 import { fileVisualKind } from "../../../components/motion/Artwork";
-import type { CredentialSettings } from "../../inference/application/provider";
 import type { Failure } from "../../inference/application/contracts";
 import { Flip, gsap, useGSAP } from "../../../components/motion/engine";
 import { analysisMotionSignal } from "./analysisMotionSignal";
@@ -40,8 +41,8 @@ import type {
   SemanticFileAnalysis,
 } from "../application/contracts";
 import { ReviewPreview } from "./ReviewPreview";
-import { fileAnalysisPolicy } from "../application/workflow";
-import type { FileAnalysis, FileProgress } from "../application/workflow";
+import { fileAnalysisPolicy } from "../application/run";
+import type { FileAnalysis, FileProgress } from "../application/run";
 
 const imageSubmissionKey = "movroot.analysis.image-submission.v1";
 
@@ -171,10 +172,13 @@ function failureMessage(code: Failure["code"]) {
 export function FileAnalysisPanel({
   actionHost,
   analysis,
-  credentials,
+  organization,
+  organizationIntent,
   onConfigure,
   scope,
   files,
+  generation,
+  parentRunId,
   deviceBusy,
   review,
   onReview,
@@ -192,7 +196,10 @@ export function FileAnalysisPanel({
 }: {
   actionHost: HTMLDivElement | null;
   analysis: FileAnalysis;
-  credentials: CredentialSettings;
+  organization: OrganizationPort;
+  organizationIntent?: OrganizationIntent;
+  generation?: string;
+  parentRunId?: string;
   onConfigure: () => void;
   scope: ScopeId;
   files: Discovery["files"];
@@ -211,10 +218,20 @@ export function FileAnalysisPanel({
   onPreviewError: () => void;
   onPreviewLoad: () => void;
 }) {
-  const [selection, setSelection] = useState<FileId[]>(() =>
-    files.length <= fileAnalysisPolicy.selection
-      ? files.map(({ fileId }) => fileId)
-      : [],
+  const [selected, setSelection] = useState<Set<FileId>>(
+    () =>
+      new Set(
+        files.length <= fileAnalysisPolicy.selection
+          ? files.map(({ fileId }) => fileId)
+          : [],
+      ),
+  );
+  const selection = useMemo(
+    () =>
+      files
+        .filter((file) => selected.has(file.fileId))
+        .map((file) => file.fileId),
+    [files, selected],
   );
   const discoverStage = useRef<HTMLDivElement>(null);
   const changedSelection = useRef<FileId | undefined>(undefined);
@@ -248,8 +265,8 @@ export function FileAnalysisPanel({
   const [imageMode, setImageMode] = useState(loadImageMode);
   const [budget, setBudget] = useState(fileAnalysisPolicy.defaultBudget);
   const controller = useMemo(
-    () => createAnalysisController(analysis, credentials),
-    [analysis, credentials],
+    () => createAnalysisController(analysis),
+    [analysis],
   );
   const [cancelling, setCancelling] = useState(false);
   const analysisVisual = useRef<HTMLDivElement>(null);
@@ -287,7 +304,11 @@ export function FileAnalysisPanel({
   const [hydrationPass, resumeHydration] = useState(0);
   const [restoredIds, setRestoredIds] = useState<FileId[]>([]);
   const restore = useCallback(
-    (items: Entry[], results: Map<FileId, SemanticFileAnalysis>) => {
+    (
+      items: Entry[],
+      results: Map<FileId, SemanticFileAnalysis>,
+      receipts?: Map<FileId, string>,
+    ) => {
       setEntries((previous) => {
         const incoming = new Set(items.map((item) => item.fileId));
         return [
@@ -300,7 +321,7 @@ export function FileAnalysisPanel({
         for (const [id, result] of results) {
           next[id] = {
             state: "finished",
-            attempt: { dispatch: "local", result },
+            attempt: { dispatch: "local", result, receipt: receipts?.get(id) },
           };
         }
         return next;
@@ -353,10 +374,65 @@ export function FileAnalysisPanel({
     };
   }, [controller]);
 
+  const [continuation, setContinuation] = useState<{
+    eligible: FileId[];
+    unavailable: number;
+  }>();
+  useEffect(() => {
+    if (!parentRunId || !generation || !analysis.scheduler) return;
+    const scheduler = analysis.scheduler;
+    let attached = true;
+    async function load() {
+      const eligible: FileId[] = [];
+      let unavailable = 0;
+      let cursor: number | undefined;
+      do {
+        const page = await scheduler.continuation(
+          scope,
+          generation!,
+          parentRunId!,
+          cursor,
+        );
+        if (!attached) return;
+        for (const row of page.rows) {
+          if (row.fileId) eligible.push(row.fileId);
+          else unavailable++;
+        }
+        cursor = page.next ?? undefined;
+      } while (cursor !== undefined);
+      setContinuation({ eligible, unavailable });
+      setSelection(new Set(eligible));
+    }
+    void load().catch(() => {
+      if (attached)
+        setMessage("Could not match the previous run to this folder.");
+    });
+    return () => {
+      attached = false;
+    };
+  }, [analysis.scheduler, generation, parentRunId, scope]);
+
+  const [paidRetries, setPaidRetries] = useState(new Set<FileId>());
+  const [retryPage, setRetryPage] = useState(0);
+
   async function startAnalysis(ids = selection) {
+    if (parentRunId && !continuation) return;
+    if (continuation) {
+      const allowed = new Set(continuation.eligible);
+      ids = ids.filter((id) => allowed.has(id));
+    }
     restoration.current?.abort();
     await controller.start(
-      { scope, ids, imageMode, budget, resetSignal, files },
+      {
+        scope,
+        generation,
+        parentRunId,
+        retryIds: ids.filter((id) => paidRetries.has(id)),
+        ids,
+        imageMode,
+        budget,
+        resetSignal,
+      },
       {
         started() {
           onBusy(true);
@@ -364,8 +440,10 @@ export function FileAnalysisPanel({
           setMessage("");
           setFailure(undefined);
           setCancelledRun(false);
+          setRetryPage(0);
         },
         stage: setStage,
+        usage: () => refreshUsageView((value) => value + 1),
         restored: restore,
         prepared(items) {
           const updated = new Set(items.map((item) => item.fileId));
@@ -381,7 +459,17 @@ export function FileAnalysisPanel({
           setBatch(ids);
           setProgress((previous) => ({
             ...previous,
-            ...Object.fromEntries(ids.map((id) => [id, { state: "queued" }])),
+            ...Object.fromEntries(
+              ids.map((id) => {
+                const prior = previous[id];
+                return [
+                  id,
+                  prior?.state === "finished" && "result" in prior.attempt
+                    ? prior
+                    : { state: "queued" },
+                ];
+              }),
+            ),
           }));
         },
         progress: (file, value) =>
@@ -406,11 +494,11 @@ export function FileAnalysisPanel({
 
   function toggle(file: FileId) {
     changedSelection.current = file;
-    setSelection((previous) =>
-      previous.includes(file)
-        ? previous.filter((id) => id !== file)
-        : [...previous, file],
-    );
+    setSelection((previous) => {
+      const next = new Set(previous);
+      if (!next.delete(file)) next.add(file);
+      return next;
+    });
   }
 
   const usage = analysis.usage();
@@ -449,6 +537,63 @@ export function FileAnalysisPanel({
   const [sort, setSort] = useState("listing");
   const [page, setPage] = useState(0);
   const [inspected, setInspected] = useState<FileId>();
+  const details = useRef(new Map<string, SemanticFileAnalysis>());
+  const [detail, setDetail] = useState<{
+    key: string;
+    value: SemanticFileAnalysis;
+  }>();
+  const inspectedAttempt = inspected ? progress[inspected] : undefined;
+  const inspectedReceipt =
+    inspectedAttempt?.state === "finished"
+      ? inspectedAttempt.attempt.receipt
+      : undefined;
+  const detailKey =
+    generation && inspected && inspectedReceipt
+      ? `${generation}/${imageMode}/${inspected}/${inspectedReceipt}`
+      : undefined;
+  useEffect(() => {
+    if (!detailKey || !generation || !inspected || !inspectedReceipt) return;
+    let attached = true;
+    const map = details.current;
+    function retain(value: SemanticFileAnalysis) {
+      if (!attached || !detailKey) return;
+      map.delete(detailKey);
+      map.set(detailKey, value);
+      const encoder = new TextEncoder();
+      let size = [...map.values()].reduce(
+        (total, item) => total + encoder.encode(JSON.stringify(item)).length,
+        0,
+      );
+      while (map.size > 8 || size > 2 * 1024 * 1024) {
+        const oldest = map.keys().next().value;
+        if (!oldest) break;
+        size -= encoder.encode(JSON.stringify(map.get(oldest))).length;
+        map.delete(oldest);
+      }
+      setDetail({ key: detailKey, value });
+    }
+    const existing = map.get(detailKey);
+    if (existing) {
+      queueMicrotask(() => retain(existing));
+    } else {
+      void analysis.scheduler
+        .detail(scope, generation, inspected, imageMode, inspectedReceipt)
+        .then(retain, () => undefined);
+    }
+    return () => {
+      attached = false;
+    };
+  }, [
+    analysis.scheduler,
+    detailKey,
+    generation,
+    imageMode,
+    inspected,
+    inspectedReceipt,
+    scope,
+  ]);
+  const inspectedDetail = detail?.key === detailKey ? detail?.value : undefined;
+
   useGSAP(
     () => {
       if (!motionEnabled || discovering || review) return;
@@ -546,6 +691,14 @@ export function FileAnalysisPanel({
       (item.state === "cancelled" ||
         item.state === "skipped" ||
         (item.state === "finished" && "error" in item.attempt))
+    );
+  });
+  const retryRequiredIds = retryIds.filter((id) => {
+    const row = progress[id];
+    return (
+      row?.state === "finished" &&
+      "error" in row.attempt &&
+      row.attempt.error.code === "retryRequired"
     );
   });
   const pendingSelection = selection.filter((id) => {
@@ -694,6 +847,84 @@ export function FileAnalysisPanel({
           </button>
         </div>
       )}
+      {parentRunId && continuation && (
+        <p role="status">
+          {continuation.eligible.length} matching files ·{" "}
+          {continuation.unavailable} changed or missing
+        </p>
+      )}
+      {discovering && files.length > 5 && !stage && (
+        <button
+          type="button"
+          disabled={deviceBusy}
+          onClick={() =>
+            setSelection(
+              new Set(
+                selected.size ===
+                  (continuation?.eligible.length ?? files.length)
+                  ? []
+                  : (continuation?.eligible ??
+                      files.map(({ fileId }) => fileId)),
+              ),
+            )
+          }
+        >
+          {selected.size === (continuation?.eligible.length ?? files.length)
+            ? "Clear selection"
+            : "Select all"}
+        </button>
+      )}
+      {!stage && retryRequiredIds.length > 0 && (
+        <details>
+          <summary>Choose previously sent files to retry</summary>
+          {retryRequiredIds
+            .slice(retryPage * 80, (retryPage + 1) * 80)
+            .map((id) => (
+              <label key={id}>
+                <input
+                  type="checkbox"
+                  checked={paidRetries.has(id)}
+                  onChange={(event) => {
+                    const checked = event.currentTarget.checked;
+                    setPaidRetries((previous) => {
+                      const next = new Set(previous);
+                      if (checked) next.add(id);
+                      else next.delete(id);
+                      return next;
+                    });
+                  }}
+                />
+                {files.find((file) => file.fileId === id)?.displayName}
+              </label>
+            ))}
+          {retryRequiredIds.length > 80 && (
+            <nav aria-label="Paid retry pages">
+              <button
+                type="button"
+                disabled={retryPage === 0}
+                onClick={() => setRetryPage(retryPage - 1)}
+              >
+                Previous
+              </button>
+              <span>Page {retryPage + 1}</span>
+              <button
+                type="button"
+                disabled={(retryPage + 1) * 80 >= retryRequiredIds.length}
+                onClick={() => setRetryPage(retryPage + 1)}
+              >
+                Next
+              </button>
+            </nav>
+          )}
+          <button
+            type="button"
+            disabled={!paidRetries.size || deviceBusy}
+            onClick={() => void startAnalysis([...paidRetries])}
+          >
+            Review paid retries
+          </button>
+        </details>
+      )}
       {canReview && (
         <button
           className={
@@ -837,8 +1068,8 @@ export function FileAnalysisPanel({
                       Text is normalized and may be limited to an excerpt.
                     </li>
                     <li>
-                      Original images and PDFs require confirmation. They can
-                      include embedded metadata or hidden content.
+                      Original images and PDFs can include embedded metadata or
+                      hidden content.
                     </li>
                   </ul>
                   {entries.length > 0 && (
@@ -865,7 +1096,7 @@ export function FileAnalysisPanel({
 
   return (
     <section aria-label="Semantic file analysis">
-      {openedReview && (
+      {(openedReview || organizationIntent) && generation && (
         <div
           hidden={!review}
           ref={reviewContent}
@@ -874,10 +1105,14 @@ export function FileAnalysisPanel({
         >
           <ReviewPreview
             files={files}
+            organization={organization}
             progress={progress}
+            intent={organizationIntent}
+            scope={{ scopeId: scope, listingGeneration: generation }}
+            originalImages={imageMode === "original"}
+            visible={review}
             onBack={() => onReview(false)}
             folder={folder}
-            entries={entries}
             busy={deviceBusy}
             onPreview={onPreview}
             preview={preview}
@@ -1027,7 +1262,8 @@ export function FileAnalysisPanel({
                   const outcome = progress[id];
                   const result =
                     outcome?.state === "finished" && "result" in outcome.attempt
-                      ? outcome.attempt.result
+                      ? ((inspected === id ? inspectedDetail : undefined) ??
+                        outcome.attempt.result)
                       : undefined;
                   const error =
                     outcome?.state === "finished" && "error" in outcome.attempt
@@ -1050,7 +1286,7 @@ export function FileAnalysisPanel({
                               ? "Skipped"
                               : outcome?.state === "cancelled"
                                 ? "Cancelled"
-                                : stage === "checking" && selection.includes(id)
+                                : stage === "checking" && selected.has(id)
                                   ? "Preparing…"
                                   : "Eligibility checked at preparation";
                   return (
@@ -1060,13 +1296,8 @@ export function FileAnalysisPanel({
                           aria-label={`Select ${file.displayName}`}
                           data-selection-id={id}
                           type="checkbox"
-                          checked={selection.includes(id)}
-                          disabled={
-                            Boolean(stage) ||
-                            deviceBusy ||
-                            (!selection.includes(id) &&
-                              selection.length >= fileAnalysisPolicy.selection)
-                          }
+                          checked={selected.has(id)}
+                          disabled={Boolean(stage) || deviceBusy}
                           onChange={() => toggle(id)}
                         />
                       )}
@@ -1207,7 +1438,9 @@ export function FileAnalysisPanel({
                   const attempt =
                     current?.state === "finished" ? current.attempt : undefined;
                   const value =
-                    attempt && "result" in attempt ? attempt.result : undefined;
+                    attempt && "result" in attempt
+                      ? (inspectedDetail ?? attempt.result)
+                      : undefined;
                   const proposal =
                     value && entry.status === "ready"
                       ? suggestedName(value.suggestedStem, entry)

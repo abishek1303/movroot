@@ -59,7 +59,34 @@ export const historyRows = {
     files: count,
     analyzed: count,
     model: z.string(),
+    parentRunId: z.uuid().nullable().optional(),
+    stopReason: z.string().nullable().optional(),
     ...usage,
+  }),
+  organizationRuns: z.strictObject({
+    id: z.uuid(),
+    status: z.enum([
+      "running",
+      "completed",
+      "partial",
+      "failed",
+      "cancelled",
+      "interrupted",
+    ]),
+    at: count,
+    plan: z.uuid().nullable(),
+    approved: count.nullable(),
+    stopReason: z.string().nullable(),
+    files: count,
+    ...usage,
+  }),
+  organizationFiles: z.strictObject({
+    id: cursor,
+    name: z.string(),
+    status: z.string(),
+    decision: z.enum(["accepted", "rejected", "pending"]),
+    destination: z.string().nullable(),
+    stem: z.string().nullable(),
   }),
   scanFiles: z.strictObject({ ...file, size: count.nullable() }),
   runFiles: z.strictObject({
@@ -67,6 +94,7 @@ export const historyRows = {
     historicalName: z.union([z.literal(0), z.literal(1)]),
     status: itemStatus,
     failure: z.string().nullable(),
+    completionSource: z.enum(["provider", "cache"]).nullable().optional(),
     ...usage,
   }),
 };
@@ -74,6 +102,8 @@ export const historyRows = {
 export type HistoryQuery =
   | { kind: "workspaces" }
   | { kind: "scans" | "runs"; workspaceId: string }
+  | { kind: "organizationRuns"; workspaceId: string }
+  | { kind: "organizationFiles"; planId: string }
   | { kind: "scanFiles"; scanId: number }
   | { kind: "runFiles"; runId: string };
 
@@ -90,3 +120,5 @@ export interface HistoryRepository {
     before?: number,
   ): Promise<HistoryPage<Q["kind"]>>;
 }
+
+export type OrganizationIntent = { plan?: string; parent?: string };

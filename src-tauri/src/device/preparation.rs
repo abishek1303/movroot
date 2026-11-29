@@ -55,7 +55,7 @@ pub struct Prepared {
     pub coverage: Coverage,
 }
 
-#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum ImageMode {
     #[default]
@@ -78,6 +78,9 @@ pub fn prepare(
     }
     match image::guess_format(&bytes) {
         Ok(format @ (ImageFormat::Png | ImageFormat::Jpeg)) => {
+            let _image = super::resources::IMAGE
+                .lock()
+                .map_err(|_| DeviceError::Unavailable)?;
             if image_mode == ImageMode::Prepared {
                 return prepare_image(&bytes, format, cancel, start);
             }

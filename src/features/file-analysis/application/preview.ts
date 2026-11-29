@@ -1,6 +1,6 @@
 import type { Discovery, FileId } from "../../discovery/application/contracts";
 import type { SemanticFileAnalysis } from "./contracts";
-import type { FileProgress } from "./workflow";
+import type { FileProgress } from "./run";
 
 const categoryByPresentation: Partial<
   Record<SemanticFileAnalysis["presentation"], string>

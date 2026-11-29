@@ -41,7 +41,12 @@ impl Store {
                    AND f.removed_at IS NULL AND v.superseded_at IS NULL
                    AND p.provider_key = ?9 AND p.model_key = ?4 AND p.semantic_schema = ?5
                    AND p.pipeline_revision = ?6 AND v.source_sha256 IS NOT NULL
-                   AND ((?8 IS NULL AND a.representation IN ('standard', ?7)) OR a.id = ?8)
+                   AND (a.state = 'published' OR EXISTS (
+                       SELECT 1 FROM inference_attempts t JOIN analysis_run_items i ON i.id = t.run_item_id
+                       JOIN analysis_runs r ON r.id = i.run_id WHERE t.id = a.source_attempt_id AND r.state <> 'running'
+                   ))
+                   AND a.representation IN ('standard', ?7) AND (?8 IS NULL OR a.id = ?8)
+                 ORDER BY (a.representation = ?7) DESC, a.id
                  LIMIT 1",
                 params![query.workspace, query.object, query.stamp, query.model, query.schema, query.pipeline,
                     query.image_representation, query.receipt.map(|id| id.to_string()), query.provider],
@@ -77,8 +82,21 @@ impl Store {
         accepted: bool,
         cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<bool> {
+        self.publish_checked(id, version, accepted, None, move || {
+            !cancelled.load(std::sync::atomic::Ordering::Acquire)
+        })
+        .await
+    }
+
+    pub(crate) async fn publish_checked(
+        &self,
+        id: Uuid,
+        version: String,
+        accepted: bool,
+        expected_item: Option<Uuid>,
+        claim: impl FnOnce() -> bool + Send + 'static,
+    ) -> Result<bool> {
         self.write(move |transaction| {
-            if cancelled.load(std::sync::atomic::Ordering::Acquire) { return Ok(false); }
             let id = id.to_string();
             let state: Option<(String, String)> = transaction.query_row(
                 "SELECT a.state, t.run_item_id FROM analysis_results a
@@ -88,16 +106,24 @@ impl Store {
                 params![id, version], |row| Ok((row.get(0)?, row.get(1)?)),
             ).optional()?;
             let Some((state, item)) = state else { return Ok(false); };
+            if expected_item.is_some_and(|expected| expected.to_string() != item) { return Ok(false); }
             if state == "published" { return Ok(accepted); }
+            transaction.execute_batch("SAVEPOINT publication")?;
             if accepted {
                 transaction.execute("UPDATE analysis_results SET state = 'published', published_at = ?2 WHERE id = ?1",
                     params![id, now()])?;
             } else {
                 transaction.execute("DELETE FROM analysis_results WHERE id = ?1", [id])?;
             }
-            transaction.execute("UPDATE analysis_run_items SET state = ?2, failure_code = ?3
+            transaction.execute("UPDATE analysis_run_items SET state = ?2, failure_code = ?3,
+                         completion_source = CASE WHEN ?2 = 'succeeded' THEN 'provider' ELSE NULL END
                     WHERE id = ?1 AND state = 'awaitingValidation'",
                 params![item, if accepted { "succeeded" } else { "failed" }, (!accepted).then_some("schemaMismatch")])?;
+            if !claim() {
+                transaction.execute_batch("ROLLBACK TO publication; RELEASE publication")?;
+                return Ok(false);
+            }
+            transaction.execute_batch("RELEASE publication")?;
             Ok(true)
         }).await
     }
@@ -162,7 +188,6 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            let workspace_clone = workspace.clone();
             let items = store
                 .begin_run(Run {
                     id: Uuid::new_v4(),
@@ -174,10 +199,14 @@ mod tests {
                     pipeline: 1,
                     budget: 10_000_000,
                     image_mode: "prepared",
+                    parent: None,
                     files: vec![RunFile {
-                        version,
+                        version: version.clone(),
                         representation: "standard",
                         digest: [7; 32],
+                        reused: None,
+                        ordinal: None,
+                        excluded: None,
                     }],
                 })
                 .await
@@ -192,6 +221,10 @@ mod tests {
                 panic!("expected reserve")
             };
             if phase == "reserved" {
+                std::process::exit(79);
+            }
+            assert!(store.mark_possible_send(attempt).await.unwrap());
+            if phase == "possibleSend" {
                 std::process::exit(79);
             }
             let receipt = store
@@ -217,18 +250,8 @@ mod tests {
                 .unwrap()
                 .unwrap();
             if phase == "published" {
-                let candidate = store
-                    .lookup(lookup(workspace_clone))
-                    .await
-                    .unwrap()
-                    .unwrap();
                 store
-                    .publish(
-                        receipt,
-                        candidate.version,
-                        true,
-                        Arc::new(AtomicBool::new(false)),
-                    )
+                    .publish(receipt, version, true, Arc::new(AtomicBool::new(false)))
                     .await
                     .unwrap();
             }
@@ -240,7 +263,8 @@ mod tests {
     fn restart_keeps_only_committed_reserves_and_published_results() {
         for (phase, reserved, published) in [
             ("beforeReserve", 0, 0),
-            ("reserved", 2_912_000, 0),
+            ("reserved", 0, 0),
+            ("possibleSend", 2_912_000, 0),
             ("published", 0, 1),
         ] {
             let directory = Directory::new();

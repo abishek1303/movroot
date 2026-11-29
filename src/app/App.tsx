@@ -1,3 +1,5 @@
+import type { OrganizationIntent } from "../features/history/application/history";
+import { tauriOrganization } from "../infrastructure/inference/tauri-organization";
 import { tauriFileAnalysisPersistence } from "../infrastructure/persistence/tauri-file-analysis-persistence";
 import { useInterfaceMotion } from "../components/motion/useInterfaceMotion";
 import { AppearanceSegments } from "./AppearanceSegments";
@@ -5,8 +7,8 @@ import { gsap, useGSAP } from "../components/motion/engine";
 import { accentNames, loadAppearance, saveAppearance } from "./appearance";
 import model from "../../fixtures/file-semantic-v1.json";
 import { useEffect, useRef, useState } from "react";
-import { createFileAnalysis } from "../features/file-analysis/application/workflow";
-import { createMuseFileAnalysis } from "../infrastructure/inference/muse-file-analysis";
+import { createFileAnalysis } from "../features/file-analysis/application/run";
+import { tauriFileAnalysisRun } from "../infrastructure/inference/tauri-file-analysis-run";
 import { InferencePanel } from "../features/inference/ui/InferencePanel";
 import { createMuseEmber } from "../infrastructure/inference/muse-ember";
 import { createMuseConnection } from "../infrastructure/inference/tauri-muse-transport";
@@ -19,13 +21,15 @@ import type { Appearance } from "./appearance";
 
 const muse = createMuseConnection();
 const fileAnalysis = createFileAnalysis(
-  createMuseFileAnalysis(muse),
+  tauriFileAnalysisRun,
   tauriFileAnalysisPersistence,
 );
 const provider = createMuseEmber(muse.send);
 
 export function App() {
-  const picker = useRef<{ open(): void }>(null);
+  const picker = useRef<{
+    open(parentRunId?: string, organization?: OrganizationIntent): void;
+  }>(null);
   const [tab, setTab] = useState<"organize" | "history">("organize");
   const [control, setControl] = useState<"appearance" | "settings">();
 
@@ -346,7 +350,7 @@ export function App() {
             pickerRef={picker}
             device={tauriDevice}
             analysis={fileAnalysis}
-            credentials={muse.credentials}
+            organization={tauriOrganization}
             onConfigure={openSettings}
             motionEnabled={tab === "organize" && motionEnabled}
           />
@@ -354,9 +358,13 @@ export function App() {
         {tab === "history" && (
           <HistoryScreen
             repository={tauriHistory}
-            reopen={() => {
+            reopen={(parentRunId) => {
               setTab("organize");
-              picker.current?.open();
+              picker.current?.open(parentRunId);
+            }}
+            reopenOrganization={(intent) => {
+              setTab("organize");
+              picker.current?.open(undefined, intent);
             }}
           />
         )}

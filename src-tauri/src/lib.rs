@@ -2,6 +2,7 @@ mod analysis;
 mod commands;
 mod device;
 mod inference;
+mod organization;
 mod persistence;
 
 use tauri::{
@@ -19,32 +20,39 @@ fn allows_navigation(url: &Url, allowed_origin: &Url) -> bool {
 }
 
 fn revoke_page(app: &tauri::AppHandle) {
+    app.state::<analysis::run::Registry>().revoke(None);
     app.state::<inference::State>().page_loading();
-    if let Some(plan) = app.state::<device::DeviceState>().page_loading() {
-        let app = app.clone();
-        tauri::async_runtime::spawn(async move {
-            if let Ok(store) = app
-                .state::<Result<persistence::Store, persistence::Error>>()
-                .inner()
-            {
-                let _ = store
-                    .close_run(plan, persistence::runs::RunEnd::Interrupted)
-                    .await;
-            }
-        });
-    }
+    app.state::<device::DeviceState>().page_loading();
 }
 
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(device::DeviceState::default())
-        .manage(commands::file_analysis::CacheGate(
-            tokio::sync::Semaphore::new(2),
-        ))
+        .manage(analysis::run::Registry::default())
+        .manage(commands::file_analysis::CacheGate::default())
         .manage(inference::State::default())
+        .manage(commands::organization::Registry::default())
         .invoke_handler(tauri::generate_handler![
             commands::device::select_device_scope,
+            commands::organization::start_organization_run,
+            commands::organization::organization_run_updates,
+            commands::organization::validate_organization_results,
+            commands::organization::cancel_organization_run,
+            commands::organization::read_organization_workspace,
+            commands::organization::edit_organization_plan,
+            commands::organization::accept_organization_moves,
+            commands::organization::add_organization_folder,
+            commands::organization::approve_organization_plan,
+            commands::organization::check_organization_plan,
+            commands::analysis_run::file_analysis_session,
+            commands::analysis_run::start_file_analysis_run,
+            commands::analysis_run::approve_file_analysis_run,
+            commands::analysis_run::file_analysis_run_updates,
+            commands::analysis_run::validate_file_analysis_results,
+            commands::analysis_run::cancel_file_analysis_run,
+            commands::analysis_run::get_file_analysis_result,
+            commands::analysis_run::preview_file_analysis_continuation,
             commands::history::read_workspace_history,
             commands::device::clear_device_scope,
             commands::device::discover_device_files,
@@ -55,16 +63,22 @@ pub fn run() {
             commands::inference::set_muse_ember_key,
             commands::inference::remove_muse_ember_key,
             commands::inference::infer_muse_ember,
-            commands::file_analysis::prepare_file_analysis,
-            commands::file_analysis::approve_file_analysis,
-            commands::file_analysis::discard_file_analysis,
-            commands::file_analysis::infer_muse_ember_file,
             commands::file_analysis::load_file_analysis_cache,
-            commands::file_analysis::publish_file_analysis,
+            commands::file_analysis::validate_recovered_file_analysis,
             commands::file_analysis::file_analysis_usage,
             commands::file_analysis::file_analysis_cache_candidates,
             commands::inference::cancel_muse_ember_inference
         ])
+        .on_window_event(|window, event| {
+            if window.label() == "main"
+                && matches!(
+                    event,
+                    tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
+                )
+            {
+                revoke_page(window.app_handle());
+            }
+        })
         .setup(|app| {
             app.manage(inference::transport::client()?);
             app.manage(

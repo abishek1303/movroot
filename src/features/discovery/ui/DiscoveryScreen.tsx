@@ -1,7 +1,8 @@
+import type { OrganizationIntent } from "../../history/application/history";
+import type { OrganizationPort } from "../../organization/application/organization";
 import { DiscoverPopover } from "./DiscoverPopover";
-import type { CredentialSettings } from "../../inference/application/provider";
 import { gsap, useGSAP } from "../../../components/motion/engine";
-import type { FileAnalysis } from "../../file-analysis/application/workflow";
+import type { FileAnalysis } from "../../file-analysis/application/run";
 import { FileAnalysisPanel } from "../../file-analysis/ui/FileAnalysisPanel";
 import {
   useEffect,
@@ -17,18 +18,20 @@ export function DiscoveryScreen({
   actionHost,
   device,
   analysis,
+  organization,
   motionEnabled,
-  credentials,
   onConfigure,
   pickerRef,
 }: {
   actionHost: HTMLDivElement | null;
   device: DeviceAdapter;
   analysis: FileAnalysis;
+  organization: OrganizationPort;
   motionEnabled: boolean;
-  credentials: CredentialSettings;
   onConfigure: () => void;
-  pickerRef?: Ref<{ open(): void }>;
+  pickerRef?: Ref<{
+    open(parentRunId?: string, organization?: OrganizationIntent): void;
+  }>;
 }) {
   const [scope, setScope] = useState<DeviceScope>();
   const [review, setReview] = useState(false);
@@ -46,6 +49,9 @@ export function DiscoveryScreen({
   const organize = useRef<HTMLElement>(null);
   const revision = useRef(0);
   const [listingVersion, setListingVersion] = useState(0);
+  const [organizationIntent, setOrganizationIntent] =
+    useState<OrganizationIntent>();
+  const [parentRunId, setParentRunId] = useState<string>();
   const [listing, setListing] = useState<Discovery>();
   const [discoveredCount, setDiscoveredCount] = useState<number>();
 
@@ -155,12 +161,15 @@ export function DiscoveryScreen({
   }
 
   useImperativeHandle(pickerRef, () => ({
-    open() {
-      void selectFolder();
+    open(parentRunId, intent) {
+      void selectFolder(parentRunId, intent);
     },
   }));
 
-  async function selectFolder() {
+  async function selectFolder(
+    parentRunId?: string,
+    intent?: OrganizationIntent,
+  ) {
     if (selecting || scan.current || analysisBusy || reset) {
       setStatus(
         "Finish or cancel the current operation before choosing another folder.",
@@ -180,7 +189,10 @@ export function DiscoveryScreen({
       setListing(undefined);
       setReview(false);
       setScope(result.value.scope);
+      setParentRunId(parentRunId);
+      setOrganizationIntent(intent);
       await discover(result.value.scope);
+      if (intent) setReview(true);
     } else {
       setStatus("Folder selection cancelled.");
     }
@@ -431,10 +443,13 @@ export function DiscoveryScreen({
               key={listingVersion}
               actionHost={actionHost}
               analysis={analysis}
-              credentials={credentials}
+              organization={organization}
+              organizationIntent={organizationIntent}
               onConfigure={onConfigure}
               scope={scope.scopeId}
               files={listing.files}
+              generation={listing.generation}
+              parentRunId={parentRunId}
               deviceBusy={selecting || reset || scanning || previewing}
               review={review}
               onReview={setReview}

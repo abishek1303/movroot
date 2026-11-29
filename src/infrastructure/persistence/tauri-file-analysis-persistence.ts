@@ -5,22 +5,12 @@ import {
   coverageSchema,
   semanticAnalysis,
 } from "../../features/file-analysis/application/contracts";
-import type { FileAnalysisRepository } from "../../features/file-analysis/application/persistence";
+import {
+  usageSchema,
+  type FileAnalysisRepository,
+} from "../../features/file-analysis/application/persistence";
 
 const cachePageSize = 16;
-const count = z.number().int().nonnegative();
-const usage = z.strictObject({
-  input: count,
-  output: count,
-  cached: count,
-  reasoning: count,
-  estimated: count,
-  reserved: count,
-  inFlight: count,
-  unresolved: count,
-  ambiguous: count,
-  upperEstimate: z.boolean(),
-});
 
 const cachedResult = z.strictObject({
   fileId: fileIdSchema,
@@ -36,17 +26,24 @@ export async function publish(
   fileId: string,
   receipt: string,
   accepted: boolean,
+  imageMode?: "prepared" | "original",
 ) {
   return z.boolean().parse(
-    await invoke("publish_file_analysis", {
-      request: { scopeId, fileId, receipt, accepted },
+    await invoke("validate_recovered_file_analysis", {
+      request: {
+        scopeId,
+        fileId,
+        receipt,
+        accepted,
+        ...(imageMode === "original" && { imageMode }),
+      },
     }),
   );
 }
 
 export const tauriFileAnalysisPersistence = {
   async loadUsage() {
-    return usage.parse(await invoke("file_analysis_usage"));
+    return usageSchema.parse(await invoke("file_analysis_usage"));
   },
   async candidates(scopeId, imageMode) {
     return z
@@ -87,10 +84,39 @@ export const tauriFileAnalysisPersistence = {
         const result = semanticAnalysis.safeParse(data.result);
         if (
           !published &&
-          !(await publish(scopeId, data.fileId, receipt, result.success))
+          !(await publish(
+            scopeId,
+            data.fileId,
+            receipt,
+            result.success,
+            imageMode,
+          ))
         )
           continue;
-        if (result.success) hits.push({ ...data, result: result.data });
+        if (result.success) {
+          const value = result.data;
+          hits.push({
+            ...data,
+            receipt,
+            result: published
+              ? value
+              : {
+                  ...value,
+                  summary: value.summary
+                    .slice(0, 512)
+                    .replace(/[\uD800-\uDBFF]$/, ""),
+                  topic: null,
+                  likelyPurpose: null,
+                  observations: [],
+                  tags: [],
+                  entities: [],
+                  sensitivity: [],
+                  uncertainty: value.uncertainty.length
+                    ? ["Uncertain classification"]
+                    : [],
+                },
+          });
+        }
       }
     }
     return hits;
