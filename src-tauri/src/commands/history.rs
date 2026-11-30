@@ -13,6 +13,8 @@ use tauri::{Manager, WebviewWindow};
 pub(crate) struct HistoryRequest {
     query: HistoryQuery,
     before: Option<i64>,
+    #[serde(default)]
+    search: String,
 }
 
 #[tauri::command]
@@ -23,14 +25,18 @@ pub(crate) async fn read_workspace_history(
     if window.label() != "main" {
         return Err(DeviceError::PermissionDenied);
     }
-    if request.before.is_some_and(|value| value <= 0) {
+    if request.before.is_some_and(|value| value <= 0) || request.search.len() > 512 {
         return Err(DeviceError::InvalidRequest);
     }
     window
         .state::<Result<persistence::Store, persistence::Error>>()
         .as_ref()
         .map_err(|_| DeviceError::Unavailable)?
-        .history(request.query, request.before)
+        .search_history(
+            request.query,
+            request.before,
+            request.search.trim().to_owned(),
+        )
         .await
         .map_err(|error| match error {
             persistence::Error::Busy => DeviceError::Busy,

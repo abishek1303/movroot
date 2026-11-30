@@ -7,7 +7,6 @@ export const executionStatus = z.strictObject({
   runId: z.uuid().nullable(),
   phase: z.enum([
     "checking",
-    "confirming",
     "running",
     "stopping",
     "completed",
@@ -15,7 +14,6 @@ export const executionStatus = z.strictObject({
     "failed",
     "cancelled",
     "interrupted",
-    "declined",
     "blocked",
     "noChanges",
   ]),
@@ -31,6 +29,10 @@ export const executionStatus = z.strictObject({
   }),
   cursor: count,
   highWater: count,
+  issues: z
+    .array(z.strictObject({ file: z.uuid(), reason: z.string() }))
+    .max(64)
+    .default([]),
   rows: z
     .array(
       z.strictObject({
@@ -72,7 +74,7 @@ export interface ExecutionPort {
 }
 
 export function executionActive(phase: ExecutionStatus["phase"]) {
-  return ["checking", "confirming", "running", "stopping"].includes(phase);
+  return ["checking", "running", "stopping"].includes(phase);
 }
 
 export const executionReasons: Readonly<Record<string, string>> = {
@@ -82,6 +84,7 @@ export const executionReasons: Readonly<Record<string, string>> = {
   scopeInactive: "Choose the matching workspace again.",
   scopeRevoked: "The workspace was closed or changed before execution.",
   approvalChanged: "The approval or a source revision has changed.",
+  validationFailed: "Some placements need attention. No files moved.",
   sourceChanged: "A file has moved or changed since it was approved.",
   targetOccupied: "A destination is occupied. Choose a vacant destination.",
   directoryChanged: "A destination folder was replaced, moved, or is occupied.",

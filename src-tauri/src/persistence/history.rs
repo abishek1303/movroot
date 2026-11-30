@@ -33,10 +33,20 @@ pub(crate) struct HistoryPage {
 }
 
 impl Store {
+    #[cfg(test)]
     pub(crate) async fn history(
         &self,
         query: HistoryQuery,
         before: Option<i64>,
+    ) -> Result<HistoryPage> {
+        self.search_history(query, before, String::new()).await
+    }
+
+    pub(crate) async fn search_history(
+        &self,
+        query: HistoryQuery,
+        before: Option<i64>,
+        search: String,
     ) -> Result<HistoryPage> {
         self.read(move |db| {
             // The renderer supplies filters and a cursor. Query text and page size stay native.
@@ -57,15 +67,28 @@ impl Store {
                     (ORGANIZATION_FILES, plan_id.to_string())
                 }
             };
-            let mut statement = db.prepare_cached(sql)?;
-            let rows = statement
-                .query_map(params![filter, before, PAGE_SIZE as i64 + 1], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-                })?;
+            let filtered;
+            let statement_sql = if search.is_empty() { sql } else {
+                let (base, order) = sql.rsplit_once("ORDER BY").ok_or(super::Error::Unavailable)?;
+                if !order.ends_with("LIMIT ?3") { return Err(super::Error::Unavailable); }
+                filtered = format!("WITH scoped(id, row) AS ({base}) SELECT id,row FROM scoped
+                    WHERE EXISTS (SELECT 1 FROM json_each(scoped.row) AS field
+                        WHERE field.key IN ('name','summary','kind','status','from','to','destination','decision')
+                        AND instr(lower(CAST(field.value AS TEXT)),lower(?4))>0)
+                    ORDER BY id DESC LIMIT ?3");
+                &filtered
+            };
+            let mut statement = db.prepare_cached(statement_sql)?;
+            let mut cursor = if search.is_empty() {
+                statement.query(params![filter,before,PAGE_SIZE as i64+1])?
+            } else {
+                statement.query(params![filter,before,PAGE_SIZE as i64+1,search])?
+            };
             let mut values = Vec::new();
             let mut next = None;
-            for row in rows {
-                let (id, row) = row?;
+            while let Some(row) = cursor.next()? {
+                let id: i64 = row.get(0)?;
+                let row: String = row.get(1)?;
                 if values.len() == PAGE_SIZE {
                     return Ok(HistoryPage { rows: values, next });
                 }

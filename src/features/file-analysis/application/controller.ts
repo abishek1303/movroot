@@ -38,7 +38,7 @@ interface Submission {
 
 interface Observer {
   started(): void;
-  stage(stage: "checking" | "authorizing" | "running"): void;
+  stage(stage: "checking" | "running"): void;
   prepared(items: Entry[]): void;
   running(ids: FileId[]): void;
   restored(
@@ -47,6 +47,7 @@ interface Observer {
     receipts?: Map<FileId, string>,
   ): void;
   progress(file: FileId, value: FileProgress): void;
+  progressBatch?(updates: [FileId, FileProgress][]): void;
   finished(outcome: {
     cancelled: boolean;
     failure?: Failure["code"];
@@ -188,13 +189,16 @@ export function createAnalysisController(analysis: FileAnalysis) {
             row.entry ? [row.entry] : [],
           );
           if (entries.length) observer.prepared(entries);
+          const updates: [FileId, FileProgress][] = [];
+          const record = (id: FileId, progress: FileProgress) =>
+            updates.push([id, progress]);
           for (const row of packet.rows) {
             if (row.sequence <= cursor) continue;
             if (
               (row.state === "succeeded" || row.state === "reused") &&
               row.result
             ) {
-              observer.progress(row.fileId, {
+              record(row.fileId, {
                 state: "finished",
                 attempt: {
                   dispatch: row.state === "reused" ? "local" : "dispatched",
@@ -207,14 +211,15 @@ export function createAnalysisController(analysis: FileAnalysis) {
               row.state === "dispatching" ||
               row.state === "awaitingValidation"
             ) {
-              observer.progress(row.fileId, { state: "analyzing" });
+              record(row.fileId, { state: "analyzing" });
             } else if (row.state === "cancelled" || row.state === "skipped") {
-              observer.progress(row.fileId, { state: row.state });
+              if (row.error === "budgetExceeded") failure ??= row.error;
+              record(row.fileId, { state: row.state });
             } else if (
               row.state === "excluded" &&
               row.entry?.status === "excluded"
             ) {
-              observer.progress(row.fileId, {
+              record(row.fileId, {
                 state: "excluded",
                 reason: row.entry.error,
               });
@@ -224,7 +229,7 @@ export function createAnalysisController(analysis: FileAnalysis) {
                 ? error.data
                 : { code: "transportError" as const };
               failure ??= value.code;
-              observer.progress(row.fileId, {
+              record(row.fileId, {
                 state: "finished",
                 attempt: {
                   dispatch: row.metrics ? "dispatched" : "local",
@@ -234,6 +239,11 @@ export function createAnalysisController(analysis: FileAnalysis) {
               });
             }
           }
+          if (observer.progressBatch && updates.length)
+            observer.progressBatch(updates);
+          else
+            for (const [id, progress] of updates)
+              observer.progress(id, progress);
           cursor = packet.cursor;
           if (packet.finalSequence !== null && cursor >= packet.finalSequence) {
             const status = failureSchema.safeParse({ code: packet.reason });

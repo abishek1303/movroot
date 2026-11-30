@@ -199,6 +199,16 @@ impl Store {
         }).await
     }
 
+    pub async fn current_organization_id(&self, workspace: String) -> Result<Option<String>> {
+        self.read(move |db| {
+            Ok(db.query_row(
+            "SELECT p.id FROM organization_plans p JOIN organization_runs r ON r.id=p.run_id
+            WHERE r.workspace_id=?1 ORDER BY p.rowid DESC LIMIT 1", [workspace], |row| row.get(0)
+        ).optional()?)
+        })
+        .await
+    }
+
     pub async fn read_organization(
         &self,
         workspace: String,
@@ -247,13 +257,41 @@ impl Store {
         self.write(move|db|{
             let plan=plan.to_string();
             let changed=db.execute("UPDATE organization_plans SET edit_revision=edit_revision+1 WHERE id=?1 AND edit_revision=?2 AND approved_at IS NULL
-                AND run_id IN (SELECT id FROM organization_runs WHERE workspace_id=?3)",params![plan,revision,workspace])?;
+                AND rowid=(SELECT p.rowid FROM organization_plans p JOIN organization_runs r ON r.id=p.run_id
+                    WHERE r.workspace_id=?3 ORDER BY p.rowid DESC LIMIT 1)",params![plan,revision,workspace])?;
             if changed!=1 || !claim(){return Err(Error::Unavailable);}
             let changed=db.execute("UPDATE organization_items SET edited_folder_id=?2,destination_edited=1,edited_stem=?3,use_stem=(?3 IS NOT NULL),
                 decision=?4,edited_at=?5 WHERE plan_id=?1 AND member_ordinal=(SELECT m.ordinal FROM organization_members m JOIN organization_plans p ON m.run_id=p.run_id
                 WHERE p.id=?1 AND m.file_id=?6 AND m.disposition='eligible')",
                 params![plan,folder,stem,decision,now(),file.to_string()])?;
             if changed!=1{return Err(Error::Unavailable);}
+            Ok(())
+        }).await
+    }
+
+    pub async fn repair_organization(
+        &self,
+        workspace: String,
+        plan: Uuid,
+        revision: i64,
+        excluded: Vec<Uuid>,
+        live: impl FnOnce() -> bool + Send + 'static,
+    ) -> Result<()> {
+        self.write(move |db| {
+            let plan = plan.to_string();
+            let changed = db.execute("UPDATE organization_plans SET edit_revision=edit_revision+1
+                WHERE id=?1 AND edit_revision=?2 AND approved_at IS NULL AND rowid=(
+                SELECT p.rowid FROM organization_plans p JOIN organization_runs r ON r.id=p.run_id
+                WHERE r.workspace_id=?3 ORDER BY p.rowid DESC LIMIT 1)",
+                params![plan,revision,workspace])?;
+            if changed != 1 || !live() { return Err(Error::Unavailable); }
+            let mut reject = db.prepare_cached("UPDATE organization_items SET decision='rejected', edited_at=?3
+                WHERE plan_id=?1 AND decision='accepted' AND member_ordinal=(
+                SELECT m.ordinal FROM organization_members m JOIN organization_plans p ON p.run_id=m.run_id
+                WHERE p.id=?1 AND m.file_id=?2)")?;
+            for file in excluded {
+                if reject.execute(params![plan,file.to_string(),now()])? != 1 { return Err(Error::Unavailable); }
+            }
             Ok(())
         }).await
     }
@@ -271,11 +309,11 @@ impl Store {
             let mut stmt=db.prepare("SELECT m.file_id,m.file_version_id,m.source_sha256,
                 (v.superseded_at IS NOT NULL OR f.removed_at IS NOT NULL OR m.source_sha256 IS NOT v.source_sha256 OR m.analysis_result_id IS NULL)
                 FROM organization_members m JOIN organization_plans p ON p.run_id=m.run_id
-                JOIN file_versions v ON v.id=m.file_version_id JOIN files f ON f.id=m.file_id WHERE p.id=?1 AND m.disposition IN ('eligible','inherited')")?;
+                JOIN file_versions v ON v.id=m.file_version_id JOIN files f ON f.id=m.file_id JOIN organization_items i ON i.plan_id=p.id AND i.member_ordinal=m.ordinal WHERE p.id=?1 AND i.decision='accepted'")?;
             let mut rows=stmt.query([plan.to_string()])?;
             let mut proof=std::collections::HashMap::new();
             while let Some(row)=rows.next()?{
-                if row.get::<_,bool>(3)?{return Err(Error::Unavailable);}
+                if row.get::<_,bool>(3)?{continue;}
                 let hash=row.get::<_,Vec<u8>>(2)?.try_into().map_err(|_|Error::Unavailable)?;
                 proof.insert(row.get(0)?,(row.get(1)?,hash));
             }
@@ -283,6 +321,7 @@ impl Store {
         }).await
     }
 
+    #[cfg(test)]
     pub async fn save_organization_check(
         &self,
         plan: Uuid,
@@ -304,12 +343,7 @@ impl Store {
         }).await
     }
 
-    pub async fn organization_scan_partial(&self, plan: Uuid) -> Result<bool> {
-        self.read(move|db|Ok(db.query_row("SELECT s.status!='complete' FROM organization_plans p
-          JOIN organization_runs r ON r.id=p.run_id JOIN discovery_runs s ON s.id=r.scan_id WHERE p.id=?1",
-            [plan.to_string()],|row|row.get(0))?)).await
-    }
-
+    #[cfg(test)]
     pub async fn approve_organization(
         &self,
         plan: Uuid,
@@ -391,17 +425,6 @@ impl Store {
         }).await
     }
 
-    pub async fn organization_retry_count(&self, parent: Uuid) -> Result<i64> {
-        self.read(move|db|Ok(db.query_row("WITH RECURSIVE previous(id) AS (
-            SELECT ?1 UNION ALL SELECT r.parent_run_id FROM organization_runs r JOIN previous p ON p.id=r.id WHERE r.parent_run_id IS NOT NULL
-        ) SELECT count(DISTINCT s.kind||':'||s.ordinal) FROM previous p JOIN organization_steps s ON s.run_id=p.id
-          JOIN inference_attempts a ON a.organization_step_id=s.id
-          WHERE s.state NOT IN ('validated','reused') AND a.transport_state NOT IN ('reserved','notSent')",
-            [parent.to_string()],|r|r.get(0))?)).await
-    }
-}
-
-impl Store {
     pub async fn organization_folder_identity(
         &self,
         plan: Uuid,
@@ -424,7 +447,8 @@ impl Store {
         self.write(move|db|{
             let plan=plan.to_string();
             let changed=db.execute("UPDATE organization_plans SET edit_revision=edit_revision+1 WHERE id=?1 AND edit_revision=?2 AND approved_at IS NULL
-                AND run_id IN (SELECT id FROM organization_runs WHERE workspace_id=?3)",params![plan,revision,workspace])?;
+                AND rowid=(SELECT p.rowid FROM organization_plans p JOIN organization_runs r ON r.id=p.run_id
+                    WHERE r.workspace_id=?3 ORDER BY p.rowid DESC LIMIT 1)",params![plan,revision,workspace])?;
             if changed!=1 || !claim(){return Err(Error::Unavailable);}
             let total:i64=db.query_row("SELECT count(*) FROM organization_folders WHERE plan_id=?1",[&plan],|r|r.get(0))?;
             if total>=128{return Err(Error::Unavailable);}
@@ -493,8 +517,8 @@ impl Store {
         self.write(move|db|{
             let plan=plan.to_string();
             let changed=db.execute("UPDATE organization_plans SET edit_revision=edit_revision+1
-                WHERE id=?1 AND edit_revision=?2 AND approved_at IS NULL AND run_id IN
-                    (SELECT id FROM organization_runs WHERE workspace_id=?3)",params![plan,revision,workspace])?;
+                WHERE id=?1 AND edit_revision=?2 AND approved_at IS NULL AND rowid=(SELECT p.rowid FROM organization_plans p JOIN organization_runs r ON r.id=p.run_id
+                    WHERE r.workspace_id=?3 ORDER BY p.rowid DESC LIMIT 1)",params![plan,revision,workspace])?;
             if changed!=1 || !claim(){return Err(Error::Unavailable);}
             db.execute("UPDATE organization_items SET decision='accepted', edited_at=?2
                WHERE plan_id=?1 AND disposition='place' AND decision='pending'
@@ -562,7 +586,8 @@ impl Store {
             if !claim() || parts.is_empty() || parts.len()>3{return Err(Error::Unavailable);}
             let changed=db.execute("UPDATE organization_plans SET edit_revision=edit_revision+1
                 WHERE id=?1 AND edit_revision=?2 AND approved_at IS NULL
-                AND run_id IN (SELECT id FROM organization_runs WHERE workspace_id=?3)",params![plan,revision,workspace])?;
+                AND rowid=(SELECT p.rowid FROM organization_plans p JOIN organization_runs r ON r.id=p.run_id
+                    WHERE r.workspace_id=?3 ORDER BY p.rowid DESC LIMIT 1)",params![plan,revision,workspace])?;
             if changed!=1{return Err(Error::Unavailable);}
             let mut total:i64=db.query_row("SELECT count(*) FROM organization_folders WHERE plan_id=?1",[&plan],|r|r.get(0))?;
             let mut parent:Option<String>=None;

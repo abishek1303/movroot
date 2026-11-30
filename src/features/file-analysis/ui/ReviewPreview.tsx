@@ -1,27 +1,29 @@
+import { gsap, useGSAP } from "../../../components/motion/engine";
+import { useRef } from "react";
+import { createPortal } from "react-dom";
+import { Pagination } from "../../../components/Pagination";
+import type { ExecutionStatus } from "../../organization/application/execution";
 import type { ExecutionAction } from "../../organization/application/execution";
 import type { FileProgress } from "../application/run";
 import type { OrganizationIntent } from "../../history/application/history";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useEffectEvent, useMemo, useState } from "react";
 import type { Discovery, FileId } from "../../discovery/application/contracts";
 import type {
   Decision,
   OrganizationPort,
   OrganizationScope,
   Plan,
-  PlanRow,
 } from "../../organization/application/organization";
-import { fileVisualKind } from "../../../components/motion/Artwork";
 import {
-  FilesystemBrowser,
-  FileTypeIcon,
-  rowPageSize,
-} from "./FilesystemBrowser";
+  FolderExplorer,
+  folderPath,
+  type ExplorerFolder,
+} from "./FolderExplorer";
+import { FilesystemBrowser, rowPageSize } from "./FilesystemBrowser";
 
 import { proposalResponseMessages } from "../../organization/application/organization";
 
 type File = Discovery["files"][number];
-type Leaf = { file: File; row?: PlanRow; name: string };
-type Branch = { id: string; name: string; folders: Branch[]; files: Leaf[] };
 
 const messages: Record<string, string> = {
   ...proposalResponseMessages,
@@ -41,7 +43,8 @@ const messages: Record<string, string> = {
     "Saved stage inputs no longer match. Generate a fresh proposal.",
   validationChanged:
     "The checked destinations changed. Check the plan again before approving.",
-  budgetExceeded: "The organization run reached its admission limit.",
+  budgetExceeded:
+    "The proposal reached its budget. Go back to Analyze and review the available results before trying again.",
   continuationChanged:
     "The workspace or analyzed evidence changed. Generate a fresh proposal.",
   cancelled: "Organization generation stopped.",
@@ -57,9 +60,13 @@ export function ReviewPreview({
   progress,
   originalImages,
   folder,
-  busy,
-  onBack,
+  busy: externalBusy,
   onExecute,
+  footerHost,
+  motionEnabled,
+  onRescanPlan,
+  onHistoryChange,
+  failedApply,
   onPreview,
   preview,
   onPreviewError,
@@ -74,7 +81,17 @@ export function ReviewPreview({
   originalImages: boolean;
   folder: string;
   busy: boolean;
-  onBack: () => void;
+  onRescanPlan?: (
+    plan: string,
+    revision: number,
+  ) => Promise<Plan | null | undefined>;
+  failedApply?: {
+    action: Extract<ExecutionAction, { kind: "apply" }>;
+    issues: ExecutionStatus["issues"];
+  };
+  onHistoryChange: () => void;
+  motionEnabled: boolean;
+  footerHost: HTMLElement | null;
   onExecute?: (action: ExecutionAction) => Promise<void>;
   onPreview: (id: FileId, name: string) => void;
   preview?: { url: string; fileId: FileId };
@@ -84,27 +101,67 @@ export function ReviewPreview({
 }) {
   const [hasContinued, setHasContinued] = useState(false);
   const continuation = hasContinued ? undefined : intent?.parent;
-  const [check, setCheck] = useState<{ revision: number; id: string }>();
   const [plan, setPlan] = useState<Plan | null>(null);
-  const [excluded, setExcluded] = useState<Set<FileId>>(() => new Set());
   const [processing, setProcessing] = useState(false);
+  const busy =
+    externalBusy || (intent?.plan !== undefined && plan?.current === false);
   const [generating, setGenerating] = useState(false);
   const [message, setMessage] = useState("");
-  const [view, setView] = useState<"current" | "proposed">("current");
   const [query, setQuery] = useState("");
-  const [page, setPage] = useState(0);
+  const [issueQuery, setIssueQuery] = useState("");
+  const [issuePage, setIssuePage] = useState(0);
   const [inspected, setInspected] = useState<FileId>();
   const [form, setForm] = useState<{ folder: string; stem: string }>();
   const [newFolder, setNewFolder] = useState("");
   const [existing, setExisting] = useState(false);
   const { scopeId, listingGeneration } = scope;
 
+  const previewRoot = useRef<HTMLElement>(null);
+  const planId = plan?.id;
+  useGSAP(
+    () => {
+      if (!visible || !motionEnabled || !planId) return;
+      gsap.from(".folder-explorer", {
+        opacity: 0,
+        y: 5,
+        duration: 0.25,
+        ease: "power2.out",
+        clearProps: "transform,opacity",
+      });
+    },
+    {
+      scope: previewRoot,
+      dependencies: [visible, motionEnabled, planId],
+      revertOnUpdate: true,
+    },
+  );
+
+  const generateInitial = useEffectEvent(() => {
+    if (
+      !busy &&
+      !processing &&
+      !intent?.plan &&
+      !intent?.undoRun &&
+      !intent?.inspectRun
+    )
+      void generate();
+  });
+
   useEffect(() => {
     if (!visible) return;
     let live = true;
     void organization.read({ scopeId, listingGeneration }, intent?.plan).then(
       (saved) => {
-        if (live) setPlan(saved);
+        if (!live) return;
+        setPlan((current) =>
+          current &&
+          saved &&
+          current.id === saved.id &&
+          current.revision > saved.revision
+            ? current
+            : saved,
+        );
+        if (!saved) generateInitial();
       },
       () => {
         if (live) setMessage("Could not open saved proposals.");
@@ -122,23 +179,19 @@ export function ReviewPreview({
     );
   }
 
-  async function generate(extend = false, fresh = false) {
+  async function generate() {
     setMessage("");
     setProcessing(true);
     setGenerating(true);
-    setCheck(undefined);
     try {
       const id = await organization.generate(
         scope,
         originalImages,
-        fresh ? undefined : continuation,
-        extend ? plan?.id : undefined,
-        extend || (!fresh && continuation) ? undefined : [...excluded],
+        continuation,
       );
       setPlan(await organization.read(scope, id));
+      onHistoryChange();
       if (continuation) setHasContinued(true);
-      setView("proposed");
-      setPage(0);
       setForm(undefined);
     } catch (error) {
       failure(error);
@@ -157,6 +210,58 @@ export function ReviewPreview({
       ),
     [plan],
   );
+  const issues = useMemo(() => {
+    if (!plan) return [];
+    const members = new Map(plan.rows.map((row) => [row.file, row]));
+    const reported =
+      failedApply?.action.planId === plan.id &&
+      failedApply.action.editRevision === plan.revision
+        ? failedApply.issues
+        : [];
+    const combined = new Map(reported.map((issue) => [issue.file, issue]));
+    for (const row of plan.rows)
+      if (row.stale && row.decision === "accepted" && !combined.has(row.file))
+        combined.set(row.file, {
+          file: row.file,
+          reason: row.listingFile ? "sourceChanged" : "sourceMissing",
+        });
+    return [...combined.values()].flatMap((issue) => {
+      const row = members.get(issue.file);
+      return row ? [{ ...issue, row }] : [];
+    });
+  }, [plan, failedApply]);
+  const matchingIssues = issues.filter(({ row, reason }) =>
+    `${row.name} ${reason}`
+      .toLocaleLowerCase()
+      .includes(issueQuery.trim().toLocaleLowerCase()),
+  );
+  const issueOffset =
+    Math.min(
+      issuePage,
+      Math.max(0, Math.ceil(matchingIssues.length / rowPageSize) - 1),
+    ) * rowPageSize;
+
+  async function repair(rescan: boolean) {
+    if (!plan || busy || processing) return;
+    setProcessing(true);
+    setMessage("");
+    try {
+      if (rescan) {
+        const refreshed = await onRescanPlan?.(plan.id, plan.revision);
+        if (refreshed) setPlan(refreshed);
+      } else {
+        await organization.repair(scope, plan.id, plan.revision, [
+          ...new Set(issues.map(({ file }) => file)),
+        ]);
+        setPlan(await organization.read(scope, plan.id));
+      }
+    } catch (error) {
+      failure(error);
+    } finally {
+      setProcessing(false);
+    }
+  }
+
   const selected = inspected ? rows.get(inspected) : undefined;
   const file = files.find((item) => item.fileId === inspected);
   const analysis = inspected ? progress[inspected] : undefined;
@@ -164,16 +269,25 @@ export function ReviewPreview({
     analysis?.state === "finished" && "result" in analysis.attempt
       ? analysis.attempt.result
       : undefined;
+  const pendingMoves = plan?.approved
+    ? []
+    : (plan?.rows ?? []).filter(
+        (row) =>
+          row.kind === "place" && row.decision === "pending" && row.folder,
+      );
+  const includePending =
+    pendingMoves.length > 0 && pendingMoves.every((row) => !row.stale);
   const folderNames = new Map<string, string>();
-  for (const node of plan?.folders ?? []) {
-    const parent = node.parent ? folderNames.get(node.parent) : undefined;
-    folderNames.set(node.id, parent ? `${parent} / ${node.name}` : node.name);
-  }
-  const root: Branch = { id: "", name: folder, folders: [], files: [] };
+  const root: ExplorerFolder = { id: "", name: folder, folders: [], files: [] };
   const branches = new Map(
     plan?.folders.map((node) => [
       node.id,
-      { id: node.id, name: node.name, folders: [], files: [] } satisfies Branch,
+      {
+        id: node.id,
+        name: node.name,
+        folders: [],
+        files: [],
+      } satisfies ExplorerFolder,
     ]) ?? [],
   );
   for (const node of plan?.folders ?? []) {
@@ -181,86 +295,78 @@ export function ReviewPreview({
     if (branch)
       ((node.parent && branches.get(node.parent)) || root).folders.push(branch);
   }
-  const current = view === "current" || !plan;
-  const terms = query.trim().toLocaleLowerCase();
-  const leaves = files
-    .map((file): Leaf => {
-      const row = rows.get(file.fileId);
-      const use =
-        !current &&
-        row &&
-        !row.stale &&
-        !row.applied &&
-        row.decision !== "rejected" &&
-        (!plan?.approved || row.decision === "accepted");
-      const name =
-        use && row.useStem && row.stem
-          ? row.stem + (file.extension ? "." + file.extension : "")
-          : file.displayName;
-      return { file, row, name };
-    })
-    .filter((leaf) =>
-      [leaf.name, leaf.file.displayName].some((text) =>
-        text.toLocaleLowerCase().includes(terms),
-      ),
-    );
-  if (current) root.folders = [];
-  const locations = new Map<string, Branch>();
-  if (!current) {
-    for (const node of plan?.folders ?? []) {
-      if (node.kind !== "existing" && !plan?.applyRun) continue;
-      const parts = [node.name];
-      let cursor = node.parent;
-      while (cursor && parts.length < 3) {
-        const ancestor = plan?.folders.find((folder) => folder.id === cursor);
-        if (!ancestor) break;
-        parts.unshift(ancestor.name);
-        cursor = ancestor.parent;
-      }
-      const branch = branches.get(node.id);
-      if (!cursor && branch) locations.set(parts.join("/"), branch);
+  const locations = new Map<string, ExplorerFolder>();
+  const existingIds = new Set(
+    plan?.folders.filter(({ kind }) => kind === "existing").map(({ id }) => id),
+  );
+  function indexFolders(branch: ExplorerFolder, parent: string) {
+    for (const child of branch.folders) {
+      const path = parent ? parent + "/" + child.name : child.name;
+      folderNames.set(child.id, path);
+      if (plan?.applyRun || existingIds.has(child.id))
+        locations.set(path, child);
+      indexFolders(child, path);
     }
   }
-
-  const currentFolder = (parts: string[]) => {
-    let parent = root;
-    parts.forEach((name, index) => {
-      const id = parts.slice(0, index + 1).join("/");
-      let branch = locations.get(id);
-      if (!branch) {
-        branch = { id: `current:${id}`, name, folders: [], files: [] };
-        parent.folders.push(branch);
-        locations.set(id, branch);
-      }
-      parent = branch;
-    });
-    return parent;
-  };
-  for (const leaf of leaves.slice(
-    page * rowPageSize,
-    (page + 1) * rowPageSize,
-  )) {
-    const row = leaf.row;
+  indexFolders(root, "");
+  const terms = query.trim().toLocaleLowerCase();
+  for (const file of plan ? files : []) {
+    const row = rows.get(file.fileId);
     const proposed =
-      !current &&
       row &&
       !row.stale &&
-      row.decision !== "rejected" &&
       !row.applied &&
-      row.kind === "place" &&
-      (!plan?.approved || row.decision === "accepted");
+      (row.decision === "accepted" ||
+        (includePending &&
+          row.kind === "place" &&
+          row.decision === "pending" &&
+          Boolean(row.folder)));
+    const name =
+      proposed && row.useStem && row.stem
+        ? row.stem + (file.extension ? "." + file.extension : "")
+        : file.displayName;
+    const destination =
+      proposed && row.folder ? folderNames.get(row.folder) : undefined;
+    if (
+      terms &&
+      ![
+        name,
+        file.displayName,
+        destination ?? file.parentPath?.join("/") ?? "",
+        folder,
+      ].some((text) => text.toLocaleLowerCase().includes(terms))
+    )
+      continue;
     const branch = proposed
-      ? row.folder
-        ? (branches.get(row.folder) ?? root)
-        : root
-      : currentFolder(leaf.file.parentPath ?? []);
-    branch.files.push(leaf);
+      ? (row.folder && branches.get(row.folder)) || root
+      : folderPath(root, locations, file.parentPath ?? []);
+    const status = row?.applied
+      ? "Applied"
+      : row?.stale
+        ? "Stale"
+        : row?.kind === "held"
+          ? "Held"
+          : row?.kind === "review"
+            ? "Needs review"
+            : row?.kind === "reasoningIncomplete"
+              ? "Incomplete"
+              : row?.decision === "rejected"
+                ? "Unchanged"
+                : undefined;
+    branch.files.push({ file, name, status });
   }
+  function prune(branch: ExplorerFolder) {
+    branch.folders = branch.folders.filter(prune);
+    return Boolean(branch.files.length || branch.folders.length);
+  }
+  const hasMatches = prune(root);
+  const sortFiles = (branch: ExplorerFolder) => {
+    branch.files.sort((a, b) => a.name.localeCompare(b.name));
+    branch.folders.forEach(sortFiles);
+  };
+  sortFiles(root);
   const active =
     plan?.rows.filter((row) => row.decision === "accepted").length ?? 0;
-  const pending = plan?.rows.some(
-    (row) => row.decision === "pending" && row.kind === "place",
-  );
   const editable =
     selected &&
     !selected.stale &&
@@ -320,48 +426,42 @@ export function ReviewPreview({
     }
   }
 
-  async function acceptMoves() {
-    if (!plan) return;
-    setProcessing(true);
-    setMessage("");
-    try {
-      await organization.acceptMoves(scope, plan.id, plan.revision);
-      setPlan(await organization.read(scope, plan.id));
-    } catch (error) {
-      failure(error);
-    } finally {
-      setProcessing(false);
-    }
-  }
+  const moveCount =
+    (plan?.approvedActionCount ?? active) +
+    (includePending ? pendingMoves.length : 0);
+  const staleAccepted = plan?.rows.some(
+    (row) => row.decision === "accepted" && row.stale,
+  );
 
-  async function approve(acknowledged: boolean) {
-    if (!plan) return;
-    setMessage("");
+  async function complete() {
+    if (
+      !plan ||
+      !onExecute ||
+      busy ||
+      processing ||
+      !moveCount ||
+      staleAccepted
+    )
+      return;
     setProcessing(true);
+    setMessage("");
     try {
-      if (check?.revision === plan.revision) {
-        await organization.approve(
-          scope,
-          plan.id,
-          plan.revision,
-          acknowledged,
-          check.id,
-        );
-      } else {
-        const id = await organization.check(
-          scope,
-          plan.id,
-          plan.revision,
-          acknowledged,
-        );
-        setCheck({ revision: plan.revision, id });
-        setMessage("Destinations checked.");
-        return;
+      let reviewed = plan;
+      if (includePending) {
+        await organization.acceptMoves(scope, plan.id, plan.revision);
+        const saved = await organization.read(scope, plan.id);
+        if (!saved || saved.revision !== plan.revision + 1) {
+          throw new Error("revisionConflict");
+        }
+        reviewed = saved;
+        setPlan(saved);
       }
-      setPlan(await organization.read(scope, plan.id));
-      setMessage("Organization plan approved.");
+      await onExecute({
+        kind: "apply",
+        planId: reviewed.id,
+        editRevision: reviewed.revision,
+      });
     } catch (error) {
-      setCheck(undefined);
       failure(error);
     } finally {
       setProcessing(false);
@@ -387,386 +487,306 @@ export function ReviewPreview({
     }
   }
 
-  function renderBranch(branch: Branch) {
-    return (
-      <li className="tree-folder" key={branch.id}>
-        <details open>
-          <summary>
-            <span className="folder-icon" aria-hidden="true" />
-            {branch.name}
-          </summary>
-          <ul>
-            {branch.folders.map(renderBranch)}
-            {branch.files.map(({ file, row, name }) => (
-              <li className="tree-file" key={file.fileId}>
-                <button
-                  type="button"
-                  aria-pressed={inspected === file.fileId}
-                  onClick={() => inspect(file.fileId)}
-                >
-                  <FileTypeIcon tone={fileVisualKind(file.extension)} />
-                  {name}
-                </button>
-                {row?.applied && <small>Applied</small>}
-                {row?.stale && !row.applied && (
-                  <small data-status="error">Stale</small>
-                )}
-                {row?.kind === "review" && <small>Needs review</small>}
-                {row?.kind === "reasoningIncomplete" && (
-                  <small>Incomplete</small>
-                )}
-                {row?.decision === "rejected" && <small>Unchanged</small>}
-              </li>
-            ))}
-          </ul>
-        </details>
-      </li>
-    );
-  }
-
   return (
-    <section aria-label="Review changes" className="review-preview">
-      <div className="workflow-dock">
-        <button
-          type="button"
-          aria-pressed={current}
-          onClick={() => {
-            setView("current");
-            setPage(0);
-          }}
-        >
-          Current
-        </button>
-        <button
-          type="button"
-          aria-pressed={!current}
-          disabled={!plan}
-          onClick={() => {
-            setView("proposed");
-            setPage(0);
-          }}
-        >
-          Proposed
-        </button>
-        <button
-          type="button"
-          disabled={busy || processing}
-          onClick={() => void generate()}
-        >
-          {continuation
-            ? "Continue organization"
-            : plan
-              ? "Generate fresh proposal"
-              : "Generate proposal"}
-        </button>
-        {plan?.approved && !intent?.parent && (
-          <button
-            type="button"
-            disabled={busy || processing}
-            onClick={() => void generate(true)}
-          >
-            Add to approved plan
-          </button>
-        )}
-        {continuation && (
-          <button
-            type="button"
-            disabled={busy || processing}
-            onClick={() => void generate(false, true)}
-          >
-            Generate fresh proposal
-          </button>
-        )}
-        {generating && (
+    <section
+      aria-label="Review changes"
+      className="review-preview"
+      ref={previewRoot}
+    >
+      {generating && (
+        <div className="workflow-notice" data-severity="info" role="status">
+          Checking analyses and generating a proposal…
           <button
             type="button"
             onClick={() => void organization.cancel(scope).catch(failure)}
           >
             Cancel
           </button>
-        )}
-      </div>
-      {generating && (
-        <p role="status">Checking analyses and generating a proposal…</p>
+        </div>
       )}
-      {message && <p role="status">{message}</p>}
+      {message && (
+        <div className="workflow-notice" data-severity="error" role="alert">
+          <div>
+            <strong>Organization could not continue</strong>
+            <p>{message}</p>
+          </div>
+          {!plan && (
+            <button
+              type="button"
+              disabled={busy || processing}
+              onClick={() => void generate()}
+            >
+              Retry proposal
+            </button>
+          )}
+        </div>
+      )}
       {plan?.partial && (
-        <p>
-          Some files could not be assigned. They remain at their original
-          location.
+        <p className="workflow-notice" data-severity="warning" role="status">
+          Some files could not be assigned and will stay in their original
+          locations.
         </p>
       )}
-      <div className="review-layout">
-        <FilesystemBrowser
-          title={current ? "Current structure" : "Proposed structure"}
-          query={query}
-          onSearch={(value) => {
-            setQuery(value);
-            setPage(0);
-          }}
-          footer={
-            <>
-              <span>{leaves.length} files</span>
-              {leaves.length > rowPageSize && (
-                <div>
-                  <button
-                    disabled={page === 0}
-                    onClick={() => setPage(page - 1)}
-                  >
-                    Previous
-                  </button>
-                  <button
-                    disabled={(page + 1) * rowPageSize >= leaves.length}
-                    onClick={() => setPage(page + 1)}
-                  >
-                    Next
-                  </button>
-                </div>
-              )}
-            </>
-          }
-        >
-          <ul className="file-tree">{renderBranch(root)}</ul>
-        </FilesystemBrowser>
-        {file && (
-          <aside className="review-inspector" aria-label="File details">
-            <dl>
-              <dt>Original name</dt>
-              <dd>{file.displayName}</dd>
-              <dt>Original location</dt>
-              <dd>{folder}</dd>
-              {selected && (
-                <>
-                  <dt>Decision</dt>
-                  <dd>{selected.decision}</dd>
-                </>
-              )}
-            </dl>
-            {selected?.folder &&
-              plan?.folders.find((node) => node.id === selected.folder)
-                ?.why && (
-                <p>
-                  {
-                    plan.folders.find((node) => node.id === selected.folder)
-                      ?.why
-                  }
-                </p>
-              )}
-            {current && !intent?.parent && !plan?.approved && (
-              <label>
-                <input
-                  type="checkbox"
-                  checked={excluded.has(file.fileId)}
-                  disabled={processing}
-                  onChange={(event) => {
-                    const choice = event.target.checked;
-                    setExcluded((previous) => {
-                      const next = new Set(previous);
-                      if (choice) next.add(file.fileId);
-                      else next.delete(file.fileId);
-                      return next;
-                    });
-                  }}
-                />
-                Exclude from next generation
-              </label>
+      {plan && (
+        <div className="review-layout">
+          <FilesystemBrowser
+            title="Proposed structure"
+            query={query}
+            onSearch={setQuery}
+            embedded
+          >
+            {hasMatches ? (
+              <FolderExplorer
+                root={root}
+                searching={Boolean(terms)}
+                inspected={inspected}
+                onInspect={inspect}
+              />
+            ) : (
+              <p className="collection-empty">No matching files</p>
             )}
-            {editable && form && (
-              <form
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  void edit("accepted");
-                }}
-              >
-                <label>
-                  Filename stem
-                  <input
-                    value={form.stem}
-                    placeholder="Keep original filename"
-                    onChange={(event) =>
-                      setForm({ ...form, stem: event.target.value })
-                    }
-                  />
-                </label>
-                {selected.stem && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setForm({ ...form, stem: selected.stem ?? "" })
-                    }
-                  >
-                    Use suggested name
-                  </button>
+          </FilesystemBrowser>
+          {file && (
+            <aside className="review-inspector" aria-label="File details">
+              <dl>
+                <dt>Original name</dt>
+                <dd>{file.displayName}</dd>
+                <dt>Original location</dt>
+                <dd>{[folder, ...(file.parentPath ?? [])].join(" / ")}</dd>
+                {selected && (
+                  <>
+                    <dt>Decision</dt>
+                    <dd>{selected.decision}</dd>
+                  </>
                 )}
-                <label>
-                  Destination
-                  <select
-                    value={form.folder}
-                    onChange={(event) =>
-                      setForm({ ...form, folder: event.target.value })
+              </dl>
+              {selected?.folder &&
+                plan?.folders.find((node) => node.id === selected.folder)
+                  ?.why && (
+                  <p>
+                    {
+                      plan.folders.find((node) => node.id === selected.folder)
+                        ?.why
                     }
-                  >
-                    <option value="">{folder} (workspace root)</option>
-                    {plan.folders.map((node) => (
-                      <option key={node.id} value={node.id}>
-                        {folderNames.get(node.id) ?? node.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                {!!file.parentPath?.length &&
-                  organization.bindCurrentFolder && (
-                    <button
-                      type="button"
-                      disabled={processing}
-                      onClick={() => void selectCurrentFolder()}
-                    >
-                      Use current folder
-                    </button>
-                  )}
-                <button type="submit" disabled={processing}>
-                  Accept and save
-                </button>
-                <button
-                  type="button"
-                  disabled={processing}
-                  onClick={() => void edit("rejected")}
-                >
-                  Leave unchanged
-                </button>
-              </form>
-            )}
-            {editable && form && (
-              <details>
-                <summary>Add destination</summary>
+                  </p>
+                )}
+              {editable && form && (
                 <form
                   onSubmit={(event) => {
                     event.preventDefault();
-                    void addFolder();
+                    void edit("accepted");
                   }}
                 >
                   <label>
-                    Folder name
+                    Filename stem
                     <input
-                      value={newFolder}
-                      onChange={(event) => setNewFolder(event.target.value)}
+                      value={form.stem}
+                      placeholder="Keep original filename"
+                      onChange={(event) =>
+                        setForm({ ...form, stem: event.target.value })
+                      }
                     />
                   </label>
+                  {selected.stem && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setForm({ ...form, stem: selected.stem ?? "" })
+                      }
+                    >
+                      Use suggested name
+                    </button>
+                  )}
                   <label>
-                    <input
-                      type="checkbox"
-                      checked={existing}
-                      onChange={(event) => setExisting(event.target.checked)}
-                    />
-                    Use an existing folder
+                    Destination
+                    <select
+                      value={form.folder}
+                      onChange={(event) =>
+                        setForm({ ...form, folder: event.target.value })
+                      }
+                    >
+                      <option value="">{folder} (workspace root)</option>
+                      {plan.folders.map((node) => (
+                        <option key={node.id} value={node.id}>
+                          {folderNames.get(node.id) ?? node.name}
+                        </option>
+                      ))}
+                    </select>
                   </label>
+                  {!!file.parentPath?.length &&
+                    organization.bindCurrentFolder && (
+                      <button
+                        type="button"
+                        disabled={processing}
+                        onClick={() => void selectCurrentFolder()}
+                      >
+                        Use current folder
+                      </button>
+                    )}
+                  <button type="submit" disabled={processing}>
+                    Accept and save
+                  </button>
                   <button
-                    type="submit"
-                    disabled={processing || !newFolder.trim()}
+                    type="button"
+                    disabled={processing}
+                    onClick={() => void edit("rejected")}
                   >
-                    Add under selected destination
+                    Leave unchanged
                   </button>
                 </form>
-              </details>
-            )}
-            {insight && (
-              <details>
-                <summary>Analysis</summary>
-                <p>{insight.summary}</p>
-                {insight.likelyPurpose && <p>{insight.likelyPurpose}</p>}
-                {insight.uncertainty.map((note, index) => (
-                  <p key={index}>{note}</p>
+              )}
+              {editable && form && (
+                <details>
+                  <summary>Add destination</summary>
+                  <form
+                    onSubmit={(event) => {
+                      event.preventDefault();
+                      void addFolder();
+                    }}
+                  >
+                    <label>
+                      Folder name
+                      <input
+                        value={newFolder}
+                        onChange={(event) => setNewFolder(event.target.value)}
+                      />
+                    </label>
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={existing}
+                        onChange={(event) => setExisting(event.target.checked)}
+                      />
+                      Use an existing folder
+                    </label>
+                    <button
+                      type="submit"
+                      disabled={processing || !newFolder.trim()}
+                    >
+                      Add under selected destination
+                    </button>
+                  </form>
+                </details>
+              )}
+              {insight && (
+                <details>
+                  <summary>Analysis</summary>
+                  <p>{insight.summary}</p>
+                  {insight.likelyPurpose && <p>{insight.likelyPurpose}</p>}
+                  {insight.uncertainty.map((note, index) => (
+                    <p key={index}>{note}</p>
+                  ))}
+                </details>
+              )}
+              {/^(png|jpe?g)$/i.test(file.extension ?? "") && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => onPreview(file.fileId, file.displayName)}
+                >
+                  Preview image
+                </button>
+              )}
+              {preview?.fileId === file.fileId && (
+                <img
+                  src={preview.url}
+                  alt={`Thumbnail of ${file.displayName}`}
+                  onError={onPreviewError}
+                  onLoad={onPreviewLoad}
+                />
+              )}
+            </aside>
+          )}
+        </div>
+      )}
+      {!!issues.length && (
+        <details
+          className="validation-issues workflow-notice"
+          data-severity="error"
+          open
+        >
+          <summary>
+            {issues.length.toLocaleString()} affected placements
+          </summary>
+          <FilesystemBrowser
+            title="Affected files"
+            query={issueQuery}
+            onSearch={(query) => {
+              setIssueQuery(query);
+              setIssuePage(0);
+            }}
+            footer={
+              <Pagination
+                count={matchingIssues.length}
+                size={rowPageSize}
+                page={issueOffset / rowPageSize}
+                onPage={setIssuePage}
+              />
+            }
+          >
+            <ul>
+              {matchingIssues
+                .slice(issueOffset, issueOffset + rowPageSize)
+                .map(({ file, reason, row }) => (
+                  <li key={file}>
+                    {row.name}
+                    {row.folder &&
+                      ` → ${folderNames.get(row.folder) ?? ""}`} ·{" "}
+                    {{
+                      sourceMissing: "Missing or moved",
+                      sourceChanged: "Changed since analysis",
+                      destinationConflict:
+                        "Destination occupied or conflicting",
+                      targetOccupied: "Destination occupied",
+                    }[reason] ?? "Placement could not be validated"}
+                    {row.listingFile && !reason.startsWith("source") && (
+                      <button
+                        onClick={() => inspect(row.listingFile as FileId)}
+                      >
+                        Edit destination
+                      </button>
+                    )}
+                  </li>
                 ))}
-              </details>
-            )}
-            {/^(png|jpe?g)$/i.test(file.extension ?? "") && (
+            </ul>
+          </FilesystemBrowser>
+          <button
+            disabled={busy || processing || plan?.approved}
+            onClick={() => void repair(false)}
+          >
+            Remove affected files
+          </button>
+          <button
+            disabled={busy || processing || plan?.approved}
+            onClick={() => void repair(true)}
+          >
+            Rescan folder
+          </button>
+        </details>
+      )}
+      {visible &&
+        footerHost &&
+        createPortal(
+          <div className="proposal-actions">
+            {!intent?.undoRun && !plan?.applyRun && (
               <button
+                className="primary"
                 type="button"
-                disabled={busy}
-                onClick={() => onPreview(file.fileId, file.displayName)}
+                disabled={
+                  !onExecute ||
+                  busy ||
+                  processing ||
+                  !moveCount ||
+                  staleAccepted
+                }
+                onClick={() => void complete()}
               >
-                Preview image
+                Complete
               </button>
             )}
-            {preview?.fileId === file.fileId && (
-              <img
-                src={preview.url}
-                alt={`Thumbnail of ${file.displayName}`}
-                onError={onPreviewError}
-                onLoad={onPreviewLoad}
-              />
-            )}
-          </aside>
+          </div>,
+          footerHost,
         )}
-      </div>
-      <div className="workflow-dock">
-        <strong>{active} accepted</strong>
-        <span>{plan?.approved ? "Approved plan" : "Read-only proposal"}</span>
-        {plan &&
-          !plan.approved &&
-          plan.rows.some(
-            (r) =>
-              r.kind === "place" &&
-              r.decision === "pending" &&
-              r.folder &&
-              !r.stale,
-          ) && (
-            <button
-              type="button"
-              disabled={busy || processing}
-              onClick={() => void acceptMoves()}
-            >
-              Accept suggested folders
-            </button>
-          )}
-        {plan && !plan.approved && (
-          <button
-            type="button"
-            disabled={busy || processing}
-            onClick={() => void approve(Boolean(pending || plan.partial))}
-          >
-            {check?.revision !== plan.revision
-              ? "Check destinations"
-              : pending || plan.partial
-                ? "Approve accepted changes only"
-                : "Approve plan"}
-          </button>
-        )}
-        {plan?.approved &&
-          onExecute &&
-          !intent?.undoRun &&
-          !plan.applyRun &&
-          plan.approvedActionCount !== 0 && (
-            <button
-              type="button"
-              disabled={busy || processing}
-              onClick={() =>
-                void onExecute({
-                  kind: "apply",
-                  planId: plan.id,
-                  editRevision: plan.revision,
-                })
-              }
-            >
-              Apply approved changes
-            </button>
-          )}
-        {plan?.applyRun &&
-          (!intent?.undoRun || intent.undoRun === plan.applyRun) &&
-          onExecute && (
-            <button
-              type="button"
-              disabled={busy || processing}
-              onClick={() => {
-                const run = intent?.undoRun ?? plan?.applyRun;
-                if (run) void onExecute({ kind: "undo", applyRunId: run });
-              }}
-            >
-              Undo changes
-            </button>
-          )}
-        <button onClick={onBack}>Back to Analyze</button>
-      </div>
     </section>
   );
 }

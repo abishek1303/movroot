@@ -19,8 +19,7 @@ export function ExecutionStatus({
   const state =
     status &&
     {
-      checking: "Checking approved changes…",
-      confirming: "Waiting for native confirmation…",
+      checking: "Checking files…",
       running: "Applying filesystem changes…",
       stopping: "Finishing the current change…",
       completed: "Filesystem changes completed",
@@ -28,13 +27,25 @@ export function ExecutionStatus({
       failed: "Filesystem changes failed",
       cancelled: "Remaining changes cancelled",
       interrupted: "Filesystem changes interrupted",
-      declined: "Confirmation declined",
       blocked: "Filesystem changes blocked",
       noChanges: "No eligible filesystem changes",
     }[status.phase];
+  const severity =
+    error ||
+    status?.phase === "failed" ||
+    status?.phase === "blocked" ||
+    status?.phase === "interrupted"
+      ? "error"
+      : status?.phase === "partial"
+        ? "warning"
+        : "info";
   return (
-    <section aria-label="Filesystem changes" className="workflow-dock">
-      <div role="status">
+    <section
+      aria-label="Filesystem changes"
+      className="workflow-notice"
+      data-severity={severity}
+    >
+      <div role={severity === "error" ? "alert" : "status"}>
         {state && <p>{state}</p>}
         {counts && !!counts.total && (
           <p>
@@ -45,7 +56,7 @@ export function ExecutionStatus({
         {!!counts?.directoriesCreated && (
           <p>{counts.directoriesCreated} directories created</p>
         )}
-        {reason && (
+        {reason && !status?.issues.length && (
           <p>
             {executionReasons[reason] ??
               "Movroot could not complete this filesystem action."}

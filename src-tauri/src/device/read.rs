@@ -12,6 +12,7 @@ pub(super) const MAX_BYTES: usize = 8 * 1024 * 1024;
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ReadMode {
+    #[cfg(test)]
     Content,
     ImagePreview,
 }

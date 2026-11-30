@@ -120,7 +120,6 @@ pub struct ReadRequest {
     scope_id: String,
     request_id: u32,
     file_id: String,
-    mode: crate::device::ReadMode,
     max_bytes: usize,
 }
 
@@ -151,7 +150,11 @@ pub async fn read_device_file(
         let _read = read;
         window
             .state::<DeviceState>()
-            .run_read(work, request.max_bytes, request.mode)
+            .run_read(
+                work,
+                request.max_bytes,
+                crate::device::ReadMode::ImagePreview,
+            )
             .map(tauri::ipc::Response::new)
     })
     .await

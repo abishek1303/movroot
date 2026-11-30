@@ -66,11 +66,13 @@ export function InferencePanel({
   credentials,
   visible,
   model,
+  diagnostics = false,
 }: {
   provider: InferenceProvider;
   credentials: CredentialSettings;
   visible: boolean;
   model: string;
+  diagnostics?: boolean;
 }) {
   const [session] = useState(() => createInferenceSession(provider));
   const [editing, setEditing] = useState(false);
@@ -123,6 +125,7 @@ export function InferencePanel({
     if (keyField.current) keyField.current.value = "";
     setEditing(false);
     setShowDraft(false);
+    setMessage("");
   }
 
   async function refresh() {
@@ -222,8 +225,8 @@ export function InferencePanel({
   return (
     <section className="provider-panel" aria-label="Meta provider">
       <div className="provider-heading">
-        <strong>Meta Model API</strong>
-        <span>{model}</span>
+        <h3>Meta Model API</h3>
+        {diagnostics && <span>{model}</span>}
       </div>
       <div className="key-health">
         <span
@@ -240,27 +243,37 @@ export function InferencePanel({
           }
         >
           <span className="key-health-dot" aria-hidden="true" />
-          {health}
+          {diagnostics
+            ? health
+            : configured
+              ? "Configured"
+              : status
+                ? "No API key configured"
+                : message
+                  ? "Status unavailable"
+                  : "Checking…"}
         </span>
-        <button
-          className="provider-icon"
-          aria-label={
-            busy === "inference"
-              ? "Cancel connection check"
-              : "Refresh connection health"
-          }
-          title={
-            busy === "inference"
-              ? "Cancel connection check"
-              : "Check the connection to Meta"
-          }
-          disabled={busy === "credential" || Boolean(visible && editing)}
-          onClick={() =>
-            busy === "inference" ? session.cancel() : void requestCheck()
-          }
-        >
-          <Icon name={busy === "inference" ? "close" : "refresh"} />
-        </button>
+        {diagnostics && (
+          <button
+            className="provider-icon"
+            aria-label={
+              busy === "inference"
+                ? "Cancel connection check"
+                : "Refresh connection health"
+            }
+            title={
+              busy === "inference"
+                ? "Cancel connection check"
+                : "Check the connection to Meta"
+            }
+            disabled={busy === "credential" || Boolean(visible && editing)}
+            onClick={() =>
+              busy === "inference" ? session.cancel() : void requestCheck()
+            }
+          >
+            <Icon name={busy === "inference" ? "close" : "refresh"} />
+          </button>
+        )}
       </div>
       {visible && editing && canEdit ? (
         <form
@@ -301,7 +314,7 @@ export function InferencePanel({
               title="Save key"
               disabled={Boolean(busy)}
             >
-              <Icon name="save" />
+              Save
             </button>
             <button
               className="provider-icon"
@@ -311,19 +324,19 @@ export function InferencePanel({
               disabled={Boolean(busy)}
               onClick={closeEditor}
             >
-              <Icon name="close" />
+              Cancel
             </button>
           </div>
         </form>
       ) : (
         <div className="key-controls">
-          {configured ? (
-            <span className="masked-key" aria-label="Stored API key is masked">
-              ••••••••••••
-            </span>
-          ) : (
-            <span className="key-placeholder">Meta API key</span>
-          )}
+          <input
+            className="masked-key"
+            aria-label={configured ? "Stored API key is masked" : "API key"}
+            readOnly
+            type="password"
+            placeholder={configured ? "••••••••••••" : "API key"}
+          />
           {canEdit && (
             <button
               className="provider-icon"
@@ -372,7 +385,7 @@ export function InferencePanel({
           </div>
         </div>
       )}
-      {status?.source === "environment" && (
+      {diagnostics && status?.source === "environment" && (
         <small className="key-source">
           Managed by the development environment
         </small>

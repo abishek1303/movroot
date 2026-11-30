@@ -59,23 +59,17 @@ test("accepts bounded binary IPC and rejects a JSON array fallback", async () =>
   const fileId = fileIdSchema.parse("synthetic-file");
   const signal = new AbortController().signal;
   mockInvoke.mockResolvedValueOnce(Uint8Array.of(0, 255, 17, 128).buffer);
-  expect(
-    await tauriDevice.readFile(scopeId, fileId, "content", 4, signal),
-  ).toEqual({
+  expect(await tauriDevice.readFile(scopeId, fileId, 4, signal)).toEqual({
     ok: true,
     value: Uint8Array.of(0, 255, 17, 128),
   });
   mockInvoke.mockResolvedValueOnce([0, 255, 17, 128]);
-  expect(
-    await tauriDevice.readFile(scopeId, fileId, "content", 4, signal),
-  ).toEqual({
+  expect(await tauriDevice.readFile(scopeId, fileId, 4, signal)).toEqual({
     ok: false,
     error: "transportError",
   });
-  mockInvoke.mockResolvedValueOnce(Uint8Array.of(0, 255, 17, 128, 0).buffer);
-  expect(
-    await tauriDevice.readFile(scopeId, fileId, "content", 4, signal),
-  ).toEqual({
+  mockInvoke.mockResolvedValueOnce(new ArrayBuffer(2 * 1024 * 1024 + 1));
+  expect(await tauriDevice.readFile(scopeId, fileId, 4, signal)).toEqual({
     ok: false,
     error: "transportError",
   });

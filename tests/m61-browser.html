@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>M6.1 browser acceptance</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script>
+      const generation = "7843be3d-30b1-47c6-afbb-925aa87685c7";
+      const files = Array.from({ length: 10_000 }, (_, i) => ({
+        fileId: "fixture-" + i,
+        displayName: "Synthetic " + String(i + 1).padStart(5, "0") + ".txt",
+        extension: "txt",
+        parentPath: i < 100 ? ["Archive", "2025"] : [],
+        sizeBytes: 4096,
+      }));
+      window.__TAURI_INTERNALS__ = {
+        invoke: async (command, { request } = {}) => {
+          switch (command) {
+            case "select_device_scope":
+              return {
+                status: "selected",
+                scope: {
+                  scopeId: "fixture",
+                  label: "Synthetic workspace",
+                  capabilities: ["discover", "read"],
+                },
+              };
+            case "discover_device_files":
+              return {
+                status: "complete",
+                examined: files.length,
+                unavailable: 0,
+                files: files.slice(0, 256),
+                generation,
+                nextOffset: 256,
+              };
+            case "read_device_listing_page":
+              return {
+                files: files.slice(request.offset, request.offset + 256),
+                ...(request.offset + 256 < files.length && {
+                  nextOffset: request.offset + 256,
+                }),
+              };
+            case "muse_ember_key_status":
+              return {
+                sessionId: generation,
+                source: "secureStore",
+                remainingDispatches: 10,
+              };
+            case "file_analysis_usage":
+              return {
+                input: 0,
+                output: 0,
+                cached: 0,
+                reasoning: 0,
+                estimated: 0,
+                reserved: 0,
+                inFlight: 0,
+                unresolved: 0,
+                ambiguous: 0,
+                upperEstimate: false,
+              };
+            case "load_file_analysis_cache":
+              return { entries: [], examined: request.fileIds.length };
+            case "file_analysis_cache_candidates":
+              return [];
+            case "read_workspace_history":
+              return { rows: [], next: null };
+            default:
+              throw Error(command);
+          }
+        },
+      };
+      (async () => {
+        const wait = async (ready) => {
+          for (let i = 0; i < 100; i++) {
+            if (ready()) return;
+            await new Promise((r) => setTimeout(r, 30));
+          }
+          throw Error("Timed out");
+        };
+        const button = (text) =>
+          [...document.querySelectorAll("button")].find(
+            (b) => b.textContent.trim() === text,
+          );
+        const row = (name) =>
+          document.querySelector(`[role="treeitem"][aria-label="${name}"]`);
+        const assert = (value, message) => {
+          if (!value) throw Error(message);
+        };
+        const searchFor = (value) => {
+          const search = document.querySelector('input[type="search"]');
+          Object.getOwnPropertyDescriptor(
+            HTMLInputElement.prototype,
+            "value",
+          ).set.call(search, value);
+          search.dispatchEvent(new Event("input", { bubbles: true }));
+        };
+        try {
+          await wait(() => button("Choose folder"));
+          button("Choose folder").click();
+          await wait(() => row("Archive"));
+          assert(!row("2025"), "Archive should start collapsed");
+          assert(
+            document.querySelectorAll('[role="treeitem"]').length < 40,
+            "Tree mounted too many rows",
+          );
+          assert(
+            !document.querySelector('[aria-label="Pages"]'),
+            "Discover should have no pager",
+          );
+
+          row("Archive").querySelector("input").click();
+          await wait(() =>
+            document
+              .querySelector(".selection-actions")
+              ?.textContent.includes("100 selected"),
+          );
+          searchFor("Synthetic 00099");
+          await wait(() => row("Synthetic 00099"));
+          assert(
+            row("Synthetic 00099").querySelector("input").checked,
+            "Folder selection was lost during search",
+          );
+          row("Synthetic 00099").querySelector("input").click();
+          await wait(
+            () =>
+              row("Synthetic 00099").getAttribute("aria-checked") === "false",
+          );
+          assert(
+            row("Archive").getAttribute("aria-checked") === "mixed",
+            "Folder should report partial selection",
+          );
+
+          document.querySelector('button[aria-label="Settings"]').click();
+          await wait(() =>
+            document
+              .querySelector("#settings-panel")
+              ?.textContent.includes("Configured"),
+          );
+          assert(
+            document.querySelector(".workspace").hidden,
+            "Settings should replace the workspace",
+          );
+          assert(
+            !document.querySelector('button[aria-label="Appearance"]'),
+            "Appearance should be in Settings",
+          );
+          document
+            .querySelector('#settings-panel button[aria-label="Back"]')
+            .click();
+          await wait(() => !document.querySelector(".workspace").hidden);
+          assert(
+            row("Synthetic 00099").getAttribute("aria-checked") === "false",
+            "Selection changed after Settings",
+          );
+          assert(
+            document.querySelector('input[type="search"]').value ===
+              "Synthetic 00099",
+            "Search changed after Settings",
+          );
+
+          searchFor("");
+          await wait(() => row("Synthetic workspace") && !row("2025"));
+          const root = row("Synthetic workspace");
+          root.focus();
+          root.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "End", bubbles: true }),
+          );
+          await wait(() => document.activeElement === row("Synthetic 10000"));
+          assert(
+            document.querySelectorAll('[role="treeitem"]').length < 40,
+            "Tree mounted too many rows at the end",
+          );
+          searchFor("Synthetic 00099");
+          await wait(() => row("Synthetic 00099"));
+          if (location.hash === "#settings") {
+            document.querySelector('button[aria-label="Settings"]').click();
+            await wait(() =>
+              document
+                .querySelector("#settings-panel")
+                ?.textContent.includes("Configured"),
+            );
+          }
+          document.body.dataset.movrootSmoke = "passed";
+          document.title = "PASS · M6.1 browser acceptance";
+        } catch (e) {
+          document.body.dataset.movrootSmoke = String(e);
+          document.title = "FAIL · M6.1 browser acceptance";
+        }
+      })();
+    </script>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

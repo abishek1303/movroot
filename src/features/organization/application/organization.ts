@@ -6,6 +6,7 @@ export const organizationPlan = z.strictObject({
   run: z.uuid(),
   revision: z.number().int().nonnegative(),
   approved: z.boolean(),
+  current: z.boolean().optional(),
   approvedActionCount: z.number().int().min(0).max(10_000).optional(),
   applyRun: z.uuid().nullable().optional(),
   partial: z.boolean(),
@@ -79,24 +80,17 @@ export interface OrganizationPort {
   ): Promise<void>;
   cancel(scope: OrganizationScope): Promise<void>;
   read(scope: OrganizationScope, plan?: string): Promise<Plan | null>;
+  repair(
+    scope: OrganizationScope,
+    plan: string,
+    revision: number,
+    excluded: string[],
+  ): Promise<void>;
   edit(scope: OrganizationScope, edit: Edit): Promise<void>;
   acceptMoves(
     scope: OrganizationScope,
     plan: string,
     revision: number,
-  ): Promise<void>;
-  check(
-    scope: OrganizationScope,
-    plan: string,
-    revision: number,
-    acknowledged: boolean,
-  ): Promise<string>;
-  approve(
-    scope: OrganizationScope,
-    plan: string,
-    revision: number,
-    acknowledged: boolean,
-    validation: string,
   ): Promise<void>;
 }
 

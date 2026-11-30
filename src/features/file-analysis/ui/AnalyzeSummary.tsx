@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { Check, CircleMinus, Ellipsis, TriangleAlert, X } from "lucide-react";
 import {
   Camera,
@@ -13,7 +13,6 @@ import {
   Plane,
   Wallet,
 } from "lucide-react";
-import { DiscoverPopover } from "../../discovery/ui/DiscoverPopover";
 import { Flip, gsap, useGSAP } from "../../../components/motion/engine";
 import type { SemanticIcon } from "../application/contracts";
 
@@ -83,6 +82,9 @@ export function AnalyzeSummary({
   success: number;
 }) {
   const [displayed, setDisplayed] = useState(groups);
+  const othersDialog = useRef<HTMLDialogElement>(null);
+  const othersTrigger = useRef<HTMLButtonElement>(null);
+  const othersTitle = useId();
   const cards = useRef<HTMLDivElement>(null);
   const previous = useRef<ReturnType<typeof Flip.getState> | undefined>(
     undefined,
@@ -178,13 +180,35 @@ export function AnalyzeSummary({
   }, [ratio, count, total, phase, motion]);
   useGSAP(
     () => {
-      if (motion && phase !== "running")
-        gsap.from(".analysis-ring-mark", {
-          scale: 0.55,
-          opacity: 0,
-          duration: 0.28,
-          ease: "back.out(1.4)",
-        });
+      if (!motion || (phase !== "complete" && phase !== "restored")) return;
+      gsap.fromTo(
+        ".analysis-ring-track",
+        { rotation: -90 },
+        {
+          rotation: 270,
+          transformOrigin: "50% 50%",
+          duration: 0.65,
+          ease: "power2.inOut",
+          clearProps: "transform",
+        },
+      );
+      gsap.fromTo(
+        arc.current,
+        { strokeDashoffset: 18 },
+        {
+          strokeDashoffset: 0,
+          duration: 0.65,
+          ease: "power2.inOut",
+          clearProps: "strokeDashoffset",
+        },
+      );
+      gsap.from(".analysis-ring-mark", {
+        scale: 0.55,
+        opacity: 0,
+        duration: 0.3,
+        delay: 0.12,
+        ease: "back.out(1.4)",
+      });
     },
     { scope: ring, dependencies: [phase, motion], revertOnUpdate: true },
   );
@@ -242,9 +266,7 @@ export function AnalyzeSummary({
               ? `${Math.round(ratio * 100)}%`
               : `${success} / ${total}`}
           </span>
-          <small>
-            {phase === "running" ? `${settled} / ${total} processed` : label}
-          </small>
+          {phase !== "running" && <small>{label}</small>}
         </div>
       </div>
       <div className="analysis-category-cards" ref={cards}>
@@ -280,40 +302,57 @@ export function AnalyzeSummary({
             data-category-card
             data-flip-id="others-card"
           >
-            <DiscoverPopover
-              label="Others"
-              motion={motion}
-              active={others.some(({ name }) => name === active)}
+            <button
+              type="button"
+              className="discover-icon"
+              ref={othersTrigger}
               disabled={!others.length}
-              icon={
-                <>
-                  <Ellipsis aria-hidden="true" />
-                  <span>Others</span>
-                  <strong className="category-count">
-                    {others
-                      .reduce((sum, item) => sum + item.count, 0)
-                      .toLocaleString()}
-                  </strong>
-                </>
-              }
+              aria-haspopup="dialog"
+              aria-pressed={others.some(({ name }) => name === active)}
+              onClick={() => othersDialog.current?.showModal()}
             >
-              <div className="analysis-other-list">
-                {others.map(({ name, count }) => (
-                  <button
-                    key={name}
-                    type="button"
-                    data-dismiss-popover
-                    aria-pressed={name === active}
-                    onClick={() => filter(active === name ? undefined : name)}
-                  >
-                    {name} <span>{count}</span>
-                  </button>
-                ))}
-              </div>
-            </DiscoverPopover>
+              <Ellipsis aria-hidden="true" />
+              <span>Others</span>
+              <strong className="category-count">
+                {others
+                  .reduce((sum, item) => sum + item.count, 0)
+                  .toLocaleString()}
+              </strong>
+            </button>
           </div>
         )}
       </div>
+      <dialog
+        ref={othersDialog}
+        className="workflow-dialog"
+        aria-labelledby={othersTitle}
+        onClose={() => othersTrigger.current?.focus()}
+      >
+        <h2 id={othersTitle}>Other categories</h2>
+        <div className="analysis-other-list">
+          {others.map(({ name, count }) => (
+            <button
+              key={name}
+              type="button"
+              aria-pressed={name === active}
+              onClick={() => {
+                filter(active === name ? undefined : name);
+                othersDialog.current?.close();
+              }}
+            >
+              {name}
+              <span>{count}</span>
+            </button>
+          ))}
+        </div>
+        <button
+          type="button"
+          className="dialog-close"
+          onClick={() => othersDialog.current?.close()}
+        >
+          Close
+        </button>
+      </dialog>
     </div>
   );
 }

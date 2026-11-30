@@ -1,7 +1,6 @@
 import type {
   Discovery,
   FileId,
-  ReadMode,
   Result,
   ScopeId,
   ScopeSelection,
@@ -13,7 +12,6 @@ export interface DeviceAdapter {
   readFile(
     scopeId: ScopeId,
     fileId: FileId,
-    mode: ReadMode,
     maxBytes: number,
     signal: AbortSignal,
   ): Promise<Result<Uint8Array>>;

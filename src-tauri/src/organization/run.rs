@@ -1214,8 +1214,8 @@ mod tests {
                     assert!(scope.gate.verdict(candidate.receipt, true));
                     assert!(!scope.gate.verdict(candidate.receipt, true));
                 }
-                let plan = task.await.unwrap().unwrap();
-                let saved = store
+                let mut plan = task.await.unwrap().unwrap();
+                let mut saved = store
                     .read_organization(workspace.clone(), Some(plan))
                     .await
                     .unwrap()
@@ -1272,6 +1272,9 @@ mod tests {
                             [child_id.to_string()], |r| r.get::<_, i64>(0))?)
                     }).await.unwrap();
                     assert_eq!(reused, requests as i64);
+                    assert!(store.accept_organization_moves(workspace.clone(), plan, 0, || true).await.is_err());
+                    plan = child_plan;
+                    saved = result;
                 }
                 let row = &saved["rows"][0];
                 assert_eq!(row["folder"], saved["folders"][0]["id"]);
@@ -1291,19 +1294,35 @@ mod tests {
                     .await
                     .unwrap();
                 let saved = store
-                    .read_organization(workspace, Some(plan))
+                    .read_organization(workspace.clone(), Some(plan))
                     .await
                     .unwrap()
                     .unwrap();
                 assert_eq!(saved["rows"][0]["decision"], "accepted");
                 assert_eq!(saved["revision"], 1);
+                let revision = if count == 320 {
+                let second = &saved["rows"][1];
+                let second_id = Uuid::parse_str(second["file"].as_str().unwrap()).unwrap();
+                store.edit_organization(workspace.clone(), plan, 1, second_id,
+                    second["folder"].as_str().map(str::to_owned), Some("user-choice".into()), "accepted", || true)
+                    .await.unwrap();
+                let before = store.read_organization(workspace.clone(), Some(plan)).await.unwrap().unwrap();
+                assert!(store.repair_organization(workspace.clone(), plan, 2, vec![file, Uuid::new_v4()], || true).await.is_err());
+                assert_eq!(store.read_organization(workspace.clone(), Some(plan)).await.unwrap().unwrap(), before);
+                store.repair_organization(workspace.clone(), plan, 2, vec![file], || true).await.unwrap();
+                let repaired = store.read_organization(workspace, Some(plan)).await.unwrap().unwrap();
+                assert_eq!(repaired["revision"], 3);
+                assert_eq!(repaired["rows"][0]["decision"], "rejected");
+                assert_eq!(repaired["rows"][1], before["rows"][1]);
+                3
+                } else { 1 };
                 let check = Uuid::new_v4();
                 store
-                    .save_organization_check(plan, 1, check, json!({"version":1}), [1; 32], || true)
+                    .save_organization_check(plan, revision, check, json!({"version":1}), [1; 32], || true)
                     .await
                     .unwrap();
                 store
-                    .approve_organization(plan, 1, check, json!({"version":1}), [1; 32], || true)
+                    .approve_organization(plan, revision, check, json!({"version":1}), [1; 32], || true)
                     .await
                     .unwrap();
             })

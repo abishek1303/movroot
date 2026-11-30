@@ -82,7 +82,17 @@ fn overlaps(paths: &std::collections::BTreeSet<String>, path: &str) -> bool {
 }
 
 impl Store {
+    #[cfg(test)]
     pub(crate) async fn execution_batch(&self, workspace: String, action: Action) -> Result<Batch> {
+        self.execution_candidate(workspace, action, None).await
+    }
+
+    pub(crate) async fn execution_candidate(
+        &self,
+        workspace: String,
+        action: Action,
+        candidate: Option<(String, Vec<u8>, String)>,
+    ) -> Result<Batch> {
         self.read(move |db| {
             let (plan_id, apply_id) = match action {
                 Action::Apply { plan_id, .. } => (plan_id.to_string(), None),
@@ -95,7 +105,15 @@ impl Store {
                     (plan, Some(id))
                 }
             };
-            let (saved, approval, scan, revision, validation): (String, Vec<u8>, i64, i64, String) = db.query_row(
+            let (saved, approval, scan, revision, validation): (String, Vec<u8>, i64, i64, String) =
+            if let Some((payload, digest, validation)) = candidate {
+                let (scan, revision) = db.query_row(
+                    "SELECT r.scan_id,p.edit_revision FROM organization_plans p JOIN organization_runs r ON r.id=p.run_id
+                     WHERE p.id=?1 AND r.workspace_id=?2 AND p.approved_at IS NULL",
+                     params![plan_id, workspace], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                (payload, digest, scan, revision, validation)
+            } else {
+                db.query_row(
                 "SELECT p.approval_json,p.approval_sha256,r.scan_id,p.edit_revision,p.validation_id
                  FROM organization_plans p JOIN organization_runs r ON r.id=p.run_id
                  JOIN organization_validations v ON v.id=p.validation_id AND v.plan_id=p.id
@@ -104,7 +122,8 @@ impl Store {
                    AND p.approval_json=v.facts_json AND p.approval_sha256=v.facts_sha256",
                 params![plan_id, workspace],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
-            )?;
+            )?
+            };
             let plan = decode(&saved, &approval).map_err(|_| Error::Unavailable)?;
             if plan.plan_id.to_string() != plan_id || plan.workspace_id.to_string() != workspace
                 || plan.scan_id != scan || plan.edit_revision != revision
@@ -195,6 +214,7 @@ impl Store {
         }).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn admit_execution(
         &self,
         run: Uuid,
@@ -202,6 +222,21 @@ impl Store {
         request: Request,
         batch: &Batch,
         auth: [u8; 32],
+    ) -> Result<Vec<i64>> {
+        self.admit_checked_execution(run, workspace, request, batch, auth, None, || true)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn admit_checked_execution(
+        &self,
+        run: Uuid,
+        workspace: String,
+        request: Request,
+        batch: &Batch,
+        auth: [u8; 32],
+        candidate: Option<String>,
+        live: impl FnOnce() -> bool + Send + 'static,
     ) -> Result<Vec<i64>> {
         let process = self.process.to_string();
         let Batch {
@@ -250,6 +285,22 @@ impl Store {
                     || creating.iter().any(|folder|overlaps(&paths,folder))){
                     return Err(Error::Busy);
                 }
+            }
+            if !live() {return Err(Error::Unavailable);}
+            if kind == "apply" {
+                let current: bool = db.query_row(
+                    "SELECT p.id=?2 AND p.edit_revision=?3 FROM organization_plans p JOIN organization_runs r ON r.id=p.run_id
+                     WHERE r.workspace_id=?1 ORDER BY p.rowid DESC LIMIT 1",
+                    params![workspace,plan,revision], |row| row.get(0))?;
+                if !current {return Err(Error::Incompatible);}
+            }
+            if let Some(payload) = candidate {
+                db.execute("INSERT INTO organization_validations(id,plan_id,edit_revision,schema_version,observed_at,facts_sha256,status,facts_json)
+                    VALUES (?1,?2,?3,1,?4,?5,'clear',?6)",params![validation,plan,revision,now(),approval,payload])?;
+                let changed = db.execute("UPDATE organization_plans SET approved_at=?4,approval_sha256=?5,approval_json=?6,validation_id=?7
+                    WHERE id=?1 AND edit_revision=?2 AND approved_at IS NULL AND run_id IN (SELECT id FROM organization_runs WHERE workspace_id=?3)",
+                    params![plan,revision,workspace,now(),approval,payload,validation])?;
+                if changed != 1 {return Err(Error::Unavailable);}
             }
             let run=run.to_string();
             let inserted=db.execute(

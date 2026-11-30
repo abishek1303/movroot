@@ -39,6 +39,13 @@ struct Status {
     cursor: usize,
     high_water: usize,
     rows: Vec<Row>,
+    issues: Vec<Issue>,
+}
+
+#[derive(Clone, Serialize)]
+pub(crate) struct Issue {
+    pub file: String,
+    pub reason: &'static str,
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -79,7 +86,7 @@ pub(crate) struct TaskRequest {
 }
 
 fn terminal(phase: &str) -> bool {
-    !matches!(phase, "checking" | "confirming" | "running" | "stopping")
+    !matches!(phase, "checking" | "running" | "stopping")
 }
 
 fn task(window: &WebviewWindow, request: &TaskRequest) -> Result<Arc<Task>, &'static str> {
@@ -111,15 +118,20 @@ pub(crate) fn organization_execution_updates(
 ) -> Result<impl Serialize, &'static str> {
     let task = task(&window, &request)?;
     let status = task.status.lock().unwrap();
-    if request.after > status.rows.len() {
+    let high_water = status.rows.len() + status.issues.len();
+    if request.after > high_water {
         return Err("invalidRequest");
     }
-    let end = (request.after + 64).min(status.rows.len());
+    let end = (request.after + 64).min(high_water);
+    let issue_start = request.after.saturating_sub(status.rows.len());
+    let issue_end = end.saturating_sub(status.rows.len());
     Ok(Status {
-        rows: status.rows[request.after..end].to_vec(),
+        rows: status.rows[request.after.min(status.rows.len())..end.min(status.rows.len())]
+            .to_vec(),
+        issues: status.issues[issue_start..issue_end].to_vec(),
         counts: status.counts.clone(),
         cursor: end,
-        high_water: status.rows.len(),
+        high_water,
         task_id: status.task_id,
         run_id: status.run_id,
         phase: status.phase,
@@ -201,15 +213,16 @@ pub(crate) fn start_organization_execution(
             cursor: 0,
             high_water: 0,
             rows: Vec::new(),
+            issues: Vec::new(),
         }),
     });
     *active = Some(task.clone());
     drop(active);
     tauri::async_runtime::spawn(async move {
         let worker = task.clone();
-        let owner = window.clone();
         let result = tauri::async_runtime::spawn_blocking(move || {
-            let result = tauri::async_runtime::block_on(run(&owner, &store, &lease, &worker));
+            let lease = Arc::new(lease);
+            let result = tauri::async_runtime::block_on(run(&store, &lease, &worker));
             drop(lease);
             result
         })
@@ -402,10 +415,9 @@ async fn prepare_destination(
 }
 
 async fn run(
-    window: &WebviewWindow,
     store: &Store,
-    lease: &Lease,
-    task: &Task,
+    lease: &Arc<Lease>,
+    task: &Arc<Task>,
 ) -> Result<(&'static str, Option<&'static str>), &'static str> {
     if let Some(id) = store
         .prior_execution(lease.workspace.clone(), task.request)
@@ -416,8 +428,48 @@ async fn run(
         return Ok(("noChanges", Some("alreadyApplied")));
     }
     lease.supported().map_err(code)?;
+    let candidate = if let Action::Apply {
+        plan_id,
+        edit_revision,
+    } = task.request.action
+    {
+        let draft = store
+            .read_organization(lease.workspace.clone(), None)
+            .await
+            .map_err(|_| "approvalChanged")?
+            .ok_or("approvalChanged")?;
+        if draft["id"].as_str() != Some(&plan_id.to_string()) || draft["revision"] != edit_revision
+        {
+            return Err("approvalChanged");
+        }
+        if draft["approved"] == true {
+            None
+        } else {
+            let validation = Uuid::new_v4();
+            let mut issues = Vec::new();
+            let result = super::organization::organization_approval_data(
+                store,
+                lease,
+                plan_id,
+                edit_revision,
+                validation,
+                &task.cancelling,
+                &mut issues,
+            )
+            .await;
+            task.status.lock().unwrap().issues = issues;
+            let (payload, digest) = result?;
+            Some((payload.to_string(), digest.to_vec(), validation.to_string()))
+        }
+    } else {
+        None
+    };
     let batch = store
-        .execution_batch(lease.workspace.clone(), task.request.action)
+        .execution_candidate(
+            lease.workspace.clone(),
+            task.request.action,
+            candidate.clone(),
+        )
         .await
         .map_err(|error| {
             if error == crate::persistence::Error::Incompatible {
@@ -465,9 +517,15 @@ async fn run(
         match checked {
             Ok(()) => eligible.push(item),
             Err("cancelled") => return Ok(("cancelled", Some("cancelled"))),
-            Err(cause) if !undo => return Err(cause),
+            Err(reason) if !undo => task.status.lock().unwrap().issues.push(Issue {
+                file: item.file,
+                reason,
+            }),
             Err(_) => blocked += 1,
         }
+    }
+    if !task.status.lock().unwrap().issues.is_empty() {
+        return Err("validationFailed");
     }
     batch.moves = eligible;
     if batch.moves.is_empty() {
@@ -495,73 +553,48 @@ async fn run(
         .map_err(|_| "invalidRequest")?,
     )
     .into();
-    let modal = ReviewSlot::acquire().map_err(code)?;
-    let (reply, choice) = tokio::sync::oneshot::channel();
-    let verb = if undo { "Undo" } else { "Apply" };
-    let examples = batch
-        .moves
-        .iter()
-        .take(4)
-        .map(|m| format!("{} → {}", m.from, m.to))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let count = batch.moves.len();
     {
         let mut status = task.status.lock().unwrap();
-        status.phase = "confirming";
-        status.counts.total = count + blocked;
-        status.counts.pending = count;
+        status.counts.total = batch.moves.len() + blocked;
+        status.counts.pending = batch.moves.len();
         status.counts.skipped = blocked;
-    }
-    let directories = batch
-        .folders
-        .iter()
-        .filter(|folder| folder.approval_identity.is_none())
-        .count();
-    let directory_summary = if directories == 0 {
-        String::new()
-    } else {
-        format!(" and create {directories} directories")
-    };
-    window.dialog().message(format!(
-        "{verb} {count} file changes in {}{directory_summary}? {blocked} files are ineligible.\n\n{examples}\n\nKeep this folder unchanged during the operation. Completed changes stay in place if the operation stops. Directories are retained.",
-        lease.label,
-    )).title(format!("{verb} filesystem changes?")).parent(window)
-       .buttons(MessageDialogButtons::OkCancelCustom(verb.into(),"Cancel".into()))
-       .show_with_result(move |result| {
-           let _modal = modal;
-           let _ = reply.send(matches!(result, MessageDialogResult::Ok)
-               || matches!(result, MessageDialogResult::Custom(label) if label == verb));
-       });
-    if !matches!(
-        tokio::time::timeout(std::time::Duration::from_secs(300), choice).await,
-        Ok(Ok(true))
-    ) {
-        return Ok(("declined", None));
     }
     if *task.stopped.lock().unwrap() || !lease.live() {
         return Ok(("cancelled", None));
     }
-    execute_authorized(store, lease, task, batch, folder_proofs, auth).await
+    let admission_lease = lease.clone();
+    let admission_task = task.clone();
+    let ids = match store
+        .admit_checked_execution(
+            task.id,
+            lease.workspace.clone(),
+            task.request,
+            &batch,
+            auth,
+            candidate.map(|value| value.0),
+            move || admission_lease.live() && !admission_task.cancelling.load(Ordering::Acquire),
+        )
+        .await
+    {
+        Ok(ids) => ids,
+        Err(crate::persistence::Error::Busy) => return Err("needsReview"),
+        Err(_) if task.cancelling.load(Ordering::Acquire) || !lease.live() => {
+            return Ok(("cancelled", None));
+        }
+        Err(_) => return Err("journalUnavailable"),
+    };
+    execute_admitted(store, lease, task, batch, folder_proofs, ids).await
 }
 
-async fn execute_authorized(
+async fn execute_admitted(
     store: &Store,
     lease: &Lease,
     task: &Task,
     batch: crate::execution::contracts::Batch,
     mut folder_proofs: FolderProofs,
-    auth: [u8; 32],
+    ids: Vec<i64>,
 ) -> Result<(&'static str, Option<&'static str>), &'static str> {
     let undo = matches!(task.request.action, Action::Undo { .. });
-    let ids = match store
-        .admit_execution(task.id, lease.workspace.clone(), task.request, &batch, auth)
-        .await
-    {
-        Ok(ids) => ids,
-        Err(crate::persistence::Error::Busy) => return Err("needsReview"),
-        Err(_) => return Err("journalUnavailable"),
-    };
     {
         let mut status = task.status.lock().unwrap();
         status.run_id = Some(task.id);
@@ -904,21 +937,31 @@ pub(crate) async fn reconcile_organization_execution(
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) async fn execute_fixture(
     store: &Store,
-    lease: &Lease,
+    lease: &Arc<Lease>,
     id: Uuid,
     request: Request,
 ) -> Result<&'static str, &'static str> {
-    let batch = store
-        .execution_batch(lease.workspace.clone(), request.action)
-        .await
-        .map_err(|_| "approvalChanged")?;
-    let proofs = folder_preflight(lease, &batch.folders)?;
-    let counts = Counts {
-        total: batch.moves.len(),
-        pending: batch.moves.len(),
-        ..Default::default()
-    };
-    let task = Task {
+    let (outcome, _) = run_fixture(store, lease, id, request).await;
+    outcome
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) async fn finalize_fixture(
+    store: &Store,
+    lease: &Arc<Lease>,
+    request: Request,
+) -> (Result<&'static str, &'static str>, Vec<Issue>) {
+    run_fixture(store, lease, Uuid::new_v4(), request).await
+}
+
+#[cfg(all(test, target_os = "macos"))]
+async fn run_fixture(
+    store: &Store,
+    lease: &Arc<Lease>,
+    id: Uuid,
+    request: Request,
+) -> (Result<&'static str, &'static str>, Vec<Issue>) {
+    let task = Arc::new(Task {
         id,
         request,
         stopped: Mutex::new(false),
@@ -926,15 +969,16 @@ pub(crate) async fn execute_fixture(
         status: Mutex::new(Status {
             task_id: id,
             run_id: None,
-            phase: "confirming",
+            phase: "checking",
             reason: None,
-            counts,
+            counts: Counts::default(),
             cursor: 0,
             high_water: 0,
             rows: Vec::new(),
+            issues: Vec::new(),
         }),
-    };
-    execute_authorized(store, lease, &task, batch, proofs, [0; 32])
-        .await
-        .map(|(phase, _)| phase)
+    });
+    let result = run(store, lease, &task).await.map(|(phase, _)| phase);
+    let issues = task.status.lock().unwrap().issues.clone();
+    (result, issues)
 }

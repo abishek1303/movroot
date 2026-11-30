@@ -1,3 +1,13 @@
+import {
+  FolderExplorer,
+  folderPath,
+  type ExplorerFolder,
+} from "./FolderExplorer";
+import { createPortal } from "react-dom";
+import { AnalyzeSummary, rankCategories } from "./AnalyzeSummary";
+import { Pagination } from "../../../components/Pagination";
+import type { Plan } from "../../organization/application/organization";
+import type { ExecutionStatus } from "../../organization/application/execution";
 import { summarizeAnalysis, unsupportedOutcome } from "../application/outcomes";
 import type { ExecutionAction } from "../../organization/application/execution";
 import type { OrganizationIntent } from "../../history/application/history";
@@ -5,14 +15,10 @@ import type { OrganizationPort } from "../../organization/application/organizati
 import { createAnalysisController, needsKey } from "../application/controller";
 import { projectSemanticCategories } from "../application/semantic-category";
 import { Info, Layers, ArrowRight } from "lucide-react";
-import { AnalyzeSummary, rankCategories } from "./AnalyzeSummary";
 import { AnalyzeStatus, AnalyzeExcerpt } from "./AnalyzeFileRow";
-import { createPortal } from "react-dom";
-import { DiscoverPopover } from "../../discovery/ui/DiscoverPopover";
 import {
-  DistributionBreakdown,
   FilesystemBrowser,
-  fileSize,
+  DistributionBreakdown,
   FileTypeIcon,
   rowPageSize,
 } from "./FilesystemBrowser";
@@ -39,20 +45,11 @@ import type {
   SemanticFileAnalysis,
 } from "../application/contracts";
 import { ReviewPreview } from "./ReviewPreview";
-import { fileAnalysisPolicy } from "../application/run";
-import type { FileAnalysis, FileProgress } from "../application/run";
-
-const imageSubmissionKey = "movroot.analysis.image-submission.v1";
-
-function loadImageMode(): ImageMode {
-  try {
-    if (window.localStorage.getItem(imageSubmissionKey) === "original")
-      return "original";
-  } catch {
-    // Unavailable storage uses the more private default.
-  }
-  return "prepared";
-}
+import {
+  fileAnalysisPolicy,
+  type FileAnalysis,
+  type FileProgress,
+} from "../application/run";
 
 const money = (nanodollars: number) =>
   `$${(nanodollars / 1_000_000_000).toFixed(9)}`;
@@ -156,7 +153,7 @@ function failureMessage(code: Failure["code"]) {
     case "persistenceUnavailable":
       return "Local persistence is unavailable. File analysis has stopped.";
     case "budgetExceeded":
-      return "The provider request limit has been reached.";
+      return "The session budget was reached. Go back and analyze fewer files at a time, or organize the available results.";
     case "staleSession":
     case "busy":
       return "Analysis is temporarily unavailable. Try again.";
@@ -168,11 +165,14 @@ function failureMessage(code: Failure["code"]) {
 }
 
 export function FileAnalysisPanel({
-  actionHost,
   analysis,
   organization,
   organizationIntent,
   onExecute,
+  footerHost,
+  onRescanPlan,
+  onHistoryChange,
+  failedApply,
   onConfigure,
   scope,
   files,
@@ -186,17 +186,27 @@ export function FileAnalysisPanel({
   motionEnabled,
   onAnalysisStarted,
   discovering,
-  onDiscover,
   folder,
+  configuredImageMode,
+  budget,
   onPreview,
   preview,
   onPreviewError,
   onPreviewLoad,
 }: {
-  actionHost: HTMLDivElement | null;
   analysis: FileAnalysis;
   organization: OrganizationPort;
   organizationIntent?: OrganizationIntent;
+  onRescanPlan?: (
+    plan: string,
+    revision: number,
+  ) => Promise<Plan | null | undefined>;
+  failedApply?: {
+    action: Extract<ExecutionAction, { kind: "apply" }>;
+    issues: ExecutionStatus["issues"];
+  };
+  onHistoryChange: () => void;
+  footerHost: HTMLElement | null;
   onExecute?: (action: ExecutionAction) => Promise<void>;
   generation?: string;
   parentRunId?: string;
@@ -211,7 +221,8 @@ export function FileAnalysisPanel({
   motionEnabled: boolean;
   onAnalysisStarted: () => void;
   discovering: boolean;
-  onDiscover: () => void;
+  configuredImageMode: ImageMode;
+  budget: number;
   folder: string;
   onPreview: (id: FileId, name: string) => void;
   preview?: { url: string; fileId: FileId };
@@ -258,12 +269,11 @@ export function FileAnalysisPanel({
   const [progress, setProgress] = useState<
     Partial<Record<FileId, FileProgress>>
   >({});
-  const [stage, setStage] = useState<"checking" | "authorizing" | "running">();
+  const [stage, setStage] = useState<"checking" | "running">();
   const [failure, setFailure] = useState<Failure["code"]>();
-  const [cancelledRun, setCancelledRun] = useState(false);
   const [message, setMessage] = useState("");
-  const [imageMode, setImageMode] = useState(loadImageMode);
-  const [budget, setBudget] = useState(fileAnalysisPolicy.defaultBudget);
+  const [submittedMode, setSubmittedMode] = useState<ImageMode>();
+  const imageMode = submittedMode ?? configuredImageMode;
   const controller = useMemo(
     () => createAnalysisController(analysis),
     [analysis],
@@ -430,11 +440,10 @@ export function FileAnalysisPanel({
     }
     if (!ids.length) {
       setBatch(cohort);
-      setFilter(undefined);
+      setAnalysisFilter(undefined);
       setPage(0);
       setFailure(undefined);
       setMessage("");
-      setCancelledRun(false);
       onAnalysisStarted();
       return;
     }
@@ -452,11 +461,13 @@ export function FileAnalysisPanel({
       },
       {
         started() {
+          setSubmittedMode(imageMode);
           onBusy(true);
+          setBatch(cohort);
+          onAnalysisStarted();
           setCancelling(false);
           setMessage("");
           setFailure(undefined);
-          setCancelledRun(false);
           setRetryPage(0);
         },
         stage: setStage,
@@ -470,7 +481,7 @@ export function FileAnalysisPanel({
           ]);
         },
         running(ids) {
-          setFilter(undefined);
+          setAnalysisFilter(undefined);
           setPage(0);
           onAnalysisStarted();
           setBatch(cohort);
@@ -491,6 +502,12 @@ export function FileAnalysisPanel({
         },
         progress: (file, value) =>
           setProgress((previous) => ({ ...previous, [file]: value })),
+        progressBatch(updates) {
+          setProgress((previous) => ({
+            ...previous,
+            ...Object.fromEntries(updates),
+          }));
+        },
         finished(outcome) {
           if ("failure" in outcome && outcome.failure) {
             setFailure(outcome.failure);
@@ -498,7 +515,6 @@ export function FileAnalysisPanel({
           } else {
             setMessage(outcome.message);
           }
-          setCancelledRun(outcome.cancelled);
         },
         idle() {
           if (!resetSignal.aborted) resumeHydration((value) => value + 1);
@@ -509,11 +525,14 @@ export function FileAnalysisPanel({
     );
   }
 
-  function toggle(file: FileId) {
-    changedSelection.current = file;
+  function updateSelection(ids: FileId[], checked: boolean) {
+    changedSelection.current = ids.length === 1 ? ids[0] : undefined;
     setSelection((previous) => {
       const next = new Set(previous);
-      if (!next.delete(file)) next.add(file);
+      for (const id of ids) {
+        if (checked) next.add(id);
+        else next.delete(id);
+      }
       return next;
     });
   }
@@ -545,9 +564,19 @@ export function FileAnalysisPanel({
     (item) => item?.state === "analyzing",
   ).length;
   const [query, setQuery] = useState("");
-  const [filter, setFilter] = useState<string>();
-  const [sort, setSort] = useState("listing");
+  const [discoverFilter, setDiscoverFilter] = useState<string>();
+  const [analysisFilter, setAnalysisFilter] = useState<string>();
+  const filter = discovering ? discoverFilter : analysisFilter;
+  const setFilter = discovering ? setDiscoverFilter : setAnalysisFilter;
+  const [sort, setSort] = useState<"name" | "size" | "summary" | "status">(
+    "name",
+  );
+  const [descending, setDescending] = useState(false);
+  const chargesDialog = useRef<HTMLDialogElement>(null);
+  const chargesTrigger = useRef<HTMLButtonElement>(null);
+
   const [page, setPage] = useState(0);
+  const pageSize = rowPageSize;
   const [inspected, setInspected] = useState<FileId>();
   const details = useRef(new Map<string, SemanticFileAnalysis>());
   const [detail, setDetail] = useState<{
@@ -665,27 +694,125 @@ export function FileAnalysisPanel({
         tone: discovering ? kind.tone : undefined,
       });
   }
+  const summaries = new Map(
+    stageFiles.flatMap(({ fileId }) => {
+      if (discovering) return [];
+      const value = progress[fileId];
+      return value?.state === "finished" && "result" in value.attempt
+        ? [[fileId, value.attempt.result.summary] as const]
+        : [];
+    }),
+  );
+  const searchTerm = query.trim().toLocaleLowerCase();
   const visibleFiles = stageFiles.filter(
     (file) =>
-      file.displayName
-        .toLocaleLowerCase()
-        .includes(query.trim().toLocaleLowerCase()) &&
+      [
+        file.displayName,
+        (file.parentPath ?? []).join("/"),
+        discovering && folder,
+        !discovering && summaries.get(file.fileId),
+      ].some(
+        (text) =>
+          typeof text === "string" &&
+          text.toLocaleLowerCase().includes(searchTerm),
+      ) &&
       (!filter ||
         filter ===
           (discovering
             ? typeOf(file.extension).name
             : categories.get(file.fileId))),
   );
-  if (sort === "name")
-    visibleFiles.sort((a, b) => a.displayName.localeCompare(b.displayName));
-  if (sort === "size")
-    visibleFiles.sort((a, b) => (b.sizeBytes ?? -1) - (a.sizeBytes ?? -1));
-  const knownSizes = files.filter((file) => file.sizeBytes !== undefined);
-  const aggregate = knownSizes.reduce(
-    (sum, file) => sum + (file.sizeBytes ?? 0),
-    0,
+  const activeSort = (
+    discovering ? sort === "status" || sort === "summary" : sort === "size"
+  )
+    ? "name"
+    : sort;
+  const direction = descending && activeSort === sort ? -1 : 1;
+  visibleFiles.sort((a, b) => {
+    let comparison = 0;
+    switch (activeSort) {
+      case "size":
+        if (a.sizeBytes === undefined && b.sizeBytes !== undefined) return 1;
+        if (b.sizeBytes === undefined && a.sizeBytes !== undefined) return -1;
+        comparison = (a.sizeBytes ?? 0) - (b.sizeBytes ?? 0);
+        break;
+      case "summary":
+        comparison = (summaries.get(a.fileId) ?? "").localeCompare(
+          summaries.get(b.fileId) ?? "",
+        );
+        break;
+      case "status":
+        comparison = (progress[a.fileId]?.state ?? "queued").localeCompare(
+          progress[b.fileId]?.state ?? "queued",
+        );
+        break;
+    }
+    return (
+      (comparison ||
+        a.displayName.localeCompare(b.displayName) ||
+        a.fileId.localeCompare(b.fileId)) * direction
+    );
+  });
+  function sortHeader(key: typeof sort, label: string) {
+    const selectedSort = activeSort === key;
+    return (
+      <button
+        type="button"
+        className="column-sort"
+        aria-label={
+          selectedSort
+            ? `${label}, sorted ${direction === 1 ? "ascending" : "descending"}`
+            : `Sort by ${label}`
+        }
+        onClick={() => {
+          setDescending(selectedSort && direction === 1);
+          setSort(key);
+          setPage(0);
+        }}
+      >
+        {label}
+        {selectedSort && (
+          <span aria-hidden="true">{direction === 1 ? " ↑" : " ↓"}</span>
+        )}
+      </button>
+    );
+  }
+  const root: ExplorerFolder = { id: "", name: folder, folders: [], files: [] };
+  const descendants = new Map<string, FileId[]>();
+  const locations = new Map<string, ExplorerFolder>();
+  const matchingIds = discovering
+    ? visibleFiles.map(({ fileId }) => fileId)
+    : [];
+  const allMatchingSelected =
+    matchingIds.length > 0 && matchingIds.every((id) => selected.has(id));
+  if (discovering) {
+    const allowed = continuation ? new Set(continuation.eligible) : undefined;
+    for (const file of files) {
+      if (allowed && !allowed.has(file.fileId)) continue;
+      let path = "";
+      for (const part of ["", ...(file.parentPath ?? [])]) {
+        if (part) path = path ? path + "/" + part : part;
+        const id = path ? "current:" + path : "";
+        const ids = descendants.get(id);
+        if (ids) ids.push(file.fileId);
+        else descendants.set(id, [file.fileId]);
+      }
+    }
+    for (const file of visibleFiles)
+      folderPath(root, locations, file.parentPath ?? []).files.push({
+        file,
+        name: file.displayName,
+      });
+  }
+
+  const pageIndex = Math.min(
+    page,
+    Math.max(0, Math.ceil(visibleFiles.length / pageSize) - 1),
   );
-  const [expanded, setExpanded] = useState(true);
+  const currentFiles = visibleFiles.slice(
+    pageIndex * pageSize,
+    (pageIndex + 1) * pageSize,
+  );
   const retryIds = batch.filter((id) => {
     const item = progress[id];
     return (
@@ -709,20 +836,7 @@ export function FileAnalysisPanel({
     return item?.state !== "finished" || !("result" in item.attempt);
   });
   const configure = !stage && needsKey(failure);
-  const phase = running
-    ? "running"
-    : cancelledRun || cancelled
-      ? "cancelled"
-      : success === total
-        ? total === 0
-          ? "unsupported"
-          : restored === success
-            ? "restored"
-            : "complete"
-        : success
-          ? "partial"
-          : "failed";
-  const ranked = rankCategories(classifications);
+  const budgetReached = !stage && failure === "budgetExceeded";
   const usageDetails = (
     <details className="usage-details">
       <summary>
@@ -762,6 +876,24 @@ export function FileAnalysisPanel({
       revertOnUpdate: true,
     },
   );
+  useGSAP(
+    () => {
+      if (!motionEnabled || !discovering || review) return;
+      gsap.from(".browser-row", {
+        opacity: 0,
+        y: 4,
+        stagger: { amount: 0.15 },
+        duration: 0.22,
+        ease: "power2.out",
+        clearProps: "transform,opacity",
+      });
+    },
+    {
+      scope: discoverStage,
+      dependencies: [files, discovering, review, motionEnabled],
+      revertOnUpdate: true,
+    },
+  );
   const actions = (
     <div
       className={
@@ -769,54 +901,28 @@ export function FileAnalysisPanel({
       }
       ref={actionGroup}
     >
-      {!discovering && (
-        <DiscoverPopover
-          label="Analysis information"
-          icon={<Info aria-hidden="true" />}
-          motion={motionEnabled}
-          above
-        >
-          <strong>Analysis information</strong>
-          <p>
-            Estimated session cost <b>{displayMoney(usage.estimated)}</b>
-          </p>
-          <ul className="analysis-outcomes">
-            <li>{restored} restored</li>
-            <li>{success - restored} newly analyzed</li>
-            <li>{unsupported} unsupported</li>
-            <li>{failed} failed</li>
-            <li>{skipped} skipped</li>
-            <li>{cancelled} cancelled</li>
-            {unclassified > 0 && <li>{unclassified} unclassified</li>}
-            {withCaveats > 0 && <li>{withCaveats} with analysis caveats</li>}
-            {running && (
-              <li>
-                {processing} processing · {batch.length - settled - processing}{" "}
-                queued
-              </li>
-            )}
-          </ul>
-          {message && <p>{message}</p>}
-          {usageDetails}
-          {!stage && (
-            <button
-              type="button"
-              data-dismiss-popover
-              onClick={() => {
-                setFilter(undefined);
-                setPage(0);
-                onDiscover();
-              }}
-            >
-              Back to Discover
-            </button>
-          )}
-        </DiscoverPopover>
+      {!stage && (discovering || canReview) && (
+        <div className="charges-disclaimer">
+          <button
+            ref={chargesTrigger}
+            type="button"
+            className="workflow-icon-button"
+            aria-label="AI charges information"
+            aria-haspopup="dialog"
+            onClick={() => {
+              const dialog = chargesDialog.current;
+              dialog?.showModal();
+            }}
+          >
+            <Info aria-hidden="true" />
+          </button>
+          <span>AI charges may apply</span>
+        </div>
       )}
       <div className="analysis-actions" hidden={!stage}>
         {stage && (
           <button
-            className={discovering ? undefined : "analysis-primary-action"}
+            className="footer-back"
             disabled={cancelling}
             onClick={() => {
               setCancelling(true);
@@ -828,19 +934,22 @@ export function FileAnalysisPanel({
           </button>
         )}
       </div>
-      {(discovering
-        ? message || (stage && !running)
-        : cancelling || configure || (!running && !success && message)) && (
-        <p
-          className={configure ? "analysis-notice recovery" : "analysis-notice"}
-          role="status"
-        >
-          {message ||
-            (stage === "checking"
-              ? "Preparing selected files…"
-              : "Authorizing submission…")}
-        </p>
-      )}
+      {!budgetReached &&
+        (discovering
+          ? message || (stage && !running)
+          : cancelling || configure || (!running && !success && message)) && (
+          <p
+            className={
+              configure ? "analysis-notice recovery" : "analysis-notice"
+            }
+            role="status"
+          >
+            {message ||
+              (stage === "checking"
+                ? "Preparing selected files…"
+                : "Authorizing submission…")}
+          </p>
+        )}
       {configure && (
         <div className="recovery-actions">
           <button className="primary" onClick={onConfigure}>
@@ -862,79 +971,7 @@ export function FileAnalysisPanel({
           {continuation.unavailable} changed or missing
         </p>
       )}
-      {discovering && files.length > 5 && !stage && (
-        <button
-          type="button"
-          disabled={deviceBusy}
-          onClick={() =>
-            setSelection(
-              new Set(
-                selected.size ===
-                  (continuation?.eligible.length ?? files.length)
-                  ? []
-                  : (continuation?.eligible ??
-                      files.map(({ fileId }) => fileId)),
-              ),
-            )
-          }
-        >
-          {selected.size === (continuation?.eligible.length ?? files.length)
-            ? "Clear selection"
-            : "Select all"}
-        </button>
-      )}
-      {!stage && retryRequiredIds.length > 0 && (
-        <details>
-          <summary>Choose previously sent files to retry</summary>
-          {retryRequiredIds
-            .slice(retryPage * 80, (retryPage + 1) * 80)
-            .map((id) => (
-              <label key={id}>
-                <input
-                  type="checkbox"
-                  checked={paidRetries.has(id)}
-                  onChange={(event) => {
-                    const checked = event.currentTarget.checked;
-                    setPaidRetries((previous) => {
-                      const next = new Set(previous);
-                      if (checked) next.add(id);
-                      else next.delete(id);
-                      return next;
-                    });
-                  }}
-                />
-                {files.find((file) => file.fileId === id)?.displayName}
-              </label>
-            ))}
-          {retryRequiredIds.length > 80 && (
-            <nav aria-label="Paid retry pages">
-              <button
-                type="button"
-                disabled={retryPage === 0}
-                onClick={() => setRetryPage(retryPage - 1)}
-              >
-                Previous
-              </button>
-              <span>Page {retryPage + 1}</span>
-              <button
-                type="button"
-                disabled={(retryPage + 1) * 80 >= retryRequiredIds.length}
-                onClick={() => setRetryPage(retryPage + 1)}
-              >
-                Next
-              </button>
-            </nav>
-          )}
-          <button
-            type="button"
-            disabled={!paidRetries.size || deviceBusy}
-            onClick={() => void startAnalysis([...paidRetries])}
-          >
-            Review paid retries
-          </button>
-        </details>
-      )}
-      {canReview && (
+      {canReview && !discovering && (
         <button
           className={
             configure
@@ -968,9 +1005,6 @@ export function FileAnalysisPanel({
                 disabled={deviceBusy || !selection.length}
                 onClick={() => void startAnalysis(pendingSelection, selection)}
               >
-                <svg viewBox="0 0 24 24" aria-hidden="true">
-                  <path d="M12 2c0 6-4 10-10 10 6 0 10 4 10 10 0-6 4-10 10-10-6 0-10-4-10-10Z" />
-                </svg>
                 Analyze <span aria-hidden="true">→</span>
               </button>
             </div>
@@ -978,7 +1012,8 @@ export function FileAnalysisPanel({
           {!discovering &&
             batch.length > 0 &&
             retryIds.length > 0 &&
-            !configure && (
+            !configure &&
+            !budgetReached && (
               <button
                 className={canReview ? undefined : "primary"}
                 disabled={deviceBusy}
@@ -987,117 +1022,6 @@ export function FileAnalysisPanel({
                 Retry remaining files
               </button>
             )}
-          {discovering && (
-            <DiscoverPopover
-              label="Analysis options"
-              motion={motionEnabled}
-              above
-              icon={
-                <svg aria-hidden="true" viewBox="0 0 24 24">
-                  <path d="M3 7h7m4 0h7M3 17h12m4 0h2M14 7a2 2 0 1 0-4 0 2 2 0 0 0 4 0Zm5 10a2 2 0 1 0-4 0 2 2 0 0 0 4 0Z" />
-                </svg>
-              }
-            >
-              <>
-                <strong>Analysis options</strong>
-                <fieldset
-                  disabled={Boolean(stage) || deviceBusy}
-                  aria-label="Files and budget"
-                >
-                  <label className="budget-control">
-                    Session budget
-                    <select
-                      value={budget}
-                      onChange={(event) =>
-                        setBudget(Number(event.target.value))
-                      }
-                    >
-                      {fileAnalysisPolicy.budgets.map((limit) => (
-                        <option key={limit} value={limit}>
-                          {displayMoney(limit)}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label>
-                    <input
-                      type="checkbox"
-                      checked={imageMode === "original"}
-                      onChange={(event) => {
-                        const mode = event.target.checked
-                          ? "original"
-                          : "prepared";
-                        const imageIds = new Set(
-                          entries
-                            .filter(
-                              (entry) =>
-                                entry.status === "ready" &&
-                                (entry.format === "png" ||
-                                  entry.format === "jpeg"),
-                            )
-                            .map((entry) => entry.fileId),
-                        );
-                        setEntries((previous) =>
-                          previous.filter(
-                            (entry) => !imageIds.has(entry.fileId),
-                          ),
-                        );
-                        setProgress((previous) => {
-                          const next = { ...previous };
-                          for (const id of imageIds) delete next[id];
-                          return next;
-                        });
-                        setRestoredIds((previous) =>
-                          previous.filter((id) => !imageIds.has(id)),
-                        );
-                        setImageMode(mode);
-                        try {
-                          window.localStorage.setItem(imageSubmissionKey, mode);
-                        } catch {
-                          // The current folder can still use the chosen mode.
-                        }
-                      }}
-                    />
-                    Send original images with embedded metadata
-                  </label>
-                </fieldset>
-                <details>
-                  <summary>What Analyze sends</summary>
-                  <p>
-                    Analyze authorizes Movroot to send selected, supported file
-                    content to Meta Model API. Processing may incur charges.
-                    Folder discovery stays on this device.
-                  </p>
-                  <ul>
-                    <li>
-                      Images are re-encoded by default to remove embedded
-                      metadata.
-                    </li>
-                    <li>
-                      Text is normalized and may be limited to an excerpt.
-                    </li>
-                    <li>
-                      Original images and PDFs can include embedded metadata or
-                      hidden content.
-                    </li>
-                  </ul>
-                  {entries.length > 0 && (
-                    <>
-                      <p>Most recent preparation for each file</p>
-                      <ul>
-                        {entries.map((entry) => (
-                          <li key={entry.fileId}>
-                            <strong>{entry.name}</strong> · {description(entry)}
-                          </li>
-                        ))}
-                      </ul>
-                    </>
-                  )}
-                </details>
-                {usageDetails}
-              </>
-            </DiscoverPopover>
-          )}
         </div>
       )}
     </div>
@@ -1105,6 +1029,50 @@ export function FileAnalysisPanel({
 
   return (
     <section aria-label="Semantic file analysis">
+      <dialog
+        ref={chargesDialog}
+        className="workflow-dialog"
+        aria-labelledby="ai-charges-title"
+        onClose={() => chargesTrigger.current?.focus()}
+      >
+        <h2 id="ai-charges-title">AI charges</h2>
+        <p>
+          {discovering
+            ? "Supported files are processed by Meta Model API."
+            : "Saved summary excerpts are processed by Meta Model API when proposals are generated."}{" "}
+          Charges may apply.
+        </p>
+        <p>
+          Estimated session cost <b>{displayMoney(usage.estimated)}</b>
+        </p>
+        {!discovering &&
+          (restored > 0 ||
+            unsupported > 0 ||
+            failed > 0 ||
+            skipped > 0 ||
+            cancelled > 0 ||
+            unclassified > 0 ||
+            withCaveats > 0 ||
+            processing > 0) && (
+            <ul className="analysis-outcomes">
+              {restored > 0 && <li>{restored} restored</li>}
+              {unsupported > 0 && <li>{unsupported} unsupported</li>}
+              {failed > 0 && <li>{failed} failed</li>}
+              {skipped > 0 && <li>{skipped} skipped</li>}
+              {cancelled > 0 && <li>{cancelled} cancelled</li>}
+              {unclassified > 0 && <li>{unclassified} unclassified</li>}
+              {withCaveats > 0 && <li>{withCaveats} with analysis caveats</li>}
+            </ul>
+          )}
+        {usageDetails}
+        <button
+          type="button"
+          autoFocus
+          onClick={() => chargesDialog.current?.close()}
+        >
+          Close
+        </button>
+      </dialog>
       {(openedReview || organizationIntent) && generation && (
         <div
           hidden={!review}
@@ -1118,10 +1086,14 @@ export function FileAnalysisPanel({
             progress={progress}
             intent={organizationIntent}
             onExecute={onExecute}
+            footerHost={footerHost}
+            motionEnabled={motionEnabled}
+            onRescanPlan={onRescanPlan}
+            onHistoryChange={onHistoryChange}
+            failedApply={failedApply}
             scope={{ scopeId: scope, listingGeneration: generation }}
             originalImages={imageMode === "original"}
             visible={review}
-            onBack={() => onReview(false)}
             folder={folder}
             busy={deviceBusy}
             onPreview={onPreview}
@@ -1141,20 +1113,6 @@ export function FileAnalysisPanel({
           data-flip-id="analysis-review"
           className="stage-overview"
         >
-          {discovering && (
-            <div className="stage-count">
-              <strong>{files.length.toLocaleString()}</strong>{" "}
-              {files.length === 1 ? "file" : "files"} discovered
-              {knownSizes.length > 0 && (
-                <small>
-                  {fileSize(aggregate)}
-                  {knownSizes.length === files.length
-                    ? " total"
-                    : " of known file sizes"}
-                </small>
-              )}
-            </div>
-          )}
           {discovering ? (
             <DistributionBreakdown
               label="File types"
@@ -1162,31 +1120,49 @@ export function FileAnalysisPanel({
               compact
               active={filter}
               motion={motionEnabled && !review}
-              onFilter={(value) => {
+              onFilter={(name) => {
+                setFilter(name);
                 setPage(0);
-                setFilter(value);
               }}
             />
           ) : (
-            batch.length > 0 &&
+            visibleAnalysisIds.length > 0 &&
             !review && (
               <AnalyzeSummary
-                groups={ranked}
+                groups={rankCategories(classifications)}
                 active={filter}
-                filter={(value) => {
+                filter={(name) => {
+                  setFilter(name);
                   setPage(0);
-                  setFilter(value);
                 }}
                 motion={motionEnabled}
-                phase={phase}
+                phase={
+                  stage
+                    ? "running"
+                    : !total
+                      ? "unsupported"
+                      : success === total
+                        ? restored === success
+                          ? "restored"
+                          : "complete"
+                        : success
+                          ? "partial"
+                          : cancelled
+                            ? "cancelled"
+                            : "failed"
+                }
                 settled={settled}
                 total={total}
                 success={success}
-                outcomes={`${restored} restored · ${success - restored} newly analyzed · ${unsupported} unsupported · ${Math.max(0, total - success)} unresolved`}
               />
             )
           )}
         </div>
+        {budgetReached && (
+          <p className="workflow-notice" data-severity="warning" role="status">
+            {message}
+          </p>
+        )}
         <FilesystemBrowser
           title="Files"
           query={query}
@@ -1197,7 +1173,7 @@ export function FileAnalysisPanel({
           compact={{
             motion: motionEnabled,
             filtered: Boolean(filter),
-            sorted: sort !== "listing",
+            sorted: true,
             filter: (
               <select
                 aria-label={
@@ -1220,55 +1196,80 @@ export function FileAnalysisPanel({
               </select>
             ),
           }}
-          controls={
-            <select
-              aria-label="Sort files"
-              value={sort}
-              onChange={(event) => {
-                setSort(event.target.value);
-                setPage(0);
-              }}
-            >
-              <option value="listing">Listing order</option>
-              <option value="name">Name</option>
-              <option value="size">Size</option>
-            </select>
-          }
           footer={
-            ((discovering && Boolean(filter || query.trim())) ||
-              visibleFiles.length > rowPageSize) && (
-              <>
-                <span>{visibleFiles.length} items</span>
-                {visibleFiles.length > rowPageSize && (
-                  <div>
-                    <button disabled={!page} onClick={() => setPage(page - 1)}>
-                      Previous
-                    </button>{" "}
-                    <button
-                      disabled={(page + 1) * rowPageSize >= visibleFiles.length}
-                      onClick={() => setPage(page + 1)}
-                    >
-                      Next
-                    </button>
-                  </div>
-                )}
-              </>
+            !discovering &&
+            visibleFiles.length > pageSize && (
+              <Pagination
+                count={visibleFiles.length}
+                size={pageSize}
+                page={pageIndex}
+                onPage={setPage}
+              />
             )
           }
+          embedded={discovering}
         >
-          <details
-            open={!discovering || expanded}
-            onToggle={
-              discovering
-                ? (event) => setExpanded(event.currentTarget.open)
-                : undefined
-            }
-          >
-            <summary>{folder}</summary>
-            <ul className="browser-files">
-              {visibleFiles
-                .slice(page * rowPageSize, (page + 1) * rowPageSize)
-                .map((file) => {
+          {discovering ? (
+            visibleFiles.length ? (
+              <FolderExplorer
+                root={root}
+                searching={Boolean(searchTerm || filter)}
+                selection={{
+                  selected,
+                  descendants,
+                  disabled:
+                    Boolean(stage) || deviceBusy || Boolean(continuation),
+                  update: updateSelection,
+                }}
+                inspected={inspected}
+                onInspect={(id) =>
+                  setInspected(inspected === id ? undefined : id)
+                }
+                compareFolders={(a, b) =>
+                  a.name.localeCompare(b.name) *
+                  (activeSort === "name" ? direction : 1)
+                }
+                header={
+                  <div className="explorer-header">
+                    <input
+                      type="checkbox"
+                      aria-label="Select matching files"
+                      checked={allMatchingSelected}
+                      ref={(box) => {
+                        if (box)
+                          box.indeterminate =
+                            matchingIds.some((id) => selected.has(id)) &&
+                            !allMatchingSelected;
+                      }}
+                      disabled={
+                        Boolean(stage) || deviceBusy || Boolean(continuation)
+                      }
+                      onChange={(event) =>
+                        updateSelection(
+                          matchingIds,
+                          event.currentTarget.checked,
+                        )
+                      }
+                    />
+                    {sortHeader("name", "Name")}
+                    <span>{sortHeader("size", "Size")}</span>
+                  </div>
+                }
+              />
+            ) : (
+              <p className="collection-empty">No matching files</p>
+            )
+          ) : (
+            <div>
+              {!discovering && (
+                <div className="collection-header analysis-column-header">
+                  {sortHeader("status", "Status")}
+                  {sortHeader("name", "Name")}
+                  {sortHeader("summary", "Summary")}
+                </div>
+              )}
+              <ul className="browser-files">
+                {currentFiles.map((file) => {
                   const id = file.fileId;
                   const outcome = progress[id];
                   const result =
@@ -1302,81 +1303,41 @@ export function FileAnalysisPanel({
                                   : "Eligibility checked at preparation";
                   return (
                     <li key={id} className="browser-row">
-                      {discovering && (
-                        <input
-                          aria-label={`Select ${file.displayName}`}
-                          data-selection-id={id}
-                          type="checkbox"
-                          checked={selected.has(id)}
-                          disabled={Boolean(stage) || deviceBusy}
-                          onChange={() => toggle(id)}
-                        />
-                      )}
-                      {discovering ? (
+                      {
                         <>
-                          <button
-                            className="browser-file"
-                            aria-pressed={inspected === id}
-                            onClick={() =>
-                              setInspected(inspected === id ? undefined : id)
-                            }
-                          >
-                            <FileTypeIcon tone={typeOf(file.extension).tone} />
-                            <span>{file.displayName}</span>
-                          </button>
-                          {file.sizeBytes !== undefined && (
-                            <span>{fileSize(file.sizeBytes)}</span>
-                          )}
-                          <small>
-                            {entry?.status === "excluded" ? "Excluded" : ""}
-                          </small>
-                        </>
-                      ) : (
-                        <>
-                          <AnalyzeStatus
-                            status={
-                              result
-                                ? "successful"
-                                : error?.code === "cancelled" ||
-                                    outcome?.state === "cancelled"
-                                  ? "cancelled"
-                                  : error
-                                    ? "failed"
-                                    : outcome?.state === "skipped"
-                                      ? "skipped"
-                                      : outcome?.state === "analyzing"
-                                        ? "processing"
-                                        : "queued"
-                            }
-                            motion={motionEnabled && !review}
-                          />
-                          <span
-                            className="analysis-format"
-                            data-tone={typeOf(file.extension).tone}
-                          >
-                            {preview?.fileId === id ? (
-                              <img
-                                src={preview.url}
-                                alt=""
-                                onLoad={onPreviewLoad}
-                                onError={onPreviewError}
-                              />
-                            ) : (
-                              <FileTypeIcon
-                                tone={typeOf(file.extension).tone}
-                              />
-                            )}
-                          </span>
-                          <div className="analysis-file-copy">
-                            <button
-                              className="analysis-filename"
-                              aria-expanded={inspected === id}
-                              onClick={() =>
-                                setInspected(inspected === id ? undefined : id)
-                              }
+                          <div className="analysis-file-identity">
+                            <span
+                              className="analysis-format"
+                              data-tone={typeOf(file.extension).tone}
                             >
-                              {file.displayName}
-                            </button>
+                              {preview?.fileId === id ? (
+                                <img
+                                  src={preview.url}
+                                  alt=""
+                                  onLoad={onPreviewLoad}
+                                  onError={onPreviewError}
+                                />
+                              ) : (
+                                <FileTypeIcon
+                                  tone={typeOf(file.extension).tone}
+                                />
+                              )}
+                            </span>
+                            <div className="analysis-file-copy">
+                              <button
+                                className="analysis-filename"
+                                aria-expanded={inspected === id}
+                                onClick={() =>
+                                  setInspected(
+                                    inspected === id ? undefined : id,
+                                  )
+                                }
+                              >
+                                {file.displayName}
+                              </button>
+                            </div>
+                          </div>
+                          <div className="analysis-file-summary">
                             {result && (
                               <AnalyzeExcerpt
                                 summary={result.summary}
@@ -1389,8 +1350,27 @@ export function FileAnalysisPanel({
                               />
                             )}
                           </div>
+                          <AnalyzeStatus
+                            status={
+                              result
+                                ? "successful"
+                                : error?.code === "cancelled" ||
+                                    outcome?.state === "cancelled"
+                                  ? "cancelled"
+                                  : error
+                                    ? "failed"
+                                    : outcome?.state === "skipped" ||
+                                        outcome?.state === "excluded" ||
+                                        entry?.status === "excluded"
+                                      ? "skipped"
+                                      : outcome?.state === "analyzing"
+                                        ? "processing"
+                                        : "queued"
+                            }
+                            motion={motionEnabled && !review}
+                          />
                         </>
-                      )}
+                      }
                       {inspected === id && (
                         <div className="browser-inspection">
                           {!discovering && result && <p>{result.summary}</p>}
@@ -1433,11 +1413,11 @@ export function FileAnalysisPanel({
                     </li>
                   );
                 })}
-            </ul>
-            {!visibleFiles.length && <p>No matching files.</p>}
-          </details>
+              </ul>
+              {!visibleFiles.length && <p>No matching files.</p>}
+            </div>
+          )}
         </FilesystemBrowser>
-        {!review && (actionHost ? createPortal(actions, actionHost) : actions)}
         {entries.some((entry) => entry.fileId === inspected) && (
           <details className="analysis-details">
             <summary>File details and submission coverage</summary>
@@ -1630,6 +1610,77 @@ export function FileAnalysisPanel({
             </ul>
           </details>
         )}
+        <div className="collection-auxiliary">
+          {discovering && !stage && (
+            <div className="selection-actions">
+              <span>
+                {selected.size.toLocaleString()} selected
+                {visibleFiles.length !== files.length &&
+                  (() => {
+                    const hidden =
+                      selected.size -
+                      visibleFiles.filter(({ fileId }) => selected.has(fileId))
+                        .length;
+                    return hidden > 0
+                      ? ` · ${hidden.toLocaleString()} outside this filter`
+                      : "";
+                  })()}
+              </span>
+            </div>
+          )}
+          {!stage && retryRequiredIds.length > 0 && (
+            <details>
+              <summary>Choose previously sent files to retry</summary>
+              {retryRequiredIds
+                .slice(retryPage * 80, (retryPage + 1) * 80)
+                .map((id) => (
+                  <label key={id}>
+                    <input
+                      type="checkbox"
+                      checked={paidRetries.has(id)}
+                      onChange={(event) => {
+                        const checked = event.currentTarget.checked;
+                        setPaidRetries((previous) => {
+                          const next = new Set(previous);
+                          if (checked) next.add(id);
+                          else next.delete(id);
+                          return next;
+                        });
+                      }}
+                    />
+                    {files.find((file) => file.fileId === id)?.displayName}
+                  </label>
+                ))}
+              {retryRequiredIds.length > 80 && (
+                <nav aria-label="Paid retry pages">
+                  <button
+                    type="button"
+                    disabled={retryPage === 0}
+                    onClick={() => setRetryPage(retryPage - 1)}
+                  >
+                    Previous
+                  </button>
+                  <span>Page {retryPage + 1}</span>
+                  <button
+                    type="button"
+                    disabled={(retryPage + 1) * 80 >= retryRequiredIds.length}
+                    onClick={() => setRetryPage(retryPage + 1)}
+                  >
+                    Next
+                  </button>
+                </nav>
+              )}
+              <button
+                type="button"
+                disabled={!paidRetries.size || deviceBusy}
+                onClick={() => void startAnalysis([...paidRetries])}
+              >
+                Review paid retries
+              </button>
+            </details>
+          )}
+        </div>
+        {!review && footerHost && createPortal(actions, footerHost)}
       </div>
     </section>
   );

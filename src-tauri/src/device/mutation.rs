@@ -15,7 +15,6 @@ pub(crate) struct Lease {
     id: Uuid,
     root: Arc<Root>,
     pub workspace: String,
-    pub label: String,
 }
 
 pub(crate) struct Observation {
@@ -55,7 +54,6 @@ impl DeviceState {
             id,
             root: grant.root.clone(),
             workspace: grant.workspace.clone().ok_or(DeviceError::Unavailable)?,
-            label: grant.scope.label.clone(),
         };
         state.mutation = Some(id);
         Ok(lease)
@@ -72,6 +70,37 @@ impl Drop for Lease {
 }
 
 impl Lease {
+    pub(crate) fn catalog_sources(&self) -> Result<Vec<super::CatalogResource>, DeviceError> {
+        let state = self.state.0.lock().unwrap();
+        let grant = state
+            .active
+            .as_ref()
+            .filter(|grant| {
+                state.mutation == Some(self.id)
+                    && grant.scope.scope_id == self.scope
+                    && grant
+                        .listing
+                        .as_ref()
+                        .is_some_and(|(id, _)| *id == self.generation)
+            })
+            .ok_or(DeviceError::ScopeInactive)?;
+        Ok(grant
+            .resources
+            .values()
+            .map(|resource| {
+                let (object, stamp) = catalog_keys(resource.identity);
+                super::CatalogResource {
+                    workspace: self.workspace.clone(),
+                    object,
+                    stamp,
+                    root: self.root.clone(),
+                    resource: resource.clone(),
+                    cancelled: grant.catalog_cancelled.clone(),
+                }
+            })
+            .collect())
+    }
+
     pub(crate) fn live(&self) -> bool {
         let state = self.state.0.lock().unwrap();
         state.mutation == Some(self.id)

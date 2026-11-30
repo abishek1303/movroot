@@ -602,6 +602,7 @@ impl DeviceState {
                 start,
             )?;
             match mode {
+                #[cfg(test)]
                 ReadMode::Content => Ok(bytes),
                 ReadMode::ImagePreview => {
                     preview::thumbnail(&bytes, &work.operation.cancelled, start)
@@ -919,6 +920,7 @@ mod execution_tests {
     }
 
     fn execution_fixture(nested: bool, interrupt_undo: bool, interrupt_folder: bool) {
+        let fresh = !nested && !interrupt_undo && !interrupt_folder;
         struct Fixture(std::path::PathBuf);
         impl Drop for Fixture {
             fn drop(&mut self) {
@@ -966,9 +968,11 @@ mod execution_tests {
             scope_id: scope.scope_id,
             listing_generation: scan(1),
         };
-        let lease = device
-            .mutation_lease(binding.scope_id, binding.listing_generation)
-            .unwrap();
+        let lease = Arc::new(
+            device
+                .mutation_lease(binding.scope_id, binding.listing_generation)
+                .unwrap(),
+        );
         lease.supported().unwrap();
         if nested {
             assert_eq!(
@@ -1038,14 +1042,23 @@ mod execution_tests {
             db.execute("INSERT INTO organization_runs(id,workspace_id,scan_id,process_id,state,budget_nanos,manifest_json,started_at,finished_at)
              VALUES ('proposal',?1,?2,'fixture','completed',1,'{}',1,1)",params![workspace_id,scan_id])?;
             db.execute("INSERT INTO organization_plans(id,run_id,completeness,created_at) VALUES (?1,'proposal','complete',1)",[plan_id.to_string()])?;
+            if !fresh {
             db.execute("INSERT INTO organization_validations VALUES (?1,?2,0,1,1,?3,'clear',?4)",
              params![validation.to_string(),plan_id.to_string(),digest.as_slice(),payload.to_string()])?;
             db.execute("UPDATE organization_plans SET approved_at=1,approval_sha256=?2,approval_json=?3,validation_id=?4 WHERE id=?1",
              params![plan_id.to_string(),digest.as_slice(),payload.to_string(),validation.to_string()])?;
+            }
             db.execute("INSERT INTO organization_members(run_id,ordinal,alias,file_id,file_version_id,display_name,disposition)
              VALUES ('proposal',0,'f',?1,?2,'first.txt','eligible')", params![file_copy,version])?;
+            if fresh {
+                db.execute("UPDATE organization_members SET analysis_result_id=?1,result_id_at_capture=?1,source_sha256=?2 WHERE run_id='proposal'",
+                    params![semantic_receipt.to_string(),observed.digest.as_slice()])?;
+            }
             db.execute("INSERT INTO organization_items(plan_id,run_id,member_ordinal,disposition,decision)
              VALUES (?1,'proposal',0,'place','accepted')",[plan_id.to_string()])?;
+            if fresh {
+                db.execute("UPDATE organization_items SET edited_stem='second', use_stem=1 WHERE plan_id=?1",[plan_id.to_string()])?;
+            }
             Ok(())
         })).unwrap();
 
@@ -1094,7 +1107,7 @@ mod execution_tests {
         }
 
         let apply = Uuid::new_v4();
-        let execute = |lease: &mutation::Lease, run, binding, action, interrupt: bool| {
+        let execute = |lease: &Arc<mutation::Lease>, run, binding, action, interrupt: bool| {
             tauri::async_runtime::block_on(async {
                 let request = Request {
                     binding,
@@ -1158,6 +1171,51 @@ mod execution_tests {
                     .unwrap();
             })
         };
+        if fresh {
+            let request = Request {
+                binding,
+                request_id: Uuid::new_v4(),
+                action: Action::Apply {
+                    plan_id,
+                    edit_revision: 0,
+                },
+            };
+            std::fs::write(workspace.join(target), b"existing target").unwrap();
+            let (result, issues) = tauri::async_runtime::block_on(
+                crate::commands::execution::finalize_fixture(&store, &lease, request),
+            );
+            assert_eq!(result, Err("validationFailed"));
+            assert_eq!(issues[0].file, file);
+            assert_eq!(issues[0].reason, "destinationConflict");
+            assert!(workspace.join("first.txt").exists());
+            assert_eq!(
+                std::fs::read(workspace.join(target)).unwrap(),
+                b"existing target"
+            );
+            let saved = tauri::async_runtime::block_on(
+                store.read_organization(lease.workspace.clone(), Some(plan_id)),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(saved["approved"], false);
+            std::fs::remove_file(workspace.join(target)).unwrap();
+            assert!(device.mutation_read_lease().is_err());
+            assert_eq!(
+                tauri::async_runtime::block_on(crate::commands::execution::finalize_fixture(
+                    &store,
+                    &lease,
+                    Request {
+                        action: Action::Apply {
+                            plan_id,
+                            edit_revision: 1
+                        },
+                        ..request
+                    }
+                ))
+                .0,
+                Err("approvalChanged")
+            );
+        }
         execute(
             &lease,
             apply,
@@ -1255,9 +1313,11 @@ mod execution_tests {
             .catalog_resource(&binding.scope_id.to_string(), listed[0])
             .unwrap();
         assert_eq!(resource.digest().unwrap(), candidate.digest);
-        let lease = device
-            .mutation_lease(binding.scope_id, binding.listing_generation)
-            .unwrap();
+        let lease = Arc::new(
+            device
+                .mutation_lease(binding.scope_id, binding.listing_generation)
+                .unwrap(),
+        );
         if nested {
             assert_eq!(resource.relative_parents(), ["Projects", "Reports"]);
             let outside = fixture.0.join("unrelated");

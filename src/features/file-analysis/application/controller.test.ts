@@ -25,7 +25,6 @@ test("a verified cached selection completes without credentials, preparation, co
   });
   const port: AnalysisRunPort = {
     start: vi.fn(),
-    approve: vi.fn(),
     updates: vi.fn(),
     validate: vi.fn(),
     cancel: vi.fn(),
@@ -75,7 +74,6 @@ test("a verified cached selection completes without credentials, preparation, co
   );
 
   expect(port.start).not.toHaveBeenCalled();
-  expect(port.approve).not.toHaveBeenCalled();
   expect(port.updates).not.toHaveBeenCalled();
 });
 
@@ -116,20 +114,8 @@ test("Analyze submits a staged verdict before observing durable success", async 
     };
     const scheduler: AnalysisRunPort = {
       start: vi.fn(async () => binding),
-      approve: vi.fn(),
       updates: vi
         .fn<AnalysisRunPort["updates"]>()
-        .mockResolvedValueOnce({
-          binding,
-          phase: "awaitingConsent",
-          reason: null,
-          cursor: 0,
-          highWater: 0,
-          counts: {},
-          finalSequence: null,
-          rows: [],
-          candidates: [],
-        })
         .mockResolvedValueOnce({
           binding,
           phase: "running",
@@ -183,7 +169,6 @@ test("Analyze submits a staged verdict before observing durable success", async 
     );
     await vi.runAllTimersAsync();
     await running;
-    expect(scheduler.approve).toHaveBeenCalledExactlyOnceWith(binding);
     expect(scheduler.validate).toHaveBeenCalledExactlyOnceWith(binding, [
       { receipt, accepted: true },
     ]);

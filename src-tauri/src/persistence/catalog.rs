@@ -503,6 +503,22 @@ mod history_tests {
                 serde_json::to_value(store.history(HistoryQuery::Workspaces, None).await.unwrap())
                     .unwrap();
             assert_eq!(page["rows"][0]["files"], 1);
+            let matching = serde_json::to_value(
+                store
+                    .search_history(HistoryQuery::Workspaces, None, "FIXTURE".into())
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(matching["rows"][0]["name"], "Fixture");
+            let literal = serde_json::to_value(
+                store
+                    .search_history(HistoryQuery::Workspaces, None, "%".into())
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(literal["rows"], serde_json::json!([]));
 
             for index in 0..26 {
                 let name = format!("observation-{index}.txt");

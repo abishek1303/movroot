@@ -1,9 +1,11 @@
+import { ArrowLeft, Pencil } from "lucide-react";
+import type { ImageMode } from "../../file-analysis/application/contracts";
 import type { useExecution } from "../../organization/ui/useExecution";
 import type { ExecutionAction } from "../../organization/application/execution";
+import { fileSize } from "../../file-analysis/ui/FilesystemBrowser";
 import { ExecutionStatus } from "../../organization/ui/ExecutionStatus";
 import type { OrganizationIntent } from "../../history/application/history";
 import type { OrganizationPort } from "../../organization/application/organization";
-import { DiscoverPopover } from "./DiscoverPopover";
 import { gsap, useGSAP } from "../../../components/motion/engine";
 import type { FileAnalysis } from "../../file-analysis/application/run";
 import { FileAnalysisPanel } from "../../file-analysis/ui/FileAnalysisPanel";
@@ -18,29 +20,35 @@ import type { DeviceScope, Discovery, FileId } from "../application/contracts";
 import type { DeviceAdapter } from "../application/device";
 
 export function DiscoveryScreen({
-  actionHost,
   device,
   analysis,
+  configuredImageMode,
+  budget,
   organization,
   motionEnabled,
   onConfigure,
   onBackToHistory,
+  onHistoryChange,
   pickerRef,
   filesystem,
 }: {
-  actionHost: HTMLDivElement | null;
   device: DeviceAdapter;
   analysis: FileAnalysis;
+  configuredImageMode: ImageMode;
+  budget: number;
   organization: OrganizationPort;
   motionEnabled: boolean;
   onConfigure: () => void;
   onBackToHistory: () => void;
+  onHistoryChange: () => void;
   filesystem?: ReturnType<typeof useExecution>;
   pickerRef?: Ref<{
     open(parentRunId?: string, organization?: OrganizationIntent): void;
   }>;
 }) {
+  const [footerHost, setFooterHost] = useState<HTMLElement | null>(null);
   const [scope, setScope] = useState<DeviceScope>();
+  const [outcome, setOutcome] = useState(false);
   const [review, setReview] = useState(false);
   const [analysisBusy, setAnalysisBusy] = useState(false);
   const [selecting, setSelecting] = useState(false);
@@ -49,7 +57,6 @@ export function DiscoveryScreen({
   const [resetController, setResetController] = useState(
     () => new AbortController(),
   );
-  const resetDialog = useRef<HTMLDialogElement>(null);
   const resetButton = useRef<HTMLButtonElement>(null);
   const chooseButton = useRef<HTMLButtonElement>(null);
   const restoreChooseFocus = useRef(false);
@@ -99,7 +106,6 @@ export function DiscoveryScreen({
     const result = await device.readFile(
       scope.scopeId,
       fileId,
-      "imagePreview",
       8 * 1024 * 1024,
       controller.signal,
     );
@@ -124,7 +130,7 @@ export function DiscoveryScreen({
     }
   }
 
-  async function discover(target = scope) {
+  async function discover(target = scope, preserveReview = false) {
     if (!target || scan.current || analysisBusy) return;
     const request = ++revision.current;
     const controller = new AbortController();
@@ -152,10 +158,12 @@ export function DiscoveryScreen({
         "Discovery failed. Any displayed files are from the previous scan.",
       );
     } else {
-      setReview(false);
+      if (!preserveReview) setReview(false);
       setListing(result.value);
-      setListingVersion((value) => value + 1);
-      setDiscoveredCount(result.value.files.length);
+      if (!preserveReview) {
+        setListingVersion((value) => value + 1);
+        setDiscoveredCount(result.value.files.length);
+      }
       setStatus(
         result.value.persistence === "unavailable"
           ? "Local persistence is unavailable."
@@ -165,6 +173,7 @@ export function DiscoveryScreen({
               ? "Some items could not be listed."
               : "Only part of this folder could be scanned.",
       );
+      if (result.value.workspaceId) onHistoryChange();
       return result.value;
     }
   }
@@ -185,9 +194,24 @@ export function DiscoveryScreen({
       action,
     );
     if (changed && selectionRevision === revision.current) {
-      await discover(scope);
-      setReview(true);
+      setOutcome(true);
     }
+  }
+
+  async function rescanPlan(plan: string, editRevision: number) {
+    if (!scope || !organization || filesystem?.busy) return;
+    const next = await discover(scope, true);
+    if (!next?.generation) throw new Error("scopeInactive");
+    await organization.repair(
+      { scopeId: scope.scopeId, listingGeneration: next.generation },
+      plan,
+      editRevision,
+      [],
+    );
+    return organization.read(
+      { scopeId: scope.scopeId, listingGeneration: next.generation },
+      plan,
+    );
   }
 
   async function reconcile() {
@@ -228,6 +252,25 @@ export function DiscoveryScreen({
       );
       return;
     }
+    if (
+      intent?.undoRun &&
+      intent.workspaceId &&
+      scope &&
+      listing?.workspaceId === intent.workspaceId &&
+      filesystem
+    ) {
+      const current = outcome ? await discover(scope, true) : listing;
+      if (!current?.generation) return;
+      const reversed = await filesystem.start(
+        { scopeId: scope.scopeId, listingGeneration: current.generation },
+        {
+          kind: "undo",
+          applyRunId: intent.undoRun,
+        },
+      );
+      setOutcome(reversed);
+      return;
+    }
     const request = ++revision.current;
     setSelecting(true);
     setStatus("");
@@ -237,6 +280,7 @@ export function DiscoveryScreen({
     if (!result.ok) {
       setStatus("Could not authorize the selected folder.");
     } else if (result.value.status === "selected") {
+      setOutcome(false);
       discardPreview();
       setListing(undefined);
       setReview(false);
@@ -255,6 +299,17 @@ export function DiscoveryScreen({
         return;
       }
       setPendingHistory(undefined);
+      if (intent?.undoRun && filesystem && opened.generation) {
+        const reversed = await filesystem.start(
+          {
+            scopeId: result.value.scope.scopeId,
+            listingGeneration: opened.generation,
+          },
+          { kind: "undo", applyRunId: intent.undoRun },
+        );
+        setOutcome(reversed);
+        return;
+      }
       setOrganizationIntent(intent);
       if (intent) setReview(true);
     } else {
@@ -284,6 +339,7 @@ export function DiscoveryScreen({
         previewUrl.current = undefined;
         setPreview(undefined);
         setListing(undefined);
+        setOutcome(false);
         setScope(undefined);
         setDiscoveredCount(undefined);
         setReview(false);
@@ -335,128 +391,37 @@ export function DiscoveryScreen({
   }, [scope]);
   return (
     <section className="organize" aria-label="Organize" ref={organize}>
-      <ol className="stepper" aria-label="Organize progress">
-        {["Discover", "Analyze", "Organize"].map((label, index) => (
-          <li
-            key={label}
-            aria-current={index === step ? "step" : undefined}
-            data-complete={index < step}
-          >
-            <span aria-hidden="true">{index < step ? "✓" : index + 1}</span>
-            {label}
-          </li>
-        ))}
-      </ol>
-      {!scope ? (
-        <div className="folder-start">
-          <button
-            ref={chooseButton}
-            className="choose-folder primary"
-            type="button"
-            disabled={selecting}
-            onClick={() => void selectFolder()}
-          >
-            <svg aria-hidden="true" viewBox="0 0 24 24">
-              <path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
-            </svg>
-            {selecting ? "Choosing folder…" : "Choose folder"}
-          </button>
-          {status && <p role="status">{status}</p>}
-        </div>
-      ) : (
-        <div className="organize-body">
-          <div
-            className={`folder-toolbar folder-context${step === 0 ? " discover-folder-context" : ""}`}
-          >
-            <strong>
+      <div className="workflow-content" data-folder-selected={Boolean(scope)}>
+        <ol className="stepper" aria-label="Organize progress">
+          {["Discover", "Analyze", "Organize"].map((label, index) => (
+            <li
+              key={label}
+              aria-current={index === step ? "step" : undefined}
+              data-complete={index < step}
+            >
+              <span aria-hidden="true">{index < step ? "✓" : index + 1}</span>
+              {label}
+            </li>
+          ))}
+        </ol>
+        {!scope ? (
+          <div className="folder-start">
+            <button
+              ref={chooseButton}
+              className="choose-folder primary"
+              type="button"
+              disabled={selecting}
+              onClick={() => void selectFolder()}
+            >
               <svg aria-hidden="true" viewBox="0 0 24 24">
                 <path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
               </svg>
-              {scope.label}
-            </strong>
-            {step === 0 ? (
-              <DiscoverPopover
-                label="Folder actions"
-                motion={motionEnabled}
-                triggerRef={resetButton}
-                disabled={reset || selecting}
-                icon={
-                  <svg aria-hidden="true" viewBox="0 0 24 24">
-                    <path d="M5 12h.01m7 0h.01m7 0h.01" strokeWidth="3" />
-                  </svg>
-                }
-              >
-                <div className="folder-command-list">
-                  <button
-                    data-dismiss-popover
-                    disabled={busy}
-                    onClick={() => {
-                      void selectFolder();
-                    }}
-                  >
-                    <svg aria-hidden="true" viewBox="0 0 24 24">
-                      <path d="M3 6h7l2 2h9v12H3Z" />
-                    </svg>
-                    Change folder
-                  </button>
-                  <button
-                    data-dismiss-popover
-                    disabled={busy}
-                    onClick={() => {
-                      void discover();
-                    }}
-                  >
-                    <svg aria-hidden="true" viewBox="0 0 24 24">
-                      <path d="M20 11a8 8 0 1 0-2 6m2-12v6h-6" />
-                    </svg>
-                    Refresh
-                  </button>
-                  <button
-                    data-dismiss-popover
-                    onClick={() => {
-                      if (
-                        analysisBusy ||
-                        scanning ||
-                        previewing ||
-                        listing?.files.length
-                      )
-                        resetDialog.current?.showModal();
-                      else beginReset();
-                    }}
-                  >
-                    <svg aria-hidden="true" viewBox="0 0 24 24">
-                      <path d="M4 11a8 8 0 1 1 2 6M4 5v6h6" />
-                    </svg>
-                    Start over
-                  </button>
-                </div>
-              </DiscoverPopover>
-            ) : (
-              <>
-                <button
-                  className="subtle"
-                  ref={resetButton}
-                  disabled={reset}
-                  onClick={() => {
-                    if (
-                      analysisBusy ||
-                      scanning ||
-                      previewing ||
-                      listing?.files.length
-                    )
-                      resetDialog.current?.showModal();
-                    else beginReset();
-                  }}
-                >
-                  Start over
-                </button>
-                {!busy && !listing?.files.length && (
-                  <button className="subtle" onClick={() => void discover()}>
-                    Scan again
-                  </button>
-                )}
-              </>
-            )}
+              {selecting ? "Choosing folder…" : "Choose folder"}
+            </button>
+            {status && <p role="status">{status}</p>}
+          </div>
+        ) : (
+          <div className="organize-body">
             {(scanning || previewing) && !reset && (
               <button
                 className="subtle"
@@ -467,120 +432,199 @@ export function DiscoveryScreen({
                 Cancel {previewing ? "preview" : "scan"}
               </button>
             )}
-          </div>
-          <dialog
-            ref={resetDialog}
-            className="reset-dialog"
-            aria-labelledby="reset-title"
-          >
-            <h2 id="reset-title">Start over?</h2>
-            <p>
-              {analysisBusy || scanning || previewing
-                ? "Current work will be cancelled and this folder cleared."
-                : "This clears the selected folder and its draft results."}
-            </p>
-            <div className="folder-toolbar">
-              <button autoFocus onClick={() => resetDialog.current?.close()}>
-                Keep working
-              </button>
-              <button
-                className="primary"
-                onClick={() => {
-                  resetDialog.current?.close();
-                  beginReset();
-                }}
-              >
-                Start over
-              </button>
-            </div>
-          </dialog>
-          {(status || reset) && (
-            <p className="folder-status" role="status">
-              {reset ? "Starting over…" : status}
-            </p>
-          )}
-          {!scanning && listing?.files.length === 0 && (
-            <p>No files discovered.</p>
-          )}
-          {filesystem &&
-            organizationIntent?.inspectRun &&
-            listing?.generation && (
-              <button
-                type="button"
-                disabled={filesystem.busy || scanning}
-                onClick={() => void reconcile()}
-              >
-                {organizationIntent.closeStep === undefined
-                  ? "Check current state"
-                  : "Leave unresolved change as is"}
-              </button>
+            {(status || reset) && (
+              <p className="folder-status" role="status">
+                {reset ? "Starting over…" : status}
+              </p>
             )}
-          {pendingHistory && (
-            <div>
-              <button
-                type="button"
-                disabled={selecting || scanning}
-                onClick={() => void selectFolder(undefined, pendingHistory)}
-              >
-                Choose original workspace
-              </button>
-              <button type="button" onClick={onBackToHistory}>
-                Back to History
-              </button>
-            </div>
-          )}
-          {filesystem && (
-            <ExecutionStatus
-              status={filesystem.status}
-              error={filesystem.error}
-              cancel={() => void filesystem.cancel()}
-            />
-          )}
-          {scope &&
-            listing &&
-            (listing.files.length > 0 || organizationIntent?.undoRun) && (
-              <FileAnalysisPanel
-                key={listingVersion}
-                actionHost={actionHost}
-                analysis={analysis}
-                organization={organization}
-                organizationIntent={organizationIntent}
-                onExecute={filesystem ? execute : undefined}
-                onConfigure={onConfigure}
-                scope={scope.scopeId}
-                files={listing.files}
-                generation={listing.generation}
-                parentRunId={parentRunId}
-                deviceBusy={
-                  selecting ||
-                  reset ||
-                  scanning ||
-                  previewing ||
-                  !!filesystem?.busy
+            {!scanning && listing?.files.length === 0 && (
+              <p>No files discovered.</p>
+            )}
+            {filesystem &&
+              organizationIntent?.inspectRun &&
+              listing?.generation && (
+                <button
+                  type="button"
+                  disabled={filesystem.busy || scanning}
+                  onClick={() => void reconcile()}
+                >
+                  {organizationIntent.closeStep === undefined
+                    ? "Check current state"
+                    : "Leave unresolved change as is"}
+                </button>
+              )}
+            {pendingHistory && (
+              <div>
+                <button
+                  type="button"
+                  disabled={selecting || scanning}
+                  onClick={() => void selectFolder(undefined, pendingHistory)}
+                >
+                  Choose original workspace
+                </button>
+                <button type="button" onClick={onBackToHistory}>
+                  Back to History
+                </button>
+              </div>
+            )}
+            {outcome && (
+              <div className="folder-toolbar">
+                <button className="primary" onClick={() => void selectFolder()}>
+                  Choose another folder
+                </button>
+                <button onClick={onBackToHistory}>View in History</button>
+              </div>
+            )}
+            {filesystem && (
+              <ExecutionStatus
+                status={
+                  filesystem.scopeId === scope.scopeId
+                    ? filesystem.status
+                    : undefined
                 }
-                review={review}
-                onReview={setReview}
-                onBusy={setAnalysisBusy}
-                resetSignal={resetController.signal}
-                motionEnabled={motionEnabled}
-                onAnalysisStarted={() => setDiscoveredCount(undefined)}
-                discovering={discoveredCount !== undefined}
-                onDiscover={() => setDiscoveredCount(listing.files.length)}
-                folder={scope.label}
-                onPreview={requestPreview}
-                preview={preview}
-                onPreviewLoad={() =>
-                  setStatus((current) =>
-                    current === "Loading generated preview…" ? "" : current,
-                  )
+                error={
+                  filesystem.scopeId === scope.scopeId
+                    ? filesystem.error
+                    : undefined
                 }
-                onPreviewError={() => {
-                  discardPreview();
-                  setStatus("Could not display the generated preview.");
-                }}
+                cancel={() => void filesystem.cancel()}
               />
             )}
-        </div>
+            {scope &&
+              listing &&
+              !outcome &&
+              (review ||
+                listing.files.length > 0 ||
+                organizationIntent?.undoRun) && (
+                <FileAnalysisPanel
+                  key={listingVersion}
+                  analysis={analysis}
+                  configuredImageMode={configuredImageMode}
+                  budget={budget}
+                  organization={organization}
+                  organizationIntent={organizationIntent}
+                  onExecute={filesystem ? execute : undefined}
+                  footerHost={footerHost}
+                  onRescanPlan={rescanPlan}
+                  failedApply={
+                    filesystem?.scopeId === scope.scopeId &&
+                    filesystem.requestedAction?.kind === "apply" &&
+                    filesystem.status?.phase === "blocked"
+                      ? {
+                          action: filesystem.requestedAction,
+                          issues: filesystem.status.issues,
+                        }
+                      : undefined
+                  }
+                  onConfigure={onConfigure}
+                  scope={scope.scopeId}
+                  files={listing.files}
+                  generation={listing.generation}
+                  parentRunId={parentRunId}
+                  deviceBusy={
+                    selecting ||
+                    reset ||
+                    scanning ||
+                    previewing ||
+                    !!filesystem?.busy
+                  }
+                  review={review}
+                  onReview={setReview}
+                  onBusy={(busy) => {
+                    setAnalysisBusy(busy);
+                    if (!busy) onHistoryChange();
+                  }}
+                  onHistoryChange={onHistoryChange}
+                  resetSignal={resetController.signal}
+                  motionEnabled={motionEnabled}
+                  onAnalysisStarted={() => setDiscoveredCount(undefined)}
+                  discovering={discoveredCount !== undefined}
+                  folder={scope.label}
+                  onPreview={requestPreview}
+                  preview={preview}
+                  onPreviewLoad={() =>
+                    setStatus((current) =>
+                      current === "Loading generated preview…" ? "" : current,
+                    )
+                  }
+                  onPreviewError={() => {
+                    discardPreview();
+                    setStatus("Could not display the generated preview.");
+                  }}
+                />
+              )}
+          </div>
+        )}
+      </div>
+      {scope && (
+        <footer className="workflow-footer" aria-label="Workflow actions">
+          <div className="workflow-navigation">
+            <button
+              type="button"
+              className="workflow-icon-button"
+              aria-label={
+                outcome
+                  ? "Back to History"
+                  : review
+                    ? "Back to Analyze"
+                    : step === 1
+                      ? "Back to Discover"
+                      : "Back to Choose folder"
+              }
+              title={
+                outcome
+                  ? "Back to History"
+                  : review
+                    ? "Back to Analyze"
+                    : step === 1
+                      ? "Back to Discover"
+                      : "Back to Choose folder"
+              }
+              ref={resetButton}
+              disabled={busy || filesystem?.busy}
+              onClick={() => {
+                if (outcome) onBackToHistory();
+                else if (review) setReview(false);
+                else if (step === 1)
+                  setDiscoveredCount(listing?.files.length ?? 0);
+                else beginReset();
+              }}
+            >
+              <ArrowLeft aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="workflow-folder"
+              aria-label={`Change folder, currently ${scope.label}`}
+              title={`Change folder · ${scope.label}`}
+              disabled={busy || filesystem?.busy}
+              onClick={() => void selectFolder()}
+            >
+              <span>{scope.label}</span>
+              <Pencil aria-hidden="true" />
+            </button>
+            {listing && (
+              <small className="workflow-folder-size">
+                {listing.files.length.toLocaleString()} files
+                {listing.files.length > 0 &&
+                listing.files.every((file) => file.sizeBytes !== undefined)
+                  ? ` · ${fileSize(listing.files.reduce((size, file) => size + (file.sizeBytes ?? 0), 0))}`
+                  : ""}
+              </small>
+            )}
+            {step === 0 && !outcome && (
+              <button
+                type="button"
+                className="workflow-refresh"
+                disabled={busy || filesystem?.busy}
+                onClick={() => void discover()}
+              >
+                Refresh
+              </button>
+            )}
+          </div>
+          <div className="workflow-action-host" ref={setFooterHost} />
+        </footer>
       )}
     </section>
   );

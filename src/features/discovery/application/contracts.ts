@@ -66,4 +66,3 @@ export const discoveryStartSchema = discoverySchema.extend({
 export type Discovery = z.infer<typeof discoverySchema>;
 
 export type FileId = z.infer<typeof fileIdSchema>;
-export type ReadMode = "content" | "imagePreview";

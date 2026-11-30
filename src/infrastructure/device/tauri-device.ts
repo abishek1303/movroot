@@ -98,7 +98,7 @@ export const tauriDevice: DeviceAdapter = {
     }
   },
 
-  async readFile(scopeId, fileId, mode, maxBytes, signal) {
+  async readFile(scopeId, fileId, maxBytes, signal) {
     if (signal.aborted) return { ok: false, error: "cancelled" };
     if (activeScope?.scopeId !== scopeId)
       return { ok: false, error: "scopeInactive" };
@@ -119,9 +119,9 @@ export const tauriDevice: DeviceAdapter = {
     signal.addEventListener("abort", cancel, { once: true });
     try {
       const bytes = await invoke("read_device_file", {
-        request: { ...operation, fileId, mode, maxBytes },
+        request: { ...operation, fileId, maxBytes },
       });
-      const limit = mode === "imagePreview" ? 2 * 1024 * 1024 : maxBytes;
+      const limit = 2 * 1024 * 1024;
       return !signal.aborted &&
         bytes instanceof ArrayBuffer &&
         bytes.byteLength <= limit

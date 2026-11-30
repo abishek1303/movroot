@@ -141,6 +141,7 @@ export interface HistoryRepository {
   read<Q extends HistoryQuery>(
     query: Q,
     before?: number,
+    search?: string,
   ): Promise<HistoryPage<Q["kind"]>>;
 }
 

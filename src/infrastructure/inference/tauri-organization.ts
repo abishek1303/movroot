@@ -96,6 +96,12 @@ export const tauriOrganization: OrganizationPort = {
       }),
     );
   },
+  async repair(scope, plan, revision, excluded) {
+    await invoke("repair_organization_plan", {
+      binding: await bound(scope),
+      repair: { plan, revision, excluded },
+    });
+  },
   async edit(scope, edit) {
     await invoke("edit_organization_plan", {
       binding: await bound(scope),
@@ -107,25 +113,6 @@ export const tauriOrganization: OrganizationPort = {
       binding: await bound(scope),
       plan,
       revision,
-    });
-  },
-  async check(scope, plan, revision, acknowledged) {
-    return z.uuid().parse(
-      await invoke("check_organization_plan", {
-        binding: await bound(scope),
-        plan,
-        revision,
-        acknowledged,
-      }),
-    );
-  },
-  async approve(scope, plan, revision, acknowledged, validation) {
-    await invoke("approve_organization_plan", {
-      binding: await bound(scope),
-      plan,
-      revision,
-      acknowledged,
-      validation,
     });
   },
 };
