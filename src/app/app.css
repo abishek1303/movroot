@@ -1564,8 +1564,7 @@ input[type="checkbox"] {
   border-inline-start: none;
 }
 .workflow-dock {
-  position: sticky;
-  bottom: 0;
+  position: relative;
   z-index: 3;
   margin-top: 0.65rem;
   background: var(--surface);

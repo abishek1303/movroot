@@ -17,12 +17,16 @@ import {
   rowPageSize,
 } from "./FilesystemBrowser";
 
+import { proposalResponseMessages } from "../../organization/application/organization";
+
 type File = Discovery["files"][number];
 type Leaf = { file: File; row?: PlanRow; name: string };
 type Branch = { id: string; name: string; folders: Branch[]; files: Leaf[] };
 
 const messages: Record<string, string> = {
-  analysisUnavailable: "Analyze files before generating a proposal.",
+  ...proposalResponseMessages,
+  analysisUnavailable:
+    "No compatible analysis is eligible. Refresh or analyze current files. Sensitive results are excluded.",
   credentialMissing: "Add a Meta API key in Settings.",
   resourceChanged:
     "Some source files changed. Refresh the listing and analyze them again.",
@@ -747,18 +751,20 @@ export function ReviewPreview({
               Apply approved changes
             </button>
           )}
-        {(intent?.undoRun || plan?.applyRun) && onExecute && (
-          <button
-            type="button"
-            disabled={busy || processing}
-            onClick={() => {
-              const run = intent?.undoRun ?? plan?.applyRun;
-              if (run) void onExecute({ kind: "undo", applyRunId: run });
-            }}
-          >
-            Undo changes
-          </button>
-        )}
+        {plan?.applyRun &&
+          (!intent?.undoRun || intent.undoRun === plan.applyRun) &&
+          onExecute && (
+            <button
+              type="button"
+              disabled={busy || processing}
+              onClick={() => {
+                const run = intent?.undoRun ?? plan?.applyRun;
+                if (run) void onExecute({ kind: "undo", applyRunId: run });
+              }}
+            >
+              Undo changes
+            </button>
+          )}
         <button onClick={onBack}>Back to Analyze</button>
       </div>
     </section>

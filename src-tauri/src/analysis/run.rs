@@ -42,10 +42,6 @@ pub(crate) struct Active {
 struct Data {
     phase: &'static str,
     reason: Option<&'static str>,
-    approval: Option<oneshot::Sender<bool>>,
-    reviewing: bool,
-    review_deadline: Option<Instant>,
-    message: String,
     progress: Progress,
     candidates: BTreeMap<Uuid, Pending>,
     finished_at: Option<Instant>,
@@ -116,10 +112,6 @@ impl Registry {
             data: Mutex::new(Data {
                 phase: "preflight",
                 reason: None,
-                approval: None,
-                reviewing: false,
-                review_deadline: None,
-                message: String::new(),
                 progress: Progress::default(),
                 candidates: BTreeMap::new(),
                 finished_at: None,
@@ -214,38 +206,7 @@ impl Active {
         data.phase = "terminal";
         data.reason = data.reason.or(reason);
         data.finished_at = Some(Instant::now());
-        data.approval = None;
         self.changed.notify_waiters();
-    }
-
-    pub fn begin_review(&self) -> Result<String, DeviceError> {
-        let mut data = self.data.lock().unwrap();
-        if data.phase != "awaitingConsent"
-            || data.reviewing
-            || self.cancelled.load(Ordering::Acquire)
-        {
-            return Err(DeviceError::PermissionDenied);
-        }
-        data.reviewing = true;
-        data.review_deadline = Some(Instant::now() + Duration::from_secs(120));
-        self.changed.notify_waiters();
-        Ok(data.message.clone())
-    }
-
-    pub fn approve(&self, accepted: bool) -> bool {
-        let mut data = self.data.lock().unwrap();
-        if !data.reviewing
-            || data
-                .review_deadline
-                .is_some_and(|deadline| deadline <= Instant::now())
-            || self.cancelled.load(Ordering::Acquire)
-        {
-            return false;
-        }
-        data.approval
-            .take()
-            .is_some_and(|sender| sender.send(accepted).is_ok())
-            && accepted
     }
 
     pub fn verdict(&self, receipt: Uuid, accepted: bool) -> bool {
@@ -387,7 +348,6 @@ pub(crate) async fn coordinate(
     window: WebviewWindow,
     active: Arc<Active>,
     store: Store,
-    label: String,
     sources: Vec<CatalogResource>,
     mode: ImageMode,
     budget: i64,
@@ -401,7 +361,7 @@ pub(crate) async fn coordinate(
         resolve_key: super::resolve_file_key,
     };
     run(
-        context, active, store, label, sources, mode, budget, parent, retry_ids,
+        context, active, store, sources, mode, budget, parent, retry_ids,
     )
     .await;
 }
@@ -410,7 +370,6 @@ async fn run(
     context: Context,
     active: Arc<Active>,
     store: Store,
-    label: String,
     sources: Vec<CatalogResource>,
     mode: ImageMode,
     budget: i64,
@@ -438,7 +397,7 @@ async fn run(
         }
     });
     let result = coordinate_inner(
-        &context, &active, &store, label, sources, mode, budget, parent, retry_ids,
+        &context, &active, &store, sources, mode, budget, parent, retry_ids,
     )
     .await;
     watchdog.abort();
@@ -449,14 +408,12 @@ async fn coordinate_inner(
     context: &Context,
     active: &Arc<Active>,
     store: &Store,
-    label: String,
     sources: Vec<CatalogResource>,
     mode: ImageMode,
     budget: i64,
     parent: Option<Uuid>,
     retry_ids: std::collections::HashSet<Uuid>,
 ) -> Result<(), &'static str> {
-    let selected = sources.len();
     let mut items = Vec::new();
     let mut reused = Vec::new();
     let mut excluded = Vec::new();
@@ -465,9 +422,6 @@ async fn coordinate_inner(
         .enumerate()
         .map(|(ordinal, source)| (source.file_id(), ordinal))
         .collect();
-    let mut retries = 0;
-    let mut original_images = (0usize, 0u64);
-    let mut original_pdfs = (0usize, 0u64);
     let members = if let Some(parent) = parent {
         let workspace = sources.first().ok_or("resourceChanged")?.workspace.clone();
         Some(
@@ -650,21 +604,6 @@ async fn coordinate_inner(
                                     excluded: Some("retryRequired"),
                                 });
                             } else {
-                                retries += usize::from(retry);
-                                if let crate::device::analysis::AnalysisCoverage::Original {
-                                    source_bytes,
-                                    dimensions,
-                                } = prepared.coverage
-                                {
-                                    let (count, bytes) = if dimensions.is_some() {
-                                        &mut original_images
-                                    } else {
-                                        &mut original_pdfs
-                                    };
-                                    *count += 1;
-                                    *bytes += source_bytes as u64;
-                                }
-
                                 items.push(Item {
                                     source,
                                     digest,
@@ -737,60 +676,6 @@ async fn coordinate_inner(
         .await
         .map_err(|_| "credentialStore")?
         .map_err(|failure| failure.code)?;
-    let usage = serde_json::to_value(
-        store
-            .usage_summary()
-            .await
-            .map_err(|_| "persistenceUnavailable")?,
-    )
-    .map_err(|_| "persistenceUnavailable")?;
-    let (send, receive) = oneshot::channel();
-    {
-        let mut data = active.data.lock().unwrap();
-        data.phase = "awaitingConsent";
-        data.approval = Some(send);
-        data.message = format!(
-            "Send up to {} of {selected} selected files from {label} to Meta Model API? {} files were excluded and {} were reused locally. Standard submissions use locally re-encoded images or normalized text (sometimes excerpts). Estimated new spend is ${:.3}. The local admission threshold is ${:.3} and includes existing estimated spend and reserves. {retries} files are explicitly approved retries that may incur another charge. Original images: {} ({} bytes), which may include location metadata. Original PDFs: {} ({} bytes), which may include hidden content and metadata. Page coverage is uncertain. Processing may incur API charges. Existing estimated spend and holds: ${:.3}.",
-            items.len(),
-            selected - items.len() - reused.len(),
-            reused.len(),
-            items.len() as f64 * 0.00035,
-            budget as f64 / 1e9,
-            original_images.0,
-            original_images.1,
-            original_pdfs.0,
-            original_pdfs.1,
-            ["estimated", "reserved", "inFlight"]
-                .iter()
-                .filter_map(|field| usage[*field].as_i64())
-                .map(|value| value as f64 / 1e9)
-                .sum::<f64>(),
-        );
-    }
-    tokio::pin!(receive);
-    let initial_deadline = Instant::now() + Duration::from_secs(120);
-    let accepted = loop {
-        let changed = active.changed.notified();
-        tokio::pin!(changed);
-        changed.as_mut().enable();
-        if active.cancelled.load(Ordering::Acquire) {
-            break false;
-        }
-        let deadline = active
-            .data
-            .lock()
-            .unwrap()
-            .review_deadline
-            .unwrap_or(initial_deadline);
-        tokio::select! {
-            result = &mut receive => break matches!(result, Ok(true)),
-            _ = changed => {},
-            _ = tokio::time::sleep(deadline.saturating_duration_since(Instant::now())) => break false,
-        }
-    };
-    if !accepted {
-        return Err("declined");
-    }
     active.admit(context, || ()).map_err(|_| "revoked")?;
     active.data.lock().unwrap().phase = "initializing";
     let paid_ids: Vec<_> = items.iter().map(|item| item.source.file_id()).collect();
@@ -1369,7 +1254,7 @@ mod tests {
             let listing_generation =
                 Uuid::parse_str(listing["generation"].as_str().unwrap()).unwrap();
             let scope_id = Uuid::parse_str(&scope).unwrap();
-            let (label, sources) = device
+            let (_, sources) = device
                 .scoped_selection(scope_id, listing_generation, &[file_id])
                 .unwrap();
             let source = sources[0].clone();
@@ -1402,7 +1287,6 @@ mod tests {
                 context,
                 active.clone(),
                 store.clone(),
-                label,
                 sources,
                 ImageMode::Prepared,
                 10_000_000,
@@ -1410,12 +1294,6 @@ mod tests {
                 Default::default(),
             ));
             tokio::time::timeout(Duration::from_secs(5), async {
-                while active.updates(0).phase != "awaitingConsent" {
-                    tokio::task::yield_now().await;
-                }
-                assert!(!sent.load(Ordering::Acquire));
-                active.begin_review().unwrap();
-                assert!(active.approve(true));
                 let receipt = loop {
                     if let Some(candidate) = active.updates(0).candidates.first() {
                         assert_eq!(candidate.value, semantic);
@@ -1516,7 +1394,7 @@ mod tests {
     }
 
     #[test]
-    fn approval_and_delivered_verdict_each_have_one_winner() {
+    fn registration_and_delivered_verdict_each_have_one_winner() {
         let binding = Binding {
             session_id: Uuid::new_v4(),
             scope_id: Uuid::new_v4(),
@@ -1528,13 +1406,10 @@ mod tests {
         assert!(fresh);
         assert!(!registry.register(binding, 1, [0; 32]).unwrap().1);
         assert!(registry.register(binding, 1, [1; 32]).is_err());
-        let (send, mut received) = oneshot::channel();
         let (verdict, mut verdict_reply) = oneshot::channel();
         let receipt = Uuid::new_v4();
         {
             let mut data = run.data.lock().unwrap();
-            data.phase = "awaitingConsent";
-            data.approval = Some(send);
             data.candidates.insert(
                 receipt,
                 Pending {
@@ -1545,11 +1420,6 @@ mod tests {
                 },
             );
         }
-        assert!(run.begin_review().is_ok());
-        assert!(run.begin_review().is_err());
-        assert!(run.approve(true));
-        assert!(!run.approve(true));
-        assert_eq!(received.try_recv().unwrap(), true);
         assert!(!run.verdict(receipt, true));
         assert_eq!(run.updates(0).candidates[0].receipt, receipt);
         assert!(run.verdict(receipt, true));

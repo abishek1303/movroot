@@ -1,3 +1,4 @@
+import { summarizeAnalysis } from "../application/outcomes";
 import { expect, test } from "vitest";
 import { fileIdSchema } from "../../discovery/application/contracts";
 import { semanticAnalysis } from "../application/contracts";
@@ -101,4 +102,43 @@ test("four successful replies stay classified when three carry review caveats", 
   ]);
   const draft = projectPreview(files, progress);
   expect(draft.unchanged).toEqual(files.slice(0, 3));
+});
+
+test("cached-only analysis succeeds with unsupported files outside the denominator", () => {
+  const result = semanticAnalysis.parse({
+    presentation: "document",
+    semanticType: "Meeting notes",
+    summary: "Synthetic meeting notes",
+    observations: [],
+    topic: null,
+    likelyPurpose: null,
+    tags: [],
+    entities: [],
+    suggestedStem: null,
+    sensitivity: [],
+    uncertainty: [],
+  });
+  const cached: FileProgress = {
+    state: "finished",
+    attempt: { dispatch: "local", result },
+  };
+  const unsupported: FileProgress = {
+    state: "excluded",
+    reason: "unsupportedResource",
+  };
+  expect(summarizeAnalysis([cached, cached, unsupported])).toEqual({
+    total: 2,
+    success: 2,
+    restored: 2,
+    unsupported: 1,
+  });
+  expect(
+    summarizeAnalysis([
+      cached,
+      { state: "finished", attempt: { dispatch: "dispatched", result } },
+      unsupported,
+      { state: "excluded", reason: "resourceChanged" },
+      { state: "skipped" },
+    ]),
+  ).toEqual({ total: 4, success: 2, restored: 1, unsupported: 1 });
 });

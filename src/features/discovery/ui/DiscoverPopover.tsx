@@ -82,8 +82,19 @@ export function DiscoverPopover({
   );
 
   function close() {
+    const active = document.activeElement;
     setOpen(false);
-    trigger.current?.focus();
+    requestAnimationFrame(() => {
+      const button = trigger.current;
+      if (
+        button?.isConnected &&
+        !button.disabled &&
+        button.getClientRects().length &&
+        (document.activeElement === active ||
+          document.activeElement === document.body)
+      )
+        button.focus();
+    });
   }
 
   return (
@@ -120,7 +131,7 @@ export function DiscoverPopover({
           aria-label={label}
           tabIndex={-1}
           ref={panel}
-          onClickCapture={(event) => {
+          onClick={(event) => {
             if (
               event.target instanceof Element &&
               event.target.closest("[data-dismiss-popover]")

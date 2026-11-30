@@ -465,6 +465,7 @@ impl DeviceState {
         grant.catalog_cancelled = Arc::new(AtomicBool::new(false));
         grant.listing = Some((generation, files));
         let (workspace, scan) = workspace.unzip();
+        result.workspace_id = workspace.clone();
         grant.workspace = workspace;
         grant.discovery_scan = scan;
         grant.resources = resources

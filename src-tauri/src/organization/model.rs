@@ -88,7 +88,7 @@ impl Stage {
         if shape(&value, &spec.schema) {
             Ok(value)
         } else {
-            Err("schemaMismatch")
+            Err("proposalWireShape")
         }
     }
 }
@@ -251,6 +251,48 @@ pub fn validate_choices(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_ember_envelope_preserves_noncontiguous_references_and_rejects_invalid_choices() {
+        let answer = json!({"folders": [], "choices": [
+            {"f":"f1","k":"keep","d":null,"n":null,"r":"unrelated"},
+            {"f":"f3","k":"review","d":null,"n":null,"r":"lowEvidence"},
+            {"f":"f4","k":"place","d":null,"n":"launch","r":"clearName"}
+        ]});
+        let text = answer.to_string();
+        let envelope = json!({"model":file::CONFIG.model,"status":"completed",
+            "usage":{"input_tokens":193,"output_tokens":180,"output_tokens_details":{"reasoning_tokens":90}},
+            "output":[{"type":"reasoning"},
+                {"type":"message","phase":"commentary","role":"assistant","content":[{"type":"output_text","text":"Not part of the result"}]},
+                {"type":"message","phase":"final_answer","role":"assistant","status":"completed",
+                  "content":[{"type":"output_text","text":format!("  {}", &text[..16])},{"type":"output_text","text": &text[16..]}]}]});
+        let parsed = Stage::Direct.response(&envelope).unwrap();
+        assert_eq!(parsed, answer);
+        let aliases = HashSet::from(["f1", "f3", "f4"]);
+        let destinations = HashSet::new();
+        let choices = parsed["choices"].as_array().unwrap();
+        assert!(validate_choices(choices, &aliases, &destinations));
+        for (index, key, value) in [
+            (1, "f", json!("f2")),
+            (1, "f", json!("f1")),
+            (0, "d", json!("g1")),
+            (2, "d", json!("g1")),
+            (2, "r", json!("unrelated")),
+            (2, "n", json!("x".repeat(81))),
+        ] {
+            let mut changed = choices.clone();
+            changed[index][key] = value;
+            assert!(!validate_choices(&changed, &aliases, &destinations));
+        }
+        assert!(!validate_choices(&choices[..2], &aliases, &destinations));
+        let mut invalid = envelope.clone();
+        invalid["output"][2]["content"] =
+            json!([{"type":"output_text","text":"{\"folders\":[],\"choices\":[],\"extra\":null}"}]);
+        assert_eq!(Stage::Direct.response(&invalid), Err("proposalWireShape"));
+        invalid["status"] = json!("incomplete");
+        invalid["incomplete_details"] = json!({"reason":"max_output_tokens"});
+        assert_eq!(Stage::Direct.response(&invalid), Err("outputExhausted"));
+    }
 
     #[test]
     fn rejects_unknown_folders_and_incomplete_dispositions() {

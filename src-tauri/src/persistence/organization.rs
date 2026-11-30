@@ -61,11 +61,12 @@ impl Store {
     pub async fn reserve_organization(
         &self,
         run: Uuid,
-        kind: &'static str,
+        stage: crate::organization::model::Stage,
         ordinal: i64,
         reserve: i64,
         hash: [u8; 32],
     ) -> Result<super::runs::Reservation> {
+        let kind = stage.key();
         let pricing = crate::inference::file::PRICING.checked_on.clone();
         let write_failed = self.write_failed.clone();
         self.write(move |db| {
@@ -124,7 +125,7 @@ impl Store {
         accepted: bool,
     ) -> Result<bool> {
         self.write(move |db| Ok(db.execute("UPDATE organization_steps SET state=CASE WHEN ?3 THEN 'validated' ELSE 'failed' END,
-           output_json=CASE WHEN ?3 THEN output_json ELSE NULL END,failure_code=CASE WHEN ?3 THEN NULL ELSE 'schemaMismatch' END
+           output_json=CASE WHEN ?3 THEN output_json ELSE NULL END,failure_code=CASE WHEN ?3 THEN NULL ELSE 'proposalVerdictRejected' END
            WHERE run_id=?1 AND receipt=?2 AND state='awaitingValidation'",
            params![run.to_string(),receipt.to_string(),accepted])?==1)).await
     }
@@ -368,10 +369,11 @@ impl Store {
         &self,
         child: Uuid,
         parent: Uuid,
-        kind: &'static str,
+        stage: crate::organization::model::Stage,
         ordinal: i64,
         hash: [u8; 32],
     ) -> Result<Option<(Uuid, Value)>> {
+        let kind = stage.key();
         self.write(move|db|{
             let from:Option<(String,String)>=db.query_row("WITH RECURSIVE previous(id) AS (
                 SELECT ?1 UNION ALL SELECT r.parent_run_id FROM organization_runs r JOIN previous p ON p.id=r.id WHERE r.parent_run_id IS NOT NULL

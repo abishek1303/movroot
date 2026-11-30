@@ -63,12 +63,21 @@ export function AnalyzeSummary({
   settled,
   total,
   success,
+  outcomes,
 }: {
   groups: Ranked;
   active?: string;
   filter: (name?: string) => void;
   motion: boolean;
-  phase: "running" | "complete" | "partial" | "failed" | "cancelled";
+  outcomes?: string;
+  phase:
+    | "restored"
+    | "unsupported"
+    | "running"
+    | "complete"
+    | "partial"
+    | "failed"
+    | "cancelled";
   settled: number;
   total: number;
   success: number;
@@ -182,6 +191,8 @@ export function AnalyzeSummary({
   const label = {
     running: "Processed",
     complete: "Analyzed",
+    restored: "Restored",
+    unsupported: "No supported files",
     partial: "Partially analyzed",
     failed: "Incomplete",
     cancelled: "Cancelled",
@@ -189,6 +200,8 @@ export function AnalyzeSummary({
   const Mark = {
     running: null,
     complete: Check,
+    restored: Check,
+    unsupported: null,
     partial: TriangleAlert,
     failed: X,
     cancelled: CircleMinus,
@@ -198,6 +211,7 @@ export function AnalyzeSummary({
   const others = visibleGroups.slice(3);
   return (
     <div className="analyze-summary">
+      {outcomes && phase !== "running" && <p role="status">{outcomes}</p>}
       <div
         className="analysis-ring"
         data-phase={phase}

@@ -1,3 +1,4 @@
+import { proposalResponseMessages } from "../../organization/application/organization";
 import { useEffect, useState, type ReactNode } from "react";
 import type {
   HistoryPage,
@@ -267,6 +268,7 @@ export function HistoryScreen({
                               type="button"
                               onClick={() =>
                                 reopenOrganization({
+                                  workspaceId: workspace.id,
                                   inspectRun: execution,
                                   closeStep: row.id,
                                 })
@@ -304,6 +306,7 @@ export function HistoryScreen({
                           onClick={() =>
                             reopenOrganization({
                               plan: row.plan,
+                              workspaceId: workspace.id,
                               inspectRun: row.id,
                             })
                           }
@@ -334,6 +337,7 @@ export function HistoryScreen({
                             onClick={() =>
                               reopenOrganization({
                                 plan: row.plan,
+                                workspaceId: workspace.id,
                                 undoRun: row.id,
                               })
                             }
@@ -412,7 +416,12 @@ export function HistoryScreen({
                           {label(row.status)} · {row.files} files
                           {row.approved ? " · Approved" : ""}
                         </span>
-                        {row.stopReason && <p>{row.stopReason}</p>}
+                        {row.stopReason && (
+                          <p>
+                            {proposalResponseMessages[row.stopReason] ??
+                              row.stopReason}
+                          </p>
+                        )}
                         <Usage value={row} />
                         {row.plan && (
                           <button

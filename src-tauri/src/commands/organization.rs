@@ -1,5 +1,5 @@
 use crate::{
-    commands::{analysis_run::file_analysis_session, file_analysis::ReviewSlot},
+    commands::analysis_run::file_analysis_session,
     device::{Destination, DeviceError, DeviceState},
     inference::State,
     organization::{
@@ -15,7 +15,6 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use tauri::{Manager, WebviewWindow};
-use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogResult};
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Deserialize)]
@@ -134,7 +133,7 @@ pub async fn start_organization_run(
     }
     let _lease = Lease(&registry);
     let store = storage(&window)?;
-    let (label, sources) = snapshot(&scope)?;
+    let (_, sources) = snapshot(&scope)?;
     let workspace = scope
         .device
         .catalog_workspace(&scope.scope.to_string())
@@ -171,22 +170,12 @@ pub async fn start_organization_run(
     let graph = Graph::choose(&prepared);
     let (strategy, budget, requests) = graph.consent(prepared.count());
     let manifest = prepared.manifest(&graph, strategy, budget, requests);
-    let retries = if let Some(parent) = parent {
-        if !store
-            .organization_parent(parent, workspace.clone(), manifest.clone())
-            .await
-            .map_err(|_| "persistenceUnavailable")?
-        {
+    if let Some(parent) = parent {
+        if !store.organization_parent(parent, workspace.clone(), manifest.clone())
+            .await.map_err(|_| "persistenceUnavailable")? {
             return Err("continuationChanged");
         }
-        store
-            .organization_retry_count(parent)
-            .await
-            .map_err(|_| "persistenceUnavailable")?
-    } else {
-        0
-    };
-
+    }
     let cache_only = if let Some(parent) = parent {
         store
             .organization_reusable_count(parent)
@@ -209,51 +198,7 @@ pub async fn start_organization_run(
     let credential = if cache_only {
         None
     } else {
-        let ledger = serde_json::to_value(
-            store
-                .usage_summary()
-                .await
-                .map_err(|_| "persistenceUnavailable")?,
-        )
-        .map_err(|_| "persistenceUnavailable")?;
-        let exposure = ["estimated", "reserved", "inFlight"]
-            .into_iter()
-            .filter_map(|key| ledger[key].as_i64())
-            .sum::<i64>();
-        if !scope.live() {
-            return Err("cancelled");
-        }
-        let modal = ReviewSlot::acquire().map_err(|_| "busy")?;
-        let (send, receive) = tokio::sync::oneshot::channel();
-        let message = format!(
-            "Send excerpts of saved semantic summaries for {} files in {label} to Meta Model API (Muse Ember)? {} files are excluded. Summaries may contain identifying information. File contents, paths and filenames are excluded. Previously approved folder names may be sent when extending an approved proposal. Up to {requests} requests, with a new local admission limit of ${:.2}. Current app estimates and holds are ${:.4}. Combined admission threshold: $10. Previously sent tasks without validated results: {retries}. Continuing authorizes new charges for those tasks if needed.",
-            prepared.count(),
-            prepared.members.len() - prepared.count(),
-            budget as f64 / 1e9,
-            exposure as f64 / 1e9
-        );
-        window
-            .dialog()
-            .message(message)
-            .title("Allow organization analysis?")
-            .parent(&window)
-            .buttons(MessageDialogButtons::OkCancelCustom(
-                "Generate".into(),
-                "Cancel".into(),
-            ))
-            .show_with_result(move |result| {
-                let _modal = modal;
-                let choice = matches!(result, MessageDialogResult::Ok)
-                    || matches!(result,MessageDialogResult::Custom(ref s) if s=="Generate");
-                let _ = send.send(choice);
-            });
-        let accepted = tokio::select! {
-            result=receive=>result.unwrap_or(false),
-            _=tokio::time::sleep(std::time::Duration::from_secs(120))=>false,
-        };
-        if !accepted || !scope.live() {
-            return Err("cancelled");
-        }
+        if !scope.live() { return Err("cancelled"); }
         Some(
             tauri::async_runtime::spawn_blocking(crate::analysis::resolve_file_key)
                 .await

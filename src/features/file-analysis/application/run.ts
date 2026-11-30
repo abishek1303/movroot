@@ -18,7 +18,12 @@ import {
   type FileId,
   type ScopeId,
 } from "../../discovery/application/contracts";
-import { entrySchema, semanticAnalysis, type ImageMode } from "./contracts";
+import {
+  entrySchema,
+  semanticAnalysis,
+  type Entry,
+  type ImageMode,
+} from "./contracts";
 
 export const bindingSchema = z.strictObject({
   sessionId: z.uuid(),
@@ -32,7 +37,6 @@ export const packetSchema = z.strictObject({
   binding: bindingSchema,
   phase: z.enum([
     "preflight",
-    "awaitingConsent",
     "initializing",
     "running",
     "draining",
@@ -104,7 +108,6 @@ export interface AnalysisRunPort {
     parentRunId?: string,
     retryIds?: FileId[],
   ): Promise<Binding>;
-  approve(binding: Binding): Promise<void>;
   updates(binding: Binding, afterSequence: number): Promise<RunPacket>;
   validate(
     binding: Binding,
@@ -149,6 +152,10 @@ export type Attempt = {
 
 export type FileProgress =
   | { state: "queued" | "analyzing" | "skipped" | "cancelled" }
+  | {
+      state: "excluded";
+      reason: Extract<Entry, { status: "excluded" }>["error"];
+    }
   | { state: "finished"; attempt: Attempt };
 
 export function createFileAnalysis(

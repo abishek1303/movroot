@@ -145,6 +145,7 @@ export interface HistoryRepository {
 }
 
 export type OrganizationIntent = {
+  workspaceId?: string;
   plan?: string;
   parent?: string;
   undoRun?: string;

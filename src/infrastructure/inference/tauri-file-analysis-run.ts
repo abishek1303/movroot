@@ -35,9 +35,6 @@ export const tauriFileAnalysisRun: AnalysisRunPort = {
     const start = () => invoke("start_file_analysis_run", { request });
     return bindingSchema.parse(await start().catch(start));
   },
-  async approve(binding) {
-    await invoke("approve_file_analysis_run", { binding });
-  },
   async updates(binding, afterSequence) {
     const packet = packetSchema.parse(
       await invoke("file_analysis_run_updates", { binding, afterSequence }),

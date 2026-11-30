@@ -24,6 +24,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0005_filesystem_execution.sql"),
     include_str!("migrations/0006_relocated_result_refs.sql"),
     include_str!("migrations/0007_execution_dependencies.sql"),
+    include_str!("migrations/0008_organization_taxonomy_stage.sql"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,7 +190,7 @@ fn open(directory: &Path) -> Result<(File, Connection)> {
 fn migrate(connection: &mut Connection, migrations: &[&str]) -> Result<()> {
     loop {
         let version: i32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if matches!(version, 2 | 3) && migrations.len() > version as usize {
+        if matches!(version, 2 | 3 | 7) && migrations.len() > version as usize {
             let application: i32 =
                 connection.pragma_query_value(None, "application_id", |row| row.get(0))?;
             if application != APPLICATION_ID {
@@ -199,6 +200,9 @@ fn migrate(connection: &mut Connection, migrations: &[&str]) -> Result<()> {
             let result =
                 migrate_referenced_table(connection, version, migrations[version as usize]);
             connection.pragma_update(None, "foreign_keys", true)?;
+            if !connection.pragma_query_value(None, "foreign_keys", |row| row.get::<_, bool>(0))? {
+                return Err(Error::Incompatible);
+            }
             result?;
             continue;
         }
@@ -368,6 +372,107 @@ mod tests {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
         assert_eq!(version, VERSION + 1);
+    }
+
+    #[test]
+    fn taxonomy_upgrade_preserves_populated_stage_links_and_ledger() {
+        let directory = Directory::new();
+        std::fs::create_dir_all(&directory.0).unwrap();
+        let mut db = Connection::open(directory.0.join("movroot.sqlite3")).unwrap();
+        db.pragma_update(None, "foreign_keys", true).unwrap();
+        migrate(&mut db, &MIGRATIONS[..7]).unwrap();
+        db.execute_batch(
+            "INSERT INTO workspaces(id,root_key,label,created_at,last_opened_at) VALUES ('w',X'01','Fixture',1,1);
+             INSERT INTO discovery_runs(id,workspace_id,started_at,finished_at,status,examined,unavailable,file_count)
+                VALUES (1,'w',1,2,'complete',0,0,0);
+             INSERT INTO organization_runs(id,workspace_id,scan_id,process_id,state,budget_nanos,manifest_json,started_at)
+                VALUES ('r','w',1,'process','running',100,'{}',1);
+             INSERT INTO organization_steps(rowid,id,run_id,kind,ordinal,state,receipt,output_json)
+                VALUES (8,'legacy','r','census',0,'validated','receipt','{}'),
+                       (9,'child','r','consolidate',0,'awaitingValidation','child-receipt','{}');
+             UPDATE organization_steps SET reused_step_id='legacy' WHERE id='child';
+             INSERT INTO inference_attempts(id,organization_step_id,attempt_no,transport_state,accounting_state,reserve_nanos,pricing_revision,reserved_at)
+                VALUES ('sent','child',1,'possibleSend','outstanding',25,'test',1);"
+        ).unwrap();
+        let insert = "INSERT INTO organization_steps(id,run_id,kind,ordinal,state)
+                      VALUES ('new','r','taxonomy',0,'queued')";
+        assert!(db.execute(insert, []).is_err());
+        let invalid = format!(
+            "{} UPDATE organization_steps SET reused_step_id='missing' WHERE id='child';",
+            MIGRATIONS[7]
+        );
+        let mut faulty = MIGRATIONS[..7].to_vec();
+        faulty.push(&invalid);
+        assert!(migrate(&mut db, &faulty).is_err());
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
+                .unwrap(),
+            7
+        );
+        assert!(db.execute(insert, []).is_err());
+        assert_eq!(
+            db.query_row(
+                "SELECT owner_state FROM inference_attempt_context WHERE attempt_id='sent'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "awaitingValidation"
+        );
+        drop(db);
+        let (_lock, mut db) = open(&directory.0).unwrap();
+        assert_eq!(
+            db.query_row("SELECT amount FROM admission_outstanding", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            25
+        );
+        db.execute(insert, []).unwrap();
+        assert!(db.execute(insert, []).is_err());
+        assert!(
+            db.execute(
+                "UPDATE organization_steps SET kind='unknown' WHERE id='new'",
+                []
+            )
+            .is_err()
+        );
+        assert!(
+            db.execute(
+                "UPDATE organization_steps SET reused_step_id='missing' WHERE id='new'",
+                []
+            )
+            .is_err()
+        );
+        recover(&mut db).unwrap();
+        recover(&mut db).unwrap();
+        assert_eq!(db.query_row(
+            "SELECT s.rowid,s.reused_step_id,s.receipt,s.output_json,a.reserve_nanos,a.accounting_state,s.state
+             FROM organization_steps s JOIN inference_attempts a ON a.organization_step_id=s.id",
+            [], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,
+                        r.get::<_,i64>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?))
+        ).unwrap(), (9,"legacy".into(),"child-receipt".into(),"{}".into(),25,"outstanding".into(),"interrupted".into()));
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM pragma_index_list('organization_steps') WHERE [unique]=1",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            3
+        );
     }
 
     #[test]

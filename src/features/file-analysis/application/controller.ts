@@ -146,7 +146,6 @@ export function createAnalysisController(analysis: FileAnalysis) {
         );
         if (signal.aborted) await scheduler.cancel(binding);
         let cursor = 0;
-        let approved = false;
         let running = false;
         let failure: Failure["code"] | undefined;
         let updateFailures = 0;
@@ -165,15 +164,6 @@ export function createAnalysisController(analysis: FileAnalysis) {
           if (packet.usage) {
             analysis.acceptUsage(packet.usage);
             observer.usage?.();
-          }
-          if (
-            packet.phase === "awaitingConsent" &&
-            !approved &&
-            !signal.aborted
-          ) {
-            observer.stage("authorizing");
-            await scheduler.approve(binding);
-            approved = true;
           }
           if (packet.candidates.length && !signal.aborted) {
             await scheduler
@@ -220,6 +210,14 @@ export function createAnalysisController(analysis: FileAnalysis) {
               observer.progress(row.fileId, { state: "analyzing" });
             } else if (row.state === "cancelled" || row.state === "skipped") {
               observer.progress(row.fileId, { state: row.state });
+            } else if (
+              row.state === "excluded" &&
+              row.entry?.status === "excluded"
+            ) {
+              observer.progress(row.fileId, {
+                state: "excluded",
+                reason: row.entry.error,
+              });
             } else if (row.state === "failed") {
               const error = failureSchema.safeParse({ code: row.error });
               const value = error.success

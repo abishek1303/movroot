@@ -19,7 +19,6 @@ fn main() {
             "check_organization_plan",
             "file_analysis_session",
             "start_file_analysis_run",
-            "approve_file_analysis_run",
             "file_analysis_run_updates",
             "validate_file_analysis_results",
             "cancel_file_analysis_run",

@@ -304,10 +304,12 @@ impl Graph {
     }
     fn stages(&self, count: usize) -> Value {
         match self {
-            Self::Direct => json!({"direct":1}),
-            Self::Census(_) => json!({"taxonomy":1,"assign":count.div_ceil(150)}),
+            Self::Direct => json!({(Stage::Direct.key()):1}),
+            Self::Census(_) => {
+                json!({(Stage::Taxonomy.key()):1,(Stage::Assign.key()):count.div_ceil(150)})
+            }
             Self::Shards(shards) => {
-                json!({"evidence":shards.len(),"taxonomy":1,"assign":count.div_ceil(150)})
+                json!({(Stage::Evidence.key()):shards.len(),(Stage::Taxonomy.key()):1,(Stage::Assign.key()):count.div_ceil(150)})
             }
         }
     }
@@ -365,7 +367,7 @@ impl Execution<'_> {
         if let Some(parent) = self.parent {
             if let Some((receipt, output)) = self
                 .store
-                .reuse_organization_step(self.run, parent, stage.key(), index as i64, hash)
+                .reuse_organization_step(self.run, parent, stage, index as i64, hash)
                 .await
                 .map_err(|_| "persistenceUnavailable")?
             {
@@ -391,7 +393,7 @@ impl Execution<'_> {
             }
             let result = self
                 .store
-                .reserve_organization(self.run, stage.key(), index as i64, reserve, hash)
+                .reserve_organization(self.run, stage, index as i64, reserve, hash)
                 .await;
             let reservation = result.map_err(|_| {
                 self.stopped.store(true, Ordering::Release);
@@ -520,9 +522,11 @@ impl Execution<'_> {
             .organization_verdict(self.run, receipt, accepted)
             .await
             .map_err(|_| "persistenceUnavailable")?
-            || !accepted
         {
-            return Err("schemaMismatch");
+            return Err("persistenceUnavailable");
+        }
+        if !accepted {
+            return Err("proposalVerdictRejected");
         }
         Ok(())
     }
@@ -544,7 +548,7 @@ impl Execution<'_> {
             && (!model::validate_folders(folders, &aliases, destinations)
                 || (matches!(stage, Stage::Direct) && folders.len() > members.len().min(32)))
         {
-            return Err("schemaMismatch");
+            return Err("invalidFolderGraph");
         }
         if folders
             .iter()
@@ -563,7 +567,7 @@ impl Execution<'_> {
                 &aliases,
                 &targets,
             ) {
-                return Err("schemaMismatch");
+                return Err("invalidProposalChoices");
             }
         }
         if let Some(themes) = output["themes"].as_array() {
@@ -905,19 +909,54 @@ mod tests {
     use super::*;
     use crate::inference::transport::Reply;
 
-    struct Fake;
+    struct Fake {
+        invalid: bool,
+    }
     impl Provider for Fake {
         fn send<'a>(&'a self, key: &'a str, body: String) -> TransportFuture<'a> {
             Box::pin(async move {
                 assert_eq!(key, "fixture");
                 let request: Value = serde_json::from_str(&body).unwrap();
-                assert_eq!(request["text"]["format"]["name"], "org_direct_v1");
-                assert!(body.contains("Launch notes"));
+                let stage = request["text"]["format"]["name"].as_str().unwrap();
+                let input: Value = serde_json::from_str(
+                    request["input"][0]["content"][0]["text"].as_str().unwrap(),
+                )
+                .unwrap();
+                let refs = input["files"].as_array();
                 assert!(!body.contains("private-name.txt"));
-                let value = json!({"folders":[{"id":"g1","parent":null,"name":"Launch","rule":"Launch records","why":"Product launch planning","evidence":["f1"]}],
-                    "choices":[{"f":"f1","k":"place","d":"g1","n":null,"r":"project"}]});
+                let evidence = refs.map_or_else(
+                    || input["themes"][0]["evidence"][0].clone(),
+                    |cards| cards[0]["ref"].clone(),
+                );
+                let folder = json!({"id":"g1","parent":null,"name":"Launch","rule":"Launch records","why":"Product launch planning","evidence":[evidence]});
+                let choices = || {
+                    refs.unwrap().iter().map(|card| json!({"f":card["ref"],"k":"place","d":"g1","n":null,"r":"project"})).collect::<Vec<_>>()
+                };
+                let mut value = match stage {
+                    "org_direct_v1" => json!({"folders":[folder],"choices":choices()}),
+                    "org_evidence_v1" => {
+                        assert!(refs.unwrap().len() <= 400);
+                        json!({"themes":[{"label":"Launch", "cue":"Launch records", "evidence":[evidence], "signal":"theme"}]})
+                    }
+                    "org_taxonomy_v1" => json!({"folders":[folder]}),
+                    "org_assign_v1" => {
+                        assert!(refs.unwrap().len() <= 150);
+                        assert_eq!(input["folders"][0]["id"], "g1");
+                        json!({"choices":choices()})
+                    }
+                    _ => panic!("unexpected stage {stage}"),
+                };
+                if self.invalid {
+                    let refs = refs
+                        .unwrap()
+                        .iter()
+                        .map(|card| card["ref"].as_str().unwrap())
+                        .collect::<Vec<_>>();
+                    assert_eq!(refs, ["f1", "f3", "f4"]);
+                    value["choices"][1]["f"] = json!("f2");
+                }
                 let envelope = json!({"model":file::CONFIG.model,"status":"completed","usage":{"input_tokens":200,"output_tokens":40},
-                    "output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":value.to_string()}]}]});
+                    "output":[{"type":"reasoning"},{"type":"message","role":"assistant","phase":"commentary","status":"completed","content":[{"type":"output_text","text":"Fixture commentary"}]},{"type":"message","role":"assistant","phase":"final_answer","status":"completed","content":[{"type":"output_text","text":value.to_string()}]}]});
                 Ok(Reply {
                     http_status: 200,
                     body: envelope.to_string(),
@@ -967,6 +1006,25 @@ mod tests {
 
     #[test]
     fn fake_provider_publishes_only_after_bound_verdict() {
+        check_publication(1);
+    }
+
+    #[test]
+    fn shared_taxonomy_publishes_three_assignment_batches() {
+        check_publication(320);
+    }
+
+    #[test]
+    fn sharded_taxonomy_publishes_evidence_and_assignments() {
+        check_publication(1600);
+    }
+
+    #[test]
+    fn rejected_direct_reply_keeps_usage_without_staging_or_publication() {
+        check_publication(4);
+    }
+
+    fn check_publication(count: usize) {
         tauri::async_runtime::block_on(async {
             #[cfg(target_os = "macos")]
             let base = std::path::PathBuf::from("/private/tmp");
@@ -983,6 +1041,13 @@ mod tests {
             let directory = base.join("scope");
             std::fs::create_dir_all(&directory).unwrap();
             std::fs::write(directory.join("private-name.txt"), b"test bytes").unwrap();
+            for index in 1..count {
+                std::fs::write(
+                    directory.join(format!("fixture-{index:03}.txt")),
+                    b"test bytes",
+                )
+                .unwrap();
+            }
             let device = DeviceState::default();
             device.page_ready();
             let chosen = device
@@ -990,7 +1055,8 @@ mod tests {
                 .unwrap();
             let selected = serde_json::to_value(chosen).unwrap();
             let scope = Uuid::parse_str(selected["scope"]["scopeId"].as_str().unwrap()).unwrap();
-            let store = Store::start(&base.join("db")).unwrap();
+            let database = base.join("db");
+            let mut store = Store::start(&database).unwrap();
             let work = device.start(&scope.to_string(), 1, None).unwrap().unwrap();
             let listing = tauri::async_runtime::spawn_blocking({
                 let device = device.clone();
@@ -1006,35 +1072,47 @@ mod tests {
             let listing: Value = serde_json::to_value(listing).unwrap();
             let generation = Uuid::parse_str(listing["generation"].as_str().unwrap()).unwrap();
             let ids = device.listing_files(scope, generation).unwrap();
-            let (_, sources) = device.scoped_selection(scope, generation, &ids).unwrap();
+            let (_, mut sources) = device.scoped_selection(scope, generation, &ids).unwrap();
+            sources.sort_by(|a, b| a.object.cmp(&b.object));
             let source = sources[0].clone();
             assert!(source.destination_absent("Launch").unwrap());
             assert!(!source.destination_absent("private-name.txt").unwrap());
-            let hash = source.digest().unwrap();
             let workspace = source.workspace.clone();
-            let (_, version) = store
-                .organization_file(
-                    workspace.clone(),
-                    source.object.clone(),
-                    source.stamp.clone(),
-                )
-                .await
-                .unwrap()
-                .unwrap();
+            let mut versions = Vec::new();
+            for source in &sources {
+                let (_, version) = store
+                    .organization_file(
+                        workspace.clone(),
+                        source.object.clone(),
+                        source.stamp.clone(),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                versions.push((version, source.digest().unwrap()));
+            }
             let fixture_workspace = workspace.clone();
             store.write(move|db|{
-                db.execute("UPDATE file_versions SET source_sha256=?2 WHERE id=?1",rusqlite::params![version,hash.as_slice()])?;
                 db.execute("INSERT INTO analysis_profiles VALUES ('fixture-profile',?1,?2,?3,?4)", rusqlite::params![file::PROVIDER,file::CONFIG.model,file::CONFIG.name,file::CONFIG.pipeline_revision])?;
                 db.execute("INSERT INTO analysis_runs(id,workspace_id,profile_id,process_id,state,budget_nanos,requested_image_mode,started_at,finished_at)
                     VALUES ('fixture-run',?1,'fixture-profile','fixture-process','completed',10000000,'prepared',1,2)",[fixture_workspace])?;
-                db.execute("INSERT INTO analysis_run_items(id,run_id,file_version_id,ordinal,representation,state)
-                    VALUES ('fixture-item','fixture-run',?1,0,'standard','succeeded')",[&version])?;
-                db.execute("INSERT INTO inference_attempts(id,run_item_id,attempt_no,transport_state,accounting_state,reserve_nanos,input_tokens,output_tokens,estimated_nanos,pricing_revision,reserved_at)
-                    VALUES ('fixture-attempt','fixture-item',1,'reply','reconciled',1,0,0,0,'test',1)",[])?;
                 let semantic=json!({"presentation":"document","semanticType":"Notes","summary":"Launch notes",
                     "observations":[],"topic":"Launch","likelyPurpose":"Plan launch","tags":[],"entities":[],"suggestedStem":null,"sensitivity":[],"uncertainty":[]});
-                db.execute("INSERT INTO analysis_results VALUES (?1,?2,'fixture-profile','standard','fixture-attempt','published','text',?3,?4,1,2)",
-                    rusqlite::params![Uuid::new_v4().to_string(),version,json!({"kind":"text","sourceBytes":10,"coveredBytes":10}).to_string(),semantic.to_string()])?;
+                for (ordinal, (version, hash)) in versions.into_iter().enumerate() {
+                    let mut semantic = semantic.clone();
+                    if count == 4 && ordinal == 1 {
+                        semantic["sensitivity"] = json!(["financial"]);
+                    }
+                    let item = format!("item-{ordinal}");
+                    let attempt = format!("attempt-{ordinal}");
+                    db.execute("UPDATE file_versions SET source_sha256=?2 WHERE id=?1",rusqlite::params![version,hash.as_slice()])?;
+                    db.execute("INSERT INTO analysis_run_items(id,run_id,file_version_id,ordinal,representation,state)
+                        VALUES (?1,'fixture-run',?2,?3,'standard','succeeded')",rusqlite::params![item,version,ordinal as i64])?;
+                    db.execute("INSERT INTO inference_attempts(id,run_item_id,attempt_no,transport_state,accounting_state,reserve_nanos,input_tokens,output_tokens,estimated_nanos,pricing_revision,reserved_at)
+                        VALUES (?1,?2,1,'reply','reconciled',1,0,0,0,'test',1)",rusqlite::params![attempt,item])?;
+                    db.execute("INSERT INTO analysis_results VALUES (?1,?2,'fixture-profile','standard',?3,'published','text',?4,?5,1,2)",
+                        rusqlite::params![Uuid::new_v4().to_string(),version,attempt,json!({"kind":"text","sourceBytes":10,"coveredBytes":10}).to_string(),semantic.to_string()])?;
+                }
                 Ok(())
             }).await.unwrap();
             let inference = State::default();
@@ -1049,11 +1127,20 @@ mod tests {
                 cancelled: Default::default(),
                 gate: Default::default(),
             });
-            let mut prepared = prepare(&store, &scope, sources, false, &HashSet::new())
+            let mut prepared = prepare(&store, &scope, sources.clone(), false, &HashSet::new())
                 .await
                 .unwrap();
             let graph = Graph::choose(&prepared);
-            let manifest = prepared.manifest(&graph, "direct", 50_000_000, 1);
+            let (strategy, budget, requests) = graph.consent(prepared.count());
+            assert_eq!(
+                (strategy, requests),
+                match count {
+                    1 | 4 => ("direct", 1),
+                    320 => ("census", 4),
+                    _ => ("sharded", count.div_ceil(400) + 1 + count.div_ceil(150)),
+                }
+            );
+            let manifest = prepared.manifest(&graph, strategy, budget, requests);
             let id = Uuid::new_v4();
             let scan = device.organization_scan(scope.scope, generation).unwrap();
             store
@@ -1063,14 +1150,14 @@ mod tests {
                     scan,
                     std::mem::take(&mut prepared.members),
                     manifest,
-                    50_000_000,
+                    budget,
                     None,
                     None,
                 )
                 .await
                 .unwrap();
             let _lease = inference.begin_file_run(session).unwrap();
-            let task = tauri::async_runtime::spawn({
+            let task = tokio::spawn({
                 let store = store.clone();
                 let scope = scope.clone();
                 async move {
@@ -1080,36 +1167,112 @@ mod tests {
                         id,
                         prepared,
                         graph,
-                        &Fake,
+                        &Fake {
+                            invalid: count == 4,
+                        },
                         Some("fixture"),
                         None,
                     )
                     .await
                 }
             });
-            tokio::time::timeout(Duration::from_secs(5), async {
-                let candidate = loop {
-                    if let Some(candidate) = scope.gate.candidate() {
-                        break candidate;
-                    }
-                    tokio::task::yield_now().await;
-                };
+            if count == 4 {
+                assert_eq!(task.await.unwrap(), Err("invalidProposalChoices"));
+                assert!(scope.gate.candidate().is_none());
+                store
+                    .finish_organization(id, "invalidProposalChoices")
+                    .await
+                    .unwrap();
                 assert!(
                     store
-                        .read_organization(workspace.clone(), None)
+                        .read_organization(workspace, None)
                         .await
                         .unwrap()
                         .is_none()
                 );
-                assert!(!scope.gate.verdict(Uuid::new_v4(), true));
-                assert!(scope.gate.verdict(candidate.receipt, true));
-                assert!(!scope.gate.verdict(candidate.receipt, true));
+                let settled = store.read(move |db| {
+                    Ok(db.query_row("SELECT count(*) FROM organization_steps s
+                        JOIN inference_attempts a ON a.organization_step_id=s.id
+                        WHERE s.run_id=?1 AND s.receipt IS NULL AND s.failure_code='invalidProposalChoices'
+                          AND a.accounting_state='reconciled' AND a.estimated_nanos>0",
+                        [id.to_string()], |r| r.get::<_, i64>(0))?)
+                }).await.unwrap();
+                assert_eq!(settled, 1);
+                return;
+            }
+            tokio::time::timeout(Duration::from_secs(25), async move {
+                for _ in 0..requests {
+                    let candidate = loop {
+                        if let Some(candidate) = scope.gate.candidate() {
+                            break candidate;
+                        }
+                        assert!(!task.is_finished(), "run terminated before staging the expected verdict");
+                        tokio::task::yield_now().await;
+                    };
+                    assert!(store.read_organization(workspace.clone(), None).await.unwrap().is_none());
+                    assert!(!scope.gate.verdict(Uuid::new_v4(), true));
+                    assert!(scope.gate.verdict(candidate.receipt, true));
+                    assert!(!scope.gate.verdict(candidate.receipt, true));
+                }
                 let plan = task.await.unwrap().unwrap();
                 let saved = store
                     .read_organization(workspace.clone(), Some(plan))
                     .await
                     .unwrap()
                     .unwrap();
+                assert_eq!(saved["rows"].as_array().unwrap().len(), count);
+                let stages = store.read(move |db| {
+                    Ok(db.query_row("SELECT count(*) FROM organization_steps s JOIN inference_attempts a ON a.organization_step_id=s.id WHERE s.run_id=?1 AND s.state='validated' AND a.accounting_state='reconciled'",
+                        [id.to_string()], |r| r.get::<_, i64>(0))?)
+                }).await.unwrap();
+                assert_eq!(stages, requests as i64);
+                if count == 320 {
+                    // Model an interrupted final publication after all the checkpoints settled.
+                    store.write(move |db| {
+                        db.execute("UPDATE organization_runs SET state='running',finished_at=NULL WHERE id=?1",
+                            [id.to_string()])?;
+                        Ok(())
+                    }).await.unwrap();
+                    drop(store);
+                    store = loop {
+                        match Store::start(&database) {
+                            Ok(reopened) => break reopened,
+                            Err(crate::persistence::Error::Busy) => tokio::task::yield_now().await,
+                            Err(error) => panic!("could not reopen organization store: {error:?}"),
+                        }
+                    };
+                    let mut child = prepare(&store, &scope, sources, false, &HashSet::new()).await.unwrap();
+                    let graph = Graph::choose(&child);
+                    let manifest = child.manifest(&graph, strategy, budget, requests);
+                    assert!(store.organization_parent(id, workspace.clone(), manifest.clone()).await.unwrap());
+                    let child_id = Uuid::new_v4();
+                    store.begin_organization(child_id, workspace.clone(), scan,
+                        std::mem::take(&mut child.members), manifest, budget, Some(id), None).await.unwrap();
+                    let continued = tokio::spawn({
+                        let store = store.clone();
+                        let scope = scope.clone();
+                        async move { generate(&store, scope, child_id, child, graph, &Fake { invalid: false }, None, Some(id)).await }
+                    });
+                    for _ in 0..requests {
+                        loop {
+                            if let Some(candidate) = scope.gate.candidate() {
+                                assert!(scope.gate.verdict(candidate.receipt, true));
+                                break;
+                            }
+                            assert!(!continued.is_finished());
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                    let child_plan = continued.await.unwrap().unwrap();
+                    let result = store.read_organization(workspace.clone(), Some(child_plan)).await.unwrap().unwrap();
+                    assert_eq!(result["rows"].as_array().unwrap().len(), count);
+                    let reused = store.read(move |db| {
+                        Ok(db.query_row("SELECT count(*) FROM organization_steps s WHERE s.run_id=?1 AND s.reused_step_id IS NOT NULL
+                            AND NOT EXISTS (SELECT 1 FROM inference_attempts a WHERE a.organization_step_id=s.id)",
+                            [child_id.to_string()], |r| r.get::<_, i64>(0))?)
+                    }).await.unwrap();
+                    assert_eq!(reused, requests as i64);
+                }
                 let row = &saved["rows"][0];
                 assert_eq!(row["folder"], saved["folders"][0]["id"]);
                 assert_eq!(row["decision"], "pending");

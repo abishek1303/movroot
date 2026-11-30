@@ -355,11 +355,12 @@ export function App() {
             analysis={fileAnalysis}
             organization={tauriOrganization}
             filesystem={filesystem}
+            onBackToHistory={() => setTab("history")}
             onConfigure={openSettings}
             motionEnabled={tab === "organize" && motionEnabled}
           />
         </div>
-        {tab === "history" && (
+        <div hidden={tab !== "history"}>
           <HistoryScreen
             repository={tauriHistory}
             reopen={(parentRunId) => {
@@ -371,7 +372,7 @@ export function App() {
               picker.current?.open(undefined, intent);
             }}
           />
-        )}
+        </div>
       </main>
       <div className="discover-action-host" ref={setDiscoverActions} />
     </div>

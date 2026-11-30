@@ -54,7 +54,6 @@ pub fn run() {
             commands::organization::check_organization_plan,
             commands::analysis_run::file_analysis_session,
             commands::analysis_run::start_file_analysis_run,
-            commands::analysis_run::approve_file_analysis_run,
             commands::analysis_run::file_analysis_run_updates,
             commands::analysis_run::validate_file_analysis_results,
             commands::analysis_run::cancel_file_analysis_run,

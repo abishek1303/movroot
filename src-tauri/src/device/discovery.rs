@@ -51,6 +51,8 @@ pub struct Discovery {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) generation: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) workspace_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) next_offset: Option<usize>,
     examined: usize,
     unavailable: usize,
@@ -76,6 +78,7 @@ impl Discovery {
             status: ScanStatus::Cancelled,
             files: Vec::new(),
             generation: None,
+            workspace_id: None,
             next_offset: None,
             examined: 0,
             unavailable: 0,
@@ -95,6 +98,7 @@ pub(super) fn scan(
         status: ScanStatus::Complete,
         files: Vec::new(),
         generation: None,
+        workspace_id: None,
         next_offset: None,
         examined: 0,
         unavailable: 0,

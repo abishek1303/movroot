@@ -1,3 +1,4 @@
+import { summarizeAnalysis, unsupportedOutcome } from "../application/outcomes";
 import type { ExecutionAction } from "../../organization/application/execution";
 import type { OrganizationIntent } from "../../history/application/history";
 import type { OrganizationPort } from "../../organization/application/organization";
@@ -318,6 +319,13 @@ export function FileAnalysisPanel({
       setProgress((previous) => {
         const next = { ...previous };
         for (const [id, result] of results) {
+          const current = previous[id];
+          if (
+            current?.state === "finished" &&
+            "result" in current.attempt &&
+            current.attempt.dispatch === "dispatched"
+          )
+            continue;
           next[id] = {
             state: "finished",
             attempt: { dispatch: "local", result, receipt: receipts?.get(id) },
@@ -414,11 +422,21 @@ export function FileAnalysisPanel({
   const [paidRetries, setPaidRetries] = useState(new Set<FileId>());
   const [retryPage, setRetryPage] = useState(0);
 
-  async function startAnalysis(ids = selection) {
+  async function startAnalysis(ids = selection, cohort = ids) {
     if (parentRunId && !continuation) return;
     if (continuation) {
       const allowed = new Set(continuation.eligible);
       ids = ids.filter((id) => allowed.has(id));
+    }
+    if (!ids.length) {
+      setBatch(cohort);
+      setFilter(undefined);
+      setPage(0);
+      setFailure(undefined);
+      setMessage("");
+      setCancelledRun(false);
+      onAnalysisStarted();
+      return;
     }
     restoration.current?.abort();
     await controller.start(
@@ -455,7 +473,7 @@ export function FileAnalysisPanel({
           setFilter(undefined);
           setPage(0);
           onAnalysisStarted();
-          setBatch(ids);
+          setBatch(cohort);
           setProgress((previous) => ({
             ...previous,
             ...Object.fromEntries(
@@ -502,9 +520,7 @@ export function FileAnalysisPanel({
 
   const usage = analysis.usage();
   const outcomes = batch.map((id) => progress[id]);
-  const success = outcomes.filter(
-    (item) => item?.state === "finished" && "result" in item.attempt,
-  ).length;
+  const { total, unsupported, restored, success } = summarizeAnalysis(outcomes);
   const failed = outcomes.filter(
     (item) =>
       item?.state === "finished" &&
@@ -676,6 +692,7 @@ export function FileAnalysisPanel({
       item &&
       (item.state === "cancelled" ||
         item.state === "skipped" ||
+        (item.state === "excluded" && !unsupportedOutcome(item)) ||
         (item.state === "finished" && "error" in item.attempt))
     );
   });
@@ -696,8 +713,12 @@ export function FileAnalysisPanel({
     ? "running"
     : cancelledRun || cancelled
       ? "cancelled"
-      : success === batch.length
-        ? "complete"
+      : success === total
+        ? total === 0
+          ? "unsupported"
+          : restored === success
+            ? "restored"
+            : "complete"
         : success
           ? "partial"
           : "failed";
@@ -760,7 +781,9 @@ export function FileAnalysisPanel({
             Estimated session cost <b>{displayMoney(usage.estimated)}</b>
           </p>
           <ul className="analysis-outcomes">
-            <li>{success} successful</li>
+            <li>{restored} restored</li>
+            <li>{success - restored} newly analyzed</li>
+            <li>{unsupported} unsupported</li>
             <li>{failed} failed</li>
             <li>{skipped} skipped</li>
             <li>{cancelled} cancelled</li>
@@ -942,8 +965,8 @@ export function FileAnalysisPanel({
             <div className="analysis-cta">
               <button
                 className="primary"
-                disabled={deviceBusy || !pendingSelection.length}
-                onClick={() => void startAnalysis(pendingSelection)}
+                disabled={deviceBusy || !selection.length}
+                onClick={() => void startAnalysis(pendingSelection, selection)}
               >
                 <svg viewBox="0 0 24 24" aria-hidden="true">
                   <path d="M12 2c0 6-4 10-10 10 6 0 10 4 10 10 0-6 4-10 10-10-6 0-10-4-10-10Z" />
@@ -1157,8 +1180,9 @@ export function FileAnalysisPanel({
                 motion={motionEnabled}
                 phase={phase}
                 settled={settled}
-                total={batch.length}
+                total={total}
                 success={success}
+                outcomes={`${restored} restored · ${success - restored} newly analyzed · ${unsupported} unsupported · ${Math.max(0, total - success)} unresolved`}
               />
             )
           )}

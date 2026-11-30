@@ -24,6 +24,7 @@ export function DiscoveryScreen({
   organization,
   motionEnabled,
   onConfigure,
+  onBackToHistory,
   pickerRef,
   filesystem,
 }: {
@@ -33,6 +34,7 @@ export function DiscoveryScreen({
   organization: OrganizationPort;
   motionEnabled: boolean;
   onConfigure: () => void;
+  onBackToHistory: () => void;
   filesystem?: ReturnType<typeof useExecution>;
   pickerRef?: Ref<{
     open(parentRunId?: string, organization?: OrganizationIntent): void;
@@ -53,6 +55,7 @@ export function DiscoveryScreen({
   const restoreChooseFocus = useRef(false);
   const organize = useRef<HTMLElement>(null);
   const revision = useRef(0);
+  const [pendingHistory, setPendingHistory] = useState<OrganizationIntent>();
   const [listingVersion, setListingVersion] = useState(0);
   const [organizationIntent, setOrganizationIntent] =
     useState<OrganizationIntent>();
@@ -162,6 +165,7 @@ export function DiscoveryScreen({
               ? "Some items could not be listed."
               : "Only part of this folder could be scanned.",
       );
+      return result.value;
     }
   }
 
@@ -238,8 +242,20 @@ export function DiscoveryScreen({
       setReview(false);
       setScope(result.value.scope);
       setParentRunId(parentRunId);
+      setOrganizationIntent(undefined);
+      setPendingHistory(intent?.workspaceId ? intent : undefined);
+      const opened = await discover(result.value.scope);
+      if (!opened) return;
+      if (intent?.workspaceId && opened.workspaceId !== intent.workspaceId) {
+        setStatus(
+          opened.workspaceId
+            ? "Choose the original workspace used for this History run."
+            : "Could not verify this workspace. Refresh or choose the original workspace again.",
+        );
+        return;
+      }
+      setPendingHistory(undefined);
       setOrganizationIntent(intent);
-      await discover(result.value.scope);
       if (intent) setReview(true);
     } else {
       setStatus("Folder selection cancelled.");
@@ -499,6 +515,20 @@ export function DiscoveryScreen({
                   : "Leave unresolved change as is"}
               </button>
             )}
+          {pendingHistory && (
+            <div>
+              <button
+                type="button"
+                disabled={selecting || scanning}
+                onClick={() => void selectFolder(undefined, pendingHistory)}
+              >
+                Choose original workspace
+              </button>
+              <button type="button" onClick={onBackToHistory}>
+                Back to History
+              </button>
+            </div>
+          )}
           {filesystem && (
             <ExecutionStatus
               status={filesystem.status}

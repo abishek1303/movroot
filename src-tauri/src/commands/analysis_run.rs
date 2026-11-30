@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tauri::{Manager, WebviewWindow};
-use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogResult};
 use uuid::Uuid;
 
 #[derive(Deserialize, Serialize)]
@@ -97,7 +96,7 @@ pub(crate) fn start_file_analysis_run(
         .map_err(|_| DeviceError::Unavailable)?
         .clone();
     let _device_read = window.state::<DeviceState>().mutation_read_lease()?;
-    let (label, sources) = window.state::<DeviceState>().scoped_selection(
+    let (_, sources) = window.state::<DeviceState>().scoped_selection(
         request.scope_id,
         request.listing_generation,
         &request.file_ids,
@@ -126,7 +125,6 @@ pub(crate) fn start_file_analysis_run(
             window,
             active,
             store,
-            label,
             sources,
             request.image_mode,
             request.budget_nanos,
@@ -135,25 +133,6 @@ pub(crate) fn start_file_analysis_run(
         ));
     }
     Ok(binding)
-}
-
-#[tauri::command]
-pub(crate) fn approve_file_analysis_run(
-    window: WebviewWindow,
-    binding: Binding,
-) -> Result<(), DeviceError> {
-    let active = lookup(&window, binding)?;
-    let slot = super::file_analysis::ReviewSlot::acquire()?;
-    let message = active.begin_review()?;
-    window.dialog().message(message).title("Allow external analysis?").parent(&window)
-        .buttons(MessageDialogButtons::OkCancelCustom("Allow and analyze".into(), "Cancel".into()))
-        .show_with_result(move |result| {
-            let _slot = slot;
-            let accepted = matches!(result, MessageDialogResult::Ok)
-                || matches!(result, MessageDialogResult::Custom(ref label) if label == "Allow and analyze");
-            active.approve(accepted);
-        });
-    Ok(())
 }
 
 #[tauri::command]
