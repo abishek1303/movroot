@@ -1167,56 +1167,137 @@ impl Prepared {
             .organization_base_provenance(base)
             .await
             .map_err(|_| "persistenceUnavailable")?;
-        let mut protected = HashSet::new();
-        for row in saved["rows"].as_array().into_iter().flatten() {
-            if !matches!(row["decision"].as_str(), Some("accepted" | "rejected")) {
+        let settled = store
+            .settled_organization_members(base)
+            .await
+            .map_err(|_| "persistenceUnavailable")?;
+        let created = store
+            .organization_created_folders(base)
+            .await
+            .map_err(|_| "persistenceUnavailable")?;
+        let probe = self.sources.first().map(|(source, _)| source);
+        let folder_rows = saved["folders"].as_array().ok_or("invalidPlan")?;
+        let by_id = folder_rows
+            .iter()
+            .filter_map(|f| Some((f["id"].as_str()?, f)))
+            .collect::<HashMap<_, _>>();
+        let mut ordered = Vec::new();
+        for folder in folder_rows {
+            let mut parts = vec![folder["name"].as_str().ok_or("invalidPlan")?];
+            let mut cursor = folder["parent"].as_str();
+            while let Some(id) = cursor {
+                if parts.len() == 3 {
+                    return Err("invalidPlan");
+                }
+                let parent = by_id.get(id).ok_or("invalidPlan")?;
+                parts.push(parent["name"].as_str().ok_or("invalidPlan")?);
+                cursor = parent["parent"].as_str();
+            }
+            parts.reverse();
+            ordered.push((parts, folder));
+        }
+        ordered.sort_by_key(|(parts, folder)| (parts.len(), folder["id"].as_str()));
+        let mut retained = HashSet::new();
+        let mut allowed = HashMap::new();
+        for (parts, folder) in ordered {
+            let id = folder["id"].as_str().ok_or("invalidPlan")?;
+            let parent = folder["parent"].as_str();
+            if parent.is_some_and(|id| !retained.contains(id)) {
                 continue;
             }
-            let id = row["file"].as_str().ok_or("invalidPlan")?;
-            if let Some(member) = self.members.iter_mut().find(|m| {
-                m.file == id
-                    && row["version"] == m.version
-                    && m.result.is_some_and(|result| {
-                        prior.get(id).is_some_and(|old| *old == result.to_string())
-                    })
-            }) {
-                member.inherited = true;
-                protected.insert(member.alias.clone());
-                self.inherited.push(row.clone());
-            }
-        }
-        self.cards.retain(|card| {
-            card["ref"]
-                .as_str()
-                .is_none_or(|id| !protected.contains(id))
-        });
-        let folder_rows = saved["folders"].as_array().ok_or("invalidPlan")?;
-        let mut allowed = HashMap::new();
-        for (index, folder) in folder_rows.iter().enumerate() {
-            let id = folder["id"].as_str().ok_or("invalidPlan")?;
+            let name = folder["name"].as_str().ok_or("invalidPlan")?;
+            let Some(probe) = probe else { continue };
+            let Ok(observed) = probe.probe_destination(&parts) else {
+                continue;
+            };
             let mut copy = folder.clone();
             copy["origin"] = json!("base");
-            if folder["kind"] == "existing" {
-                copy["identity"] = json!(
-                    store
-                        .organization_folder_identity(base, id.into())
-                        .await
-                        .map_err(|_| "persistenceUnavailable")?
-                );
+            match observed {
+                crate::device::Destination::Directory(identity) => {
+                    let matches = if folder["kind"] == "existing" {
+                        store
+                            .organization_folder_identity(base, id.into())
+                            .await
+                            .map_err(|_| "persistenceUnavailable")?
+                            .is_some_and(|proof| proof == identity)
+                    } else {
+                        created.get(id).is_some_and(|proof| {
+                            probe
+                                .folder_proofs(&parts)
+                                .ok()
+                                .and_then(|mut v| v.pop())
+                                .as_ref()
+                                == Some(proof)
+                        })
+                    };
+                    if !matches {
+                        continue;
+                    }
+                    copy["kind"] = json!("existing");
+                    copy["identity"] = json!(identity);
+                }
+                crate::device::Destination::Missing
+                    if folder["kind"] == "create" && !created.contains_key(id) => {}
+                _ => continue,
             }
+            retained.insert(id);
             self.frozen.push(copy);
-            let parent = folder["parent"].as_str();
-            let name = folder["name"].as_str().ok_or("invalidPlan")?;
             if private(name) || parent.is_some_and(|id| !allowed.contains_key(id)) {
                 continue;
             }
-            let alias = format!("d{}", index + 1);
+            let alias = format!("d{}", allowed.len() + 1);
             self.locked.push(
                 json!({"id":alias,"name":name,"parent":parent.and_then(|id|allowed.get(id)),
                 "rule":"Previously approved folder","durable":id}),
             );
             allowed.insert(id, alias);
         }
+        let mut members = self
+            .members
+            .iter_mut()
+            .map(|member| (member.file.clone(), member))
+            .collect::<HashMap<_, _>>();
+        let mut protected = HashSet::new();
+        for row in saved["rows"].as_array().into_iter().flatten() {
+            if !matches!(row["decision"].as_str(), Some("accepted" | "rejected")) {
+                continue;
+            }
+            let id = row["file"].as_str().ok_or("invalidPlan")?;
+            let Some(member) = members.get_mut(id) else {
+                continue;
+            };
+            if !member
+                .result
+                .is_some_and(|result| prior.get(id).is_some_and(|old| *old == result.to_string()))
+            {
+                continue;
+            }
+            let relocated =
+                row["decision"] == "accepted" && settled.get(id) == Some(&member.version);
+            if !relocated && row["version"] != member.version {
+                continue;
+            }
+            if row["decision"] == "accepted"
+                && row["folder"]
+                    .as_str()
+                    .is_some_and(|folder| !retained.contains(folder))
+            {
+                continue;
+            }
+            let mut inherited = row.clone();
+            if relocated {
+                inherited["stem"] = Value::Null;
+                inherited["useStem"] = json!(false);
+            }
+            member.inherited = true;
+            protected.insert(member.alias.clone());
+            self.inherited.push(inherited);
+        }
+        self.cards.retain(|card| {
+            card["ref"]
+                .as_str()
+                .is_none_or(|id| !protected.contains(id))
+        });
         Ok(())
     }
 }

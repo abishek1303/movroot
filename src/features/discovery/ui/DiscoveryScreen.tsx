@@ -1,3 +1,6 @@
+import type { useExecution } from "../../organization/ui/useExecution";
+import type { ExecutionAction } from "../../organization/application/execution";
+import { ExecutionStatus } from "../../organization/ui/ExecutionStatus";
 import type { OrganizationIntent } from "../../history/application/history";
 import type { OrganizationPort } from "../../organization/application/organization";
 import { DiscoverPopover } from "./DiscoverPopover";
@@ -22,6 +25,7 @@ export function DiscoveryScreen({
   motionEnabled,
   onConfigure,
   pickerRef,
+  filesystem,
 }: {
   actionHost: HTMLDivElement | null;
   device: DeviceAdapter;
@@ -29,6 +33,7 @@ export function DiscoveryScreen({
   organization: OrganizationPort;
   motionEnabled: boolean;
   onConfigure: () => void;
+  filesystem?: ReturnType<typeof useExecution>;
   pickerRef?: Ref<{
     open(parentRunId?: string, organization?: OrganizationIntent): void;
   }>;
@@ -166,11 +171,54 @@ export function DiscoveryScreen({
     },
   }));
 
+  async function execute(action: ExecutionAction) {
+    if (!scope || !listing?.generation || !filesystem || filesystem.busy)
+      return;
+    const selectionRevision = revision.current;
+    discardPreview();
+    const changed = await filesystem.start(
+      { scopeId: scope.scopeId, listingGeneration: listing.generation },
+      action,
+    );
+    if (changed && selectionRevision === revision.current) {
+      await discover(scope);
+      setReview(true);
+    }
+  }
+
+  async function reconcile() {
+    const runId = organizationIntent?.inspectRun;
+    if (!runId || !scope || !listing?.generation || !filesystem) return;
+    const action =
+      organizationIntent?.closeStep === undefined
+        ? { kind: "inspect" as const }
+        : {
+            kind: "closeUnresolved" as const,
+            stepId: organizationIntent.closeStep,
+          };
+    if (
+      await filesystem.reconcile(
+        { scopeId: scope.scopeId, listingGeneration: listing.generation },
+        runId,
+        action,
+      )
+    ) {
+      setOrganizationIntent(undefined);
+      await discover(scope);
+    }
+  }
+
   async function selectFolder(
     parentRunId?: string,
     intent?: OrganizationIntent,
   ) {
-    if (selecting || scan.current || analysisBusy || reset) {
+    if (
+      selecting ||
+      scan.current ||
+      analysisBusy ||
+      reset ||
+      filesystem?.busy
+    ) {
       setStatus(
         "Finish or cancel the current operation before choosing another folder.",
       );
@@ -438,41 +486,70 @@ export function DiscoveryScreen({
           {!scanning && listing?.files.length === 0 && (
             <p>No files discovered.</p>
           )}
-          {scope && listing && listing.files.length > 0 && (
-            <FileAnalysisPanel
-              key={listingVersion}
-              actionHost={actionHost}
-              analysis={analysis}
-              organization={organization}
-              organizationIntent={organizationIntent}
-              onConfigure={onConfigure}
-              scope={scope.scopeId}
-              files={listing.files}
-              generation={listing.generation}
-              parentRunId={parentRunId}
-              deviceBusy={selecting || reset || scanning || previewing}
-              review={review}
-              onReview={setReview}
-              onBusy={setAnalysisBusy}
-              resetSignal={resetController.signal}
-              motionEnabled={motionEnabled}
-              onAnalysisStarted={() => setDiscoveredCount(undefined)}
-              discovering={discoveredCount !== undefined}
-              onDiscover={() => setDiscoveredCount(listing.files.length)}
-              folder={scope.label}
-              onPreview={requestPreview}
-              preview={preview}
-              onPreviewLoad={() =>
-                setStatus((current) =>
-                  current === "Loading generated preview…" ? "" : current,
-                )
-              }
-              onPreviewError={() => {
-                discardPreview();
-                setStatus("Could not display the generated preview.");
-              }}
+          {filesystem &&
+            organizationIntent?.inspectRun &&
+            listing?.generation && (
+              <button
+                type="button"
+                disabled={filesystem.busy || scanning}
+                onClick={() => void reconcile()}
+              >
+                {organizationIntent.closeStep === undefined
+                  ? "Check current state"
+                  : "Leave unresolved change as is"}
+              </button>
+            )}
+          {filesystem && (
+            <ExecutionStatus
+              status={filesystem.status}
+              error={filesystem.error}
+              cancel={() => void filesystem.cancel()}
             />
           )}
+          {scope &&
+            listing &&
+            (listing.files.length > 0 || organizationIntent?.undoRun) && (
+              <FileAnalysisPanel
+                key={listingVersion}
+                actionHost={actionHost}
+                analysis={analysis}
+                organization={organization}
+                organizationIntent={organizationIntent}
+                onExecute={filesystem ? execute : undefined}
+                onConfigure={onConfigure}
+                scope={scope.scopeId}
+                files={listing.files}
+                generation={listing.generation}
+                parentRunId={parentRunId}
+                deviceBusy={
+                  selecting ||
+                  reset ||
+                  scanning ||
+                  previewing ||
+                  !!filesystem?.busy
+                }
+                review={review}
+                onReview={setReview}
+                onBusy={setAnalysisBusy}
+                resetSignal={resetController.signal}
+                motionEnabled={motionEnabled}
+                onAnalysisStarted={() => setDiscoveredCount(undefined)}
+                discovering={discoveredCount !== undefined}
+                onDiscover={() => setDiscoveredCount(listing.files.length)}
+                folder={scope.label}
+                onPreview={requestPreview}
+                preview={preview}
+                onPreviewLoad={() =>
+                  setStatus((current) =>
+                    current === "Loading generated preview…" ? "" : current,
+                  )
+                }
+                onPreviewError={() => {
+                  discardPreview();
+                  setStatus("Could not display the generated preview.");
+                }}
+              />
+            )}
         </div>
       )}
     </section>

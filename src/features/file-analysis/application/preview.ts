@@ -19,12 +19,6 @@ export type Draft = { name: string; destination: string };
 export type Drafts = Partial<Record<FileId, Draft>>;
 type Category = (result: SemanticFileAnalysis) => string | undefined;
 
-export function categoryForResult(result: SemanticFileAnalysis) {
-  return result.uncertainty.length
-    ? undefined
-    : categoryByPresentation[result.presentation];
-}
-
 export function suggestedDrafts(
   files: File[],
   progress: Results,

@@ -147,6 +147,14 @@ impl Root {
         &self,
         resource: &super::discovery::Resource,
     ) -> Result<(std::fs::File, u64), DeviceError> {
+        if !resource.parents.is_empty() {
+            let parent =
+                super::mutation::tracked_parent(self, &resource.parents, &resource.parent_proofs)?;
+            let mut local = resource.clone();
+            local.parents.clear();
+            local.parent_proofs.clear();
+            return parent.open_file(&local);
+        }
         let before = fs::statat(&self._fd, &resource.name, fs::AtFlags::SYMLINK_NOFOLLOW).map_err(
             |error| {
                 if error == Errno::NOENT {
@@ -196,6 +204,14 @@ impl Root {
         file: &std::fs::File,
         resource: &super::discovery::Resource,
     ) -> Result<u64, DeviceError> {
+        if !resource.parents.is_empty() {
+            let parent =
+                super::mutation::tracked_parent(self, &resource.parents, &resource.parent_proofs)?;
+            let mut local = resource.clone();
+            local.parents.clear();
+            local.parent_proofs.clear();
+            return parent.verify_file(file, &local);
+        }
         Self::require_file(&fs::fstat(file).map_err(io_error)?, resource)
     }
 }
@@ -220,6 +236,58 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
         assert!(accepted);
         assert!(rejected);
+    }
+
+    #[test]
+    fn exclusive_rename_flags_preserve_occupied_target_and_reject_symlink_ancestors() {
+        // These Darwin constants are present in the SDK's sys/stdio.h.
+        const RENAME_NOFOLLOW_ANY: u32 = 0x10;
+        const RENAME_RESOLVE_BENEATH: u32 = 0x20;
+        let base = Path::new("/private/tmp").join(format!("movroot-{}", uuid::Uuid::new_v4()));
+        struct Fixture(std::path::PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        std::fs::create_dir(&base).unwrap();
+        let dir = Fixture(base);
+        let workspace = dir.0.join("workspace");
+        let outside = dir.0.join("outside");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(workspace.join("source"), b"source").unwrap();
+        std::fs::write(workspace.join("occupied"), b"occupied").unwrap();
+        symlink(&outside, workspace.join("alias")).unwrap();
+        let root = Root::open(&workspace).unwrap();
+        let rename = |target: &std::ffi::CStr| {
+            let fd = root._fd.as_raw_fd();
+            // Both C strings and the pinned root descriptor remain live for the call.
+            let status = unsafe {
+                libc::renameatx_np(
+                    fd,
+                    c"source".as_ptr(),
+                    fd,
+                    target.as_ptr(),
+                    libc::RENAME_EXCL | RENAME_NOFOLLOW_ANY | RENAME_RESOLVE_BENEATH,
+                )
+            };
+            if status == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error().raw_os_error().unwrap())
+            }
+        };
+        assert_eq!(rename(c"occupied"), Err(libc::EEXIST));
+        assert_eq!(rename(c"alias/target"), Err(libc::ELOOP));
+        assert_eq!(
+            std::fs::read(workspace.join("occupied")).unwrap(),
+            b"occupied"
+        );
+        assert!(!outside.join("target").exists());
+        rename(c"vacant").unwrap();
+        assert_eq!(std::fs::read(workspace.join("vacant")).unwrap(), b"source");
+        assert!(!workspace.join("source").exists());
     }
 
     #[test]
@@ -368,5 +436,193 @@ impl Root {
             owned = Some(fd);
         }
         Err(DeviceError::InvalidRequest)
+    }
+}
+
+impl Root {
+    pub(super) fn mutation_supported(&self) -> Result<(), DeviceError> {
+        let mut request = libc::attrlist {
+            bitmapcount: 5,
+            reserved: 0,
+            commonattr: 0,
+            volattr: libc::ATTR_VOL_INFO | libc::ATTR_VOL_CAPABILITIES,
+            dirattr: 0,
+            fileattr: 0,
+            forkattr: 0,
+        };
+        let mut response = [0_u32; 9];
+        // The result is a length followed by the capabilities and valid arrays.
+        let result = unsafe {
+            libc::fgetattrlist(
+                self._fd.as_raw_fd(),
+                (&mut request as *mut libc::attrlist).cast(),
+                response.as_mut_ptr().cast(),
+                std::mem::size_of_val(&response),
+                0,
+            )
+        };
+        let bit = libc::VOL_CAP_INT_RENAME_EXCL;
+        if result == 0 && response[0] == 36 && response[2] & response[6] & bit != 0 {
+            Ok(())
+        } else {
+            Err(DeviceError::UnsupportedResource)
+        }
+    }
+
+    pub(super) fn mutation_resource(
+        &self,
+        name: &str,
+    ) -> Result<Option<super::Resource>, DeviceError> {
+        if !crate::organization::model::valid_component(name) {
+            return Err(DeviceError::InvalidRequest);
+        }
+        let info = match fs::statat(&self._fd, name, fs::AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(info) => info,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(io_error(error)),
+        };
+        if info.st_dev != fs::fstat(&self._fd).map_err(io_error)?.st_dev
+            || info.st_nlink != 1
+            || info.st_flags & 0x4000_0000 != 0
+            || fs::FileType::from_raw_mode(info.st_mode) != fs::FileType::RegularFile
+        {
+            return Err(DeviceError::UnsupportedResource);
+        }
+        let resource = super::Resource {
+            id: uuid::Uuid::nil(),
+            name: name.into(),
+            parents: Vec::new(),
+            parent_proofs: Vec::new(),
+            identity: identity(&info),
+            size: info.st_size.try_into().ok(),
+        };
+        let (file, _) = self.open_file(&resource)?;
+        exact_leaf(file.as_raw_fd(), name)?;
+        Ok(Some(resource))
+    }
+
+    pub(super) fn mutation_absent(&self, name: &str) -> Result<bool, DeviceError> {
+        if !crate::organization::model::valid_component(name) {
+            return Err(DeviceError::InvalidRequest);
+        }
+        self.destination_absent(name)
+    }
+
+    pub(super) fn mutation_rename(
+        &self,
+        source: &super::Resource,
+        anchor: &Root,
+        from: &str,
+        _destination: Option<&Root>,
+        target: &str,
+        digest: &[u8; 32],
+        cancel: &std::sync::atomic::AtomicBool,
+        claim: impl FnOnce() -> bool,
+    ) -> Result<(), DeviceError> {
+        const RENAME_NOFOLLOW_ANY: u32 = 0x10;
+        const RENAME_RESOLVE_BENEATH: u32 = 0x20;
+        let (mut file, length) = self.open_file(source)?;
+        if super::read::digest_handle(&mut file, length, cancel, std::time::Instant::now())?
+            != *digest
+        {
+            return Err(DeviceError::ResourceChanged);
+        }
+        if self
+            .mutation_resource(source.name.to_str().ok_or(DeviceError::InvalidRequest)?)?
+            .is_none_or(|present| present.identity != source.identity)
+        {
+            return Err(DeviceError::ResourceChanged);
+        }
+        let from = std::ffi::CString::new(from).map_err(|_| DeviceError::InvalidRequest)?;
+        let to = std::ffi::CString::new(target).map_err(|_| DeviceError::InvalidRequest)?;
+        self.verify_file(&file, source)?;
+        if !claim() {
+            return Err(DeviceError::Cancelled);
+        }
+        let fd = anchor._fd.as_raw_fd();
+        // Both validated relative paths are rooted at the pinned descriptor. The live
+        // source handle pins its identity for comparison, not its name binding.
+        let status = unsafe {
+            libc::renameatx_np(
+                fd,
+                from.as_ptr(),
+                fd,
+                to.as_ptr(),
+                libc::RENAME_EXCL | RENAME_NOFOLLOW_ANY | RENAME_RESOLVE_BENEATH,
+            )
+        };
+        if status == 0 {
+            Ok(())
+        } else {
+            match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::EEXIST) => Err(DeviceError::TargetOccupied),
+                Some(libc::ENOTSUP | libc::EINVAL) => Err(DeviceError::UnsupportedResource),
+                Some(libc::EACCES | libc::EPERM) => Err(DeviceError::PermissionDenied),
+                _ => Err(DeviceError::Unavailable),
+            }
+        }
+    }
+}
+
+fn exact_leaf(fd: std::os::fd::RawFd, name: &str) -> Result<(), DeviceError> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut native_path = [0u8; libc::PATH_MAX as usize];
+    // The path establishes spelling, never authority or an access path.
+    let status = unsafe { libc::fcntl(fd, libc::F_GETPATH, native_path.as_mut_ptr()) };
+    if status == 0
+        && std::ffi::CStr::from_bytes_until_nul(&native_path)
+            .ok()
+            .and_then(|v| Path::new(std::ffi::OsStr::from_bytes(v.to_bytes())).file_name())
+            .is_some_and(|v| v.as_bytes() == name.as_bytes())
+    {
+        Ok(())
+    } else {
+        Err(DeviceError::ResourceChanged)
+    }
+}
+
+impl Root {
+    pub(super) fn mutation_child(&self, name: &str) -> Result<Self, DeviceError> {
+        let fd = fs::openat(
+            &self._fd,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| {
+            if error == Errno::NOENT {
+                DeviceError::UnknownFile
+            } else {
+                io_error(error)
+            }
+        })?;
+        let info = fs::fstat(&fd).map_err(io_error)?;
+        if info.st_dev != fs::fstat(&self._fd).map_err(io_error)?.st_dev
+            || info.st_flags & 0x4000_0000 != 0
+        {
+            return Err(DeviceError::UnsupportedResource);
+        }
+        exact_leaf(fd.as_raw_fd(), name)?;
+        let child = Self { _fd: fd };
+        let (named_device, named_inode) = {
+            let info =
+                fs::statat(&self._fd, name, fs::AtFlags::SYMLINK_NOFOLLOW).map_err(io_error)?;
+            (info.st_dev, info.st_ino)
+        };
+        if (info.st_dev, info.st_ino) != (named_device, named_inode) {
+            return Err(DeviceError::ResourceChanged);
+        }
+        Ok(child)
+    }
+
+    pub(super) fn mutation_mkdir(&self, name: &str) -> Result<Self, DeviceError> {
+        fs::mkdirat(&self._fd, name, Mode::from_bits_truncate(0o777)).map_err(|error| {
+            if error == Errno::EXIST {
+                DeviceError::TargetOccupied
+            } else {
+                io_error(error)
+            }
+        })?;
+        self.mutation_child(name)
     }
 }

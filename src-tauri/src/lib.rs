@@ -1,6 +1,7 @@
 mod analysis;
 mod commands;
 mod device;
+mod execution;
 mod inference;
 mod organization;
 mod persistence;
@@ -29,12 +30,17 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(device::DeviceState::default())
+        .manage(commands::execution::Registry::default())
         .manage(analysis::run::Registry::default())
         .manage(commands::file_analysis::CacheGate::default())
         .manage(inference::State::default())
         .manage(commands::organization::Registry::default())
         .invoke_handler(tauri::generate_handler![
             commands::device::select_device_scope,
+            commands::execution::start_organization_execution,
+            commands::execution::organization_execution_updates,
+            commands::execution::cancel_organization_execution,
+            commands::execution::reconcile_organization_execution,
             commands::organization::start_organization_run,
             commands::organization::organization_run_updates,
             commands::organization::validate_organization_results,
@@ -43,6 +49,7 @@ pub fn run() {
             commands::organization::edit_organization_plan,
             commands::organization::accept_organization_moves,
             commands::organization::add_organization_folder,
+            commands::organization::bind_organization_current_folder,
             commands::organization::approve_organization_plan,
             commands::organization::check_organization_plan,
             commands::analysis_run::file_analysis_session,

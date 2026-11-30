@@ -21,6 +21,9 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0002_history.sql"),
     include_str!("migrations/0003_scalable_inference.sql"),
     include_str!("migrations/0004_semantic_organization.sql"),
+    include_str!("migrations/0005_filesystem_execution.sql"),
+    include_str!("migrations/0006_relocated_result_refs.sql"),
+    include_str!("migrations/0007_execution_dependencies.sql"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,6 +145,8 @@ fn open(directory: &Path) -> Result<(File, Connection)> {
     let mut connection = Connection::open(directory.join("movroot.sqlite3"))?;
     connection.busy_timeout(Duration::from_secs(2))?;
     connection.pragma_update(None, "synchronous", "EXTRA")?;
+    #[cfg(target_os = "macos")]
+    connection.pragma_update(None, "fullfsync", true)?;
     connection.pragma_update(None, "foreign_keys", true)?;
     migrate(&mut connection, MIGRATIONS)?;
     connection.pragma_update(None, "journal_mode", "DELETE")?;
@@ -291,6 +296,18 @@ fn recover(connection: &mut Connection) -> Result<()> {
          WHERE state = 'running'",
         [recovered_at],
     )?;
+    transaction.execute(
+        "UPDATE filesystem_steps SET state = 'skipped', error_code = 'processExit',
+             settled_at = ?1
+         WHERE state = 'queued'
+           AND run_id IN (SELECT id FROM filesystem_runs WHERE state = 'running')",
+        [recovered_at],
+    )?;
+    transaction.execute(
+        "UPDATE filesystem_runs SET state = 'interrupted', finished_at = ?1,
+             stop_reason = 'processExit' WHERE state = 'running'",
+        [recovered_at],
+    )?;
     transaction.commit()?;
     Ok(())
 }
@@ -328,6 +345,13 @@ mod tests {
                     .unwrap();
                 assert_eq!(actual, expected, "{pragma}");
             }
+            #[cfg(target_os = "macos")]
+            assert_eq!(
+                connection
+                    .pragma_query_value(None, "fullfsync", |row| row.get::<_, i32>(0))
+                    .unwrap(),
+                1
+            );
             assert!(matches!(open(&directory.0), Err(Error::Busy)));
             drop(connection);
             lock.unlock().unwrap();
@@ -344,6 +368,61 @@ mod tests {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
         assert_eq!(version, VERSION + 1);
+    }
+
+    #[test]
+    fn filesystem_migration_preserves_approvals_and_recovers_only_unissued_rows() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection
+            .pragma_update(None, "foreign_keys", true)
+            .unwrap();
+        migrate(&mut connection, &MIGRATIONS[..4]).unwrap();
+        connection.execute_batch(
+            "INSERT INTO workspaces(id,root_key,label,created_at,last_opened_at)
+                 VALUES ('w',X'01','Fixture',1,1);
+             INSERT INTO discovery_runs(id,workspace_id,started_at,finished_at,status,examined,unavailable,file_count)
+                 VALUES (1,'w',1,1,'complete',0,0,0);
+             INSERT INTO organization_runs(id,workspace_id,scan_id,process_id,state,budget_nanos,manifest_json,started_at,finished_at)
+                 VALUES ('m4','w',1,'process','completed',1,'{}',1,1);
+             INSERT INTO organization_plans(id,run_id,completeness,created_at)
+                 VALUES ('p','m4','complete',1);
+             INSERT INTO organization_validations VALUES ('v','p',0,1,1,zeroblob(32),'clear','{}');
+             UPDATE organization_plans
+                 SET approved_at=1,approval_sha256=zeroblob(32),approval_json='{}',validation_id='v';"
+        ).unwrap();
+        migrate(&mut connection, MIGRATIONS).unwrap();
+        connection.execute_batch(
+            "INSERT INTO filesystem_runs(
+                id,request_id,workspace_id,plan_id,approval_sha256,edit_revision,validation_id,
+                kind,state,process_id,policy_version,authorization_sha256,origin_scope_id,
+                origin_listing_generation,authorized_at)
+             VALUES ('r','request','w','p',zeroblob(32),0,'v','apply','running','process',
+                     1,zeroblob(32),'scope','generation',1);
+             INSERT INTO filesystem_steps(run_id,ordinal,kind,folder_id,to_path_json,state,attempted_at)
+                 VALUES ('r',0,'mkdir','f1','[\"A\"]','intent',1),
+                        ('r',1,'mkdir','f2','[\"B\"]','queued',NULL);"
+        ).unwrap();
+        recover(&mut connection).unwrap();
+        recover(&mut connection).unwrap();
+        let result: (String, String, String, String) = connection
+            .query_row(
+                "SELECT r.state,a.state,b.state,p.approval_json
+             FROM filesystem_runs r JOIN filesystem_steps a ON a.run_id=r.id AND a.ordinal=0
+             JOIN filesystem_steps b ON b.run_id=r.id AND b.ordinal=1
+             JOIN organization_plans p ON p.id=r.plan_id",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            (
+                "interrupted".into(),
+                "intent".into(),
+                "skipped".into(),
+                "{}".into()
+            )
+        );
     }
 
     const LOCK_PATH: &str = "MOVROOT_TEST_LOCK_DIRECTORY";
@@ -613,4 +692,5 @@ mod tests {
     }
 }
 
+pub(crate) mod execution;
 pub(crate) mod organization;

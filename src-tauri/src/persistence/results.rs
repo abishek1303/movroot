@@ -36,6 +36,7 @@ impl Store {
                 "SELECT a.id, a.state, a.format, a.coverage_json, a.semantic_json, v.source_sha256, v.id
                  FROM files f JOIN file_versions v ON v.file_id = f.id
                  JOIN analysis_results a ON a.file_version_id = v.id
+                    OR a.id IN (SELECT analysis_result_id FROM published_file_result_refs WHERE file_version_id=v.id)
                  JOIN analysis_profiles p ON p.id = a.profile_id
                  WHERE f.workspace_id = ?1 AND f.object_key = ?2 AND v.stat_stamp = ?3
                    AND f.removed_at IS NULL AND v.superseded_at IS NULL
@@ -67,7 +68,8 @@ impl Store {
     pub(crate) async fn quarantine(&self, id: Uuid, version: String) -> Result<()> {
         self.write(move |transaction| {
             transaction.execute(
-                "DELETE FROM analysis_results WHERE id = ?1 AND file_version_id = ?2",
+                "DELETE FROM analysis_results WHERE id = ?1 AND (file_version_id = ?2 OR id IN (
+                    SELECT analysis_result_id FROM published_file_result_refs WHERE file_version_id=?2))",
                 params![id.to_string(), version],
             )?;
             Ok(())
@@ -165,6 +167,7 @@ mod tests {
             let store = Store::start(std::path::Path::new(&directory)).unwrap();
             let workspace = store
                 .reconcile(Scan {
+                    missing_tracked: vec![],
                     root_key: vec![1],
                     label: "Crash fixture".into(),
                     status: "complete",
@@ -172,6 +175,9 @@ mod tests {
                     examined: 1,
                     unavailable: 0,
                     files: vec![Observation {
+                        parents: vec![],
+                        parent_proofs: vec![],
+                        exact_leaf: None,
                         object_key: vec![1],
                         name_key: b"file.txt".to_vec(),
                         display_name: "file.txt".into(),
@@ -395,7 +401,10 @@ impl Store {
                 "SELECT f.object_key FROM files f JOIN file_versions v ON v.file_id = f.id
                  WHERE f.workspace_id = ?1 AND f.removed_at IS NULL AND v.superseded_at IS NULL
                    AND EXISTS (
-                      SELECT 1 FROM analysis_results a JOIN analysis_profiles p ON p.id = a.profile_id
+                      SELECT 1 FROM (
+                          SELECT file_version_id,profile_id,representation FROM analysis_results WHERE state='staged'
+                          UNION ALL SELECT file_version_id,profile_id,representation FROM published_file_result_refs
+                      ) a JOIN analysis_profiles p ON p.id = a.profile_id
                       WHERE a.file_version_id = v.id AND a.representation IN ('standard', ?5)
                         AND p.provider_key = ?6 AND p.model_key = ?2 AND p.semantic_schema = ?3
                         AND p.pipeline_revision = ?4

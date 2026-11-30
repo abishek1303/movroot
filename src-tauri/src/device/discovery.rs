@@ -26,6 +26,8 @@ pub(super) enum Entry {
 pub struct FileMetadata {
     pub(super) file_id: Uuid,
     display_name: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    parent_path: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     extension: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -52,6 +54,8 @@ pub struct Discovery {
     pub(super) next_offset: Option<usize>,
     examined: usize,
     unavailable: usize,
+    #[serde(skip)]
+    missing_tracked: Vec<Vec<u8>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) persistence: Option<&'static str>,
 }
@@ -62,6 +66,8 @@ pub(super) struct Resource {
     pub name: OsString,
     pub identity: super::Identity,
     pub size: Option<u64>,
+    pub parents: Vec<String>,
+    pub parent_proofs: super::mutation::Parents,
 }
 
 impl Discovery {
@@ -73,6 +79,7 @@ impl Discovery {
             next_offset: None,
             examined: 0,
             unavailable: 0,
+            missing_tracked: Vec::new(),
             persistence: None,
         }
     }
@@ -81,6 +88,7 @@ impl Discovery {
 pub(super) fn scan(
     root: &Root,
     cancelled: &AtomicBool,
+    tracked: Vec<crate::persistence::catalog::Tracked>,
 ) -> Result<(Discovery, Vec<Resource>), DeviceError> {
     let started = Instant::now();
     let mut result = Discovery {
@@ -90,10 +98,34 @@ pub(super) fn scan(
         next_offset: None,
         examined: 0,
         unavailable: 0,
+        missing_tracked: Vec::new(),
         persistence: None,
     };
     let mut entries = Vec::new();
 
+    if tracked.len() > MAX_FILES {
+        result.status = ScanStatus::Truncated;
+    }
+    for item in tracked.into_iter().take(MAX_FILES) {
+        if cancelled.load(Ordering::Acquire) || started.elapsed() >= Duration::from_secs(10) {
+            result.status = ScanStatus::Truncated;
+            break;
+        }
+        result.examined += 1;
+        let parent = super::mutation::tracked_parent(root, &item.parents, &item.proofs);
+        let child = parent.and_then(|parent| parent.mutation_resource(&item.leaf));
+        match child {
+            Ok(Some(mut resource)) if super::catalog_keys(resource.identity).0 == item.object => {
+                resource.id = Uuid::new_v4();
+                resource.parents = item.parents;
+                resource.parent_proofs = item.proofs;
+                let metadata = describe(&resource);
+                entries.push((metadata, resource));
+            }
+            Ok(None) | Ok(Some(_)) => result.missing_tracked.push(item.object),
+            Err(_) => result.unavailable += 1,
+        }
+    }
     root.visit(
         &mut || !cancelled.load(Ordering::Acquire) && started.elapsed() < Duration::from_secs(10),
         &mut |entry| {
@@ -112,28 +144,15 @@ pub(super) fn scan(
                         result.status = ScanStatus::Truncated;
                         return false;
                     }
-                    let display_name = super::display_label(&name, "Unnamed file");
-                    let extension = std::path::Path::new(&display_name)
-                        .extension()
-                        .and_then(|value| value.to_str())
-                        .filter(|value| !value.is_empty() && value.len() <= 32)
-                        .map(str::to_owned);
-                    let file_id = Uuid::new_v4();
-                    let metadata = FileMetadata {
-                        file_id,
-                        display_name,
-                        extension,
-                        size_bytes: size.filter(|size| *size <= 9_007_199_254_740_991),
+                    let resource = Resource {
+                        id: Uuid::new_v4(),
+                        name,
+                        identity,
+                        size,
+                        parents: Vec::new(),
+                        parent_proofs: Vec::new(),
                     };
-                    entries.push((
-                        metadata,
-                        Resource {
-                            id: file_id,
-                            name,
-                            identity,
-                            size,
-                        },
-                    ));
+                    entries.push((describe(&resource), resource));
                 }
                 Entry::Unavailable => result.unavailable += 1,
                 Entry::Skipped => {}
@@ -150,6 +169,27 @@ pub(super) fn scan(
     } else if matches!(result.status, ScanStatus::Complete) && result.unavailable != 0 {
         result.status = ScanStatus::Partial;
     }
+    if entries
+        .iter()
+        .any(|(_, resource)| !resource.parents.is_empty())
+    {
+        let mut unique = std::collections::HashSet::with_capacity(entries.len());
+        let mut duplicate = std::collections::HashSet::new();
+        for (_, resource) in &entries {
+            let object = super::catalog_keys(resource.identity).0;
+            if !unique.insert(object.clone()) {
+                duplicate.insert(object);
+            }
+        }
+        if !duplicate.is_empty() {
+            entries.retain(|(_, resource)| {
+                !duplicate.contains(&super::catalog_keys(resource.identity).0)
+            });
+            if matches!(result.status, ScanStatus::Complete) {
+                result.status = ScanStatus::Partial;
+            }
+        }
+    }
     entries.sort_by(|(left, left_resource), (right, right_resource)| {
         left.display_name
             .cmp(&right.display_name)
@@ -158,6 +198,22 @@ pub(super) fn scan(
     let (files, resources) = entries.into_iter().unzip();
     result.files = files;
     Ok((result, resources))
+}
+
+fn describe(resource: &Resource) -> FileMetadata {
+    let display_name = super::display_label(&resource.name, "Unnamed file");
+    let extension = std::path::Path::new(&display_name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.is_empty() && value.len() <= 32)
+        .map(str::to_owned);
+    FileMetadata {
+        file_id: resource.id,
+        display_name,
+        extension,
+        parent_path: resource.parents.clone(),
+        size_bytes: resource.size.filter(|size| *size <= 9_007_199_254_740_991),
+    }
 }
 
 impl Discovery {
@@ -210,6 +266,9 @@ impl Discovery {
                     display_name: file.display_name.clone(),
                     extension: file.extension.clone(),
                     size: file.size_bytes.and_then(|size| size.try_into().ok()),
+                    parents: resource.parents.clone(),
+                    parent_proofs: resource.parent_proofs.clone(),
+                    exact_leaf: resource.name.to_str().map(str::to_owned),
                 }
             })
             .collect();
@@ -221,6 +280,7 @@ impl Discovery {
             label,
             status,
             files,
+            missing_tracked: self.missing_tracked.clone(),
         })
     }
 }

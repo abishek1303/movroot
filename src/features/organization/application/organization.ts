@@ -6,6 +6,8 @@ export const organizationPlan = z.strictObject({
   run: z.uuid(),
   revision: z.number().int().nonnegative(),
   approved: z.boolean(),
+  approvedActionCount: z.number().int().min(0).max(10_000).optional(),
+  applyRun: z.uuid().nullable().optional(),
   partial: z.boolean(),
   folders: z
     .array(
@@ -39,6 +41,7 @@ export const organizationPlan = z.strictObject({
         useStem: z.boolean(),
         decision: z.enum(["pending", "accepted", "rejected"]),
         stale: z.boolean(),
+        applied: z.boolean().optional(),
       }),
     )
     .max(10_000),
@@ -64,6 +67,12 @@ export interface OrganizationPort {
     base?: string,
     excluded?: string[],
   ): Promise<string>;
+  bindCurrentFolder?(
+    scope: OrganizationScope,
+    planId: string,
+    editRevision: number,
+    listingFileId: FileId,
+  ): Promise<{ folderId: string; editRevision: number }>;
   addFolder(
     scope: OrganizationScope,
     folder: NewOrganizationFolder,

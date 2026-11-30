@@ -1,4 +1,9 @@
 import { expect, test } from "vitest";
+import { fileIdSchema } from "../../discovery/application/contracts";
+import { semanticAnalysis } from "../application/contracts";
+import type { FileProgress } from "../application/run";
+import { projectSemanticCategories } from "../application/semantic-category";
+import { projectPreview } from "../application/preview";
 import { rankCategories } from "./AnalyzeSummary";
 
 test("ranks a large synthetic collection and resolves stable category icons", () => {
@@ -17,4 +22,83 @@ test("ranks a large synthetic collection and resolves stable category icons", ()
   expect(ranked.slice(3).reduce((sum, { count }) => sum + count, 0)).toBe(4001);
   expect(ranked.at(-1)?.icon).toBe("folder");
   expect(rankCategories([{ name: "New category" }])[0]?.icon).toBe("folder");
+});
+
+test("four successful replies stay classified when three carry review caveats", () => {
+  const replies = [
+    {
+      semanticType: "Purchase receipt",
+      categoryIcon: "wallet",
+      uncertainty: ["Merchant name unclear"],
+    },
+    {
+      semanticType: "Sprint handoff",
+      categoryIcon: "file-text",
+      uncertainty: ["Owner unspecified"],
+    },
+    {
+      semanticType: "Inventory list",
+      categoryIcon: "folder",
+      uncertainty: ["Some SKU descriptions omitted"],
+    },
+    {
+      semanticType: "Botanical illustration",
+      categoryIcon: "palette",
+      uncertainty: [],
+    },
+    { semanticType: "Unknown.", categoryIcon: "camera", uncertainty: [] },
+  ];
+  const files = replies.map((_, i) => ({
+    fileId: fileIdSchema.parse("file-" + i),
+    displayName: "sample-" + i + ".png",
+  }));
+  const progress: Record<string, FileProgress> = {};
+  for (const [i, reply] of replies.entries()) {
+    progress[files[i].fileId] = {
+      state: "finished",
+      attempt: {
+        dispatch: "dispatched",
+        result: semanticAnalysis.parse({
+          presentation: "screenshot",
+          summary: "Synthetic content summary",
+          observations: [],
+          topic: null,
+          likelyPurpose: null,
+          tags: [],
+          entities: [],
+          suggestedStem: null,
+          sensitivity: [],
+          ...reply,
+        }),
+      },
+    };
+  }
+  const failed = fileIdSchema.parse("failed");
+  progress[failed] = {
+    state: "finished",
+    attempt: { dispatch: "dispatched", error: { code: "invalidResponse" } },
+  };
+  const projection = projectSemanticCategories(
+    [...files.map(({ fileId }) => fileId), files[0].fileId, failed],
+    progress,
+  );
+  expect([...projection.categories.values()]).toEqual([
+    "Purchase receipt",
+    "Sprint handoff",
+    "Inventory list",
+    "Botanical illustration",
+    "Unclassified",
+  ]);
+  expect(projection).toMatchObject({ unclassified: 1, withCaveats: 3 });
+  const ranked = rankCategories(projection.classifications);
+  expect(ranked.slice(0, 3)).toEqual([
+    { name: "Botanical illustration", icon: "palette", count: 1 },
+    { name: "Inventory list", icon: "folder", count: 1 },
+    { name: "Purchase receipt", icon: "wallet", count: 1 },
+  ]);
+  expect(ranked.slice(3)).toEqual([
+    { name: "Sprint handoff", icon: "file-text", count: 1 },
+  ]);
+  const draft = projectPreview(files, progress);
+  expect(draft.unchanged).toEqual(files.slice(0, 3));
 });

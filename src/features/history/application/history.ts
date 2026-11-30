@@ -33,6 +33,28 @@ const file = {
 };
 
 export const historyRows = {
+  filesystemRuns: z.strictObject({
+    id: z.uuid(),
+    plan: z.uuid(),
+    at: count,
+    kind: z.enum(["apply", "undo"]),
+    status: z.string(),
+    completed: count,
+    directoriesCreated: count,
+    needsReview: count,
+    closedUnresolved: count,
+    undoEligible: count,
+    reversed: count,
+  }),
+  filesystemSteps: z.strictObject({
+    id: cursor,
+    from: z.string().nullable(),
+    to: z.string(),
+    status: z.string(),
+    reason: z.string().nullable(),
+    verification: z.string(),
+    evidenceOrigin: z.enum(["live", "recovered"]).nullable(),
+  }),
   workspaces: z.strictObject({
     id: z.uuid(),
     name: z.string(),
@@ -102,7 +124,8 @@ export const historyRows = {
 export type HistoryQuery =
   | { kind: "workspaces" }
   | { kind: "scans" | "runs"; workspaceId: string }
-  | { kind: "organizationRuns"; workspaceId: string }
+  | { kind: "organizationRuns" | "filesystemRuns"; workspaceId: string }
+  | { kind: "filesystemSteps"; runId: string }
   | { kind: "organizationFiles"; planId: string }
   | { kind: "scanFiles"; scanId: number }
   | { kind: "runFiles"; runId: string };
@@ -121,4 +144,10 @@ export interface HistoryRepository {
   ): Promise<HistoryPage<Q["kind"]>>;
 }
 
-export type OrganizationIntent = { plan?: string; parent?: string };
+export type OrganizationIntent = {
+  plan?: string;
+  parent?: string;
+  undoRun?: string;
+  inspectRun?: string;
+  closeStep?: number;
+};

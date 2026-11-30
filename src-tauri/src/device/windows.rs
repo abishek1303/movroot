@@ -67,6 +67,36 @@ fn open_component_checked(
     access: u32,
     report_missing: bool,
 ) -> Result<OwnedHandle, DeviceError> {
+    open_component_with_share(parent, name, access, report_missing, SHARING)
+}
+
+fn open_component_with_share(
+    parent: &OwnedHandle,
+    name: &OsStr,
+    access: u32,
+    report_missing: bool,
+    share: u32,
+) -> Result<OwnedHandle, DeviceError> {
+    open_component_with_disposition(
+        parent,
+        name,
+        access,
+        report_missing,
+        share,
+        nt::FILE_OPEN,
+        0,
+    )
+}
+
+fn open_component_with_disposition(
+    parent: &OwnedHandle,
+    name: &OsStr,
+    access: u32,
+    report_missing: bool,
+    share: u32,
+    disposition: u32,
+    options: u32,
+) -> Result<OwnedHandle, DeviceError> {
     let mut name: Vec<u16> = name.encode_wide().collect();
     if name.is_empty()
         || name.len() > 255
@@ -101,9 +131,10 @@ fn open_component_checked(
             &mut status_block,
             null(),
             0,
-            SHARING,
-            nt::FILE_OPEN,
-            nt::FILE_OPEN_REPARSE_POINT
+            share,
+            disposition,
+            options
+                | nt::FILE_OPEN_REPARSE_POINT
                 | nt::FILE_OPEN_NO_RECALL
                 | nt::FILE_SYNCHRONOUS_IO_NONALERT,
             null(),
@@ -111,6 +142,9 @@ fn open_component_checked(
         )
     };
     if status < 0 {
+        if status == STATUS_OBJECT_NAME_COLLISION {
+            return Err(DeviceError::TargetOccupied);
+        }
         if status == STATUS_REPARSE_POINT_ENCOUNTERED {
             return Err(DeviceError::UnsupportedResource);
         }
@@ -190,7 +224,7 @@ impl Root {
                 return Err(DeviceError::UnsupportedResource);
             };
             let access = if index + 1 == rest.len() {
-                fs::FILE_READ_ATTRIBUTES | fs::FILE_LIST_DIRECTORY
+                fs::FILE_READ_ATTRIBUTES | fs::FILE_LIST_DIRECTORY | fs::FILE_TRAVERSE
             } else {
                 fs::FILE_READ_ATTRIBUTES
             };
@@ -326,6 +360,14 @@ impl Root {
         &self,
         resource: &super::discovery::Resource,
     ) -> Result<(std::fs::File, u64), DeviceError> {
+        if !resource.parents.is_empty() {
+            let parent =
+                super::mutation::tracked_parent(self, &resource.parents, &resource.parent_proofs)?;
+            let mut local = resource.clone();
+            local.parents.clear();
+            local.parent_proofs.clear();
+            return parent.open_file(&local);
+        }
         let handle = open_component(
             &self._handle,
             &resource.name,
@@ -341,6 +383,14 @@ impl Root {
         file: &std::fs::File,
         resource: &super::discovery::Resource,
     ) -> Result<u64, DeviceError> {
+        if !resource.parents.is_empty() {
+            let parent =
+                super::mutation::tracked_parent(self, &resource.parents, &resource.parent_proofs)?;
+            let mut local = resource.clone();
+            local.parents.clear();
+            local.parent_proofs.clear();
+            return parent.verify_file(file, &local);
+        }
         let handle = file.as_raw_handle();
         // The File owns the live handle until this method returns.
         if unsafe { fs::GetFileType(handle) } != fs::FILE_TYPE_DISK {
@@ -588,5 +638,186 @@ impl Root {
             owned = Some(handle);
         }
         Err(DeviceError::InvalidRequest)
+    }
+}
+
+impl Root {
+    pub(super) fn mutation_supported(&self) -> Result<(), DeviceError> {
+        let attrs = attributes(&self._handle)?;
+        if attrs & fs::FILE_ATTRIBUTE_DIRECTORY == 0 {
+            return Err(DeviceError::UnsupportedResource);
+        }
+        Ok(())
+    }
+
+    pub(super) fn mutation_resource(
+        &self,
+        name: &str,
+    ) -> Result<Option<super::Resource>, DeviceError> {
+        if !crate::organization::model::valid_component(name) {
+            return Err(DeviceError::InvalidRequest);
+        }
+        let handle = match open_component_checked(
+            &self._handle,
+            OsStr::new(name),
+            fs::FILE_READ_ATTRIBUTES,
+            true,
+        ) {
+            Ok(handle) => handle,
+            Err(DeviceError::UnknownFile) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let id: fs::FILE_ID_INFO = query(handle.as_raw_handle(), fs::FileIdInfo)?;
+        let basic: fs::FILE_BASIC_INFO = query(handle.as_raw_handle(), fs::FileBasicInfo)?;
+        let standard: fs::FILE_STANDARD_INFO = query(handle.as_raw_handle(), fs::FileStandardInfo)?;
+        let resource = super::Resource {
+            id: uuid::Uuid::nil(),
+            name: name.into(),
+            parents: Vec::new(),
+            parent_proofs: Vec::new(),
+            identity: (
+                id.FileId.Identifier,
+                basic.ChangeTime,
+                basic.LastWriteTime,
+                standard.EndOfFile,
+                basic.CreationTime,
+            ),
+            size: standard.EndOfFile.try_into().ok(),
+        };
+        let file = std::fs::File::from(handle);
+        self.verify_file(&file, &resource)?;
+        exact_leaf(file.as_raw_handle(), name)?;
+        Ok(Some(resource))
+    }
+
+    pub(super) fn mutation_absent(&self, name: &str) -> Result<bool, DeviceError> {
+        if !crate::organization::model::valid_component(name) {
+            return Err(DeviceError::InvalidRequest);
+        }
+        self.destination_absent(name)
+    }
+
+    pub(super) fn mutation_rename(
+        &self,
+        resource: &super::Resource,
+        _anchor: &Root,
+        _from: &str,
+        destination: Option<&Root>,
+        target: &str,
+        digest: &[u8; 32],
+        cancel: &std::sync::atomic::AtomicBool,
+        claim: impl FnOnce() -> bool,
+    ) -> Result<(), DeviceError> {
+        let mut file = std::fs::File::from(open_component_with_share(
+            &self._handle,
+            &resource.name,
+            fs::FILE_READ_ATTRIBUTES | fs::FILE_READ_DATA | fs::DELETE,
+            false,
+            fs::FILE_SHARE_READ,
+        )?);
+        let length = self.verify_file(&file, resource)?;
+        if super::read::digest_handle(&mut file, length, cancel, std::time::Instant::now())?
+            != *digest
+        {
+            return Err(DeviceError::ResourceChanged);
+        }
+        self.verify_file(&file, resource)?;
+        let name: Vec<u16> = target
+            .rsplit('/')
+            .next()
+            .unwrap_or(target)
+            .encode_utf16()
+            .collect();
+        let name_bytes = name.len() * size_of::<u16>();
+        let bytes = size_of::<nt::FILE_RENAME_INFORMATION>() + name_bytes;
+        let mut storage = vec![0u64; bytes.div_ceil(size_of::<u64>())];
+        let header = storage.as_mut_ptr().cast::<nt::FILE_RENAME_INFORMATION>();
+        // The aligned, zeroed buffer leaves ReplaceIfExists and RootDirectory
+        // zero. A single leaf renames within the source handle's directory.
+        unsafe {
+            (*header).RootDirectory =
+                destination.map_or(null_mut(), |root| root._handle.as_raw_handle());
+            (*header).FileNameLength = name_bytes as u32;
+            let dst = std::ptr::addr_of_mut!((*header).FileName).cast::<u16>();
+            std::ptr::copy_nonoverlapping(name.as_ptr(), dst, name.len());
+        }
+        if !claim() {
+            return Err(DeviceError::Cancelled);
+        }
+        let mut result = IO_STATUS_BLOCK::default();
+        // Source handle and variable-length input storage remain live.
+        let status = unsafe {
+            nt::NtSetInformationFile(
+                file.as_raw_handle(),
+                &mut result,
+                header.cast(),
+                bytes as u32,
+                nt::FileRenameInformation,
+            )
+        };
+        if status == STATUS_OBJECT_NAME_COLLISION {
+            return Err(DeviceError::TargetOccupied);
+        }
+        if status < 0 {
+            // NTSTATUS conversion consumes no pointers.
+            return Err(io_error(io::Error::from_raw_os_error(unsafe {
+                RtlNtStatusToDosError(status)
+            } as i32)));
+        }
+        Ok(())
+    }
+}
+
+fn exact_leaf(handle: HANDLE, name: &str) -> Result<(), DeviceError> {
+    let mut native_path = vec![0u16; 32768];
+    // Absolute text is used as spelling evidence only, never for access.
+    let length = unsafe {
+        fs::GetFinalPathNameByHandleW(
+            handle,
+            native_path.as_mut_ptr(),
+            native_path.len() as u32,
+            fs::FILE_NAME_NORMALIZED | fs::VOLUME_NAME_NONE,
+        )
+    } as usize;
+    let exact = length > 0
+        && length < native_path.len()
+        && native_path[..length]
+            .rsplit(|unit| *unit == u16::from(b'\\'))
+            .next()
+            .is_some_and(|leaf| leaf.iter().copied().eq(name.encode_utf16()));
+    if !exact {
+        return Err(DeviceError::ResourceChanged);
+    }
+    Ok(())
+}
+
+impl Root {
+    fn directory_child(&self, name: &str, disposition: u32) -> Result<Self, DeviceError> {
+        let handle = open_component_with_disposition(
+            &self._handle,
+            OsStr::new(name),
+            fs::FILE_READ_ATTRIBUTES | fs::FILE_TRAVERSE,
+            true,
+            fs::FILE_SHARE_READ | fs::FILE_SHARE_WRITE,
+            disposition,
+            nt::FILE_DIRECTORY_FILE,
+        )?;
+        let root: fs::FILE_ID_INFO = query(self._handle.as_raw_handle(), fs::FileIdInfo)?;
+        let actual: fs::FILE_ID_INFO = query(handle.as_raw_handle(), fs::FileIdInfo)?;
+        if root.VolumeSerialNumber != actual.VolumeSerialNumber
+            || attributes(&handle)? & fs::FILE_ATTRIBUTE_DIRECTORY == 0
+        {
+            return Err(DeviceError::UnsupportedResource);
+        }
+        exact_leaf(handle.as_raw_handle(), name)?;
+        Ok(Self { _handle: handle })
+    }
+
+    pub(super) fn mutation_child(&self, name: &str) -> Result<Self, DeviceError> {
+        self.directory_child(name, nt::FILE_OPEN)
+    }
+
+    pub(super) fn mutation_mkdir(&self, name: &str) -> Result<Self, DeviceError> {
+        self.directory_child(name, nt::FILE_CREATE)
     }
 }

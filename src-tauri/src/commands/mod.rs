@@ -5,4 +5,5 @@ pub(crate) mod history;
 pub mod inference;
 
 pub(crate) mod analysis_run;
+pub(crate) mod execution;
 pub(crate) mod organization;

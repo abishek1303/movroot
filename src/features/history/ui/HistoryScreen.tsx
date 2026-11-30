@@ -134,7 +134,10 @@ export function HistoryScreen({
     { kind: "scanFiles"; scanId: number } | { kind: "runFiles"; runId: string }
   >();
   const [proposal, setProposal] = useState<string>();
-  const [mode, setMode] = useState<"scans" | "runs" | "organization">("scans");
+  const [mode, setMode] = useState<
+    "scans" | "runs" | "organization" | "filesystem"
+  >("scans");
+  const [execution, setExecution] = useState<string>();
 
   return (
     <section className="history" aria-labelledby="history-title">
@@ -224,8 +227,125 @@ export function HistoryScreen({
                 >
                   Organization
                 </button>
+                <button
+                  type="button"
+                  aria-pressed={mode === "filesystem"}
+                  onClick={() => {
+                    setExecution(undefined);
+                    setMode("filesystem");
+                  }}
+                >
+                  Filesystem changes
+                </button>
               </div>
-              {mode === "scans" ? (
+              {mode === "filesystem" ? (
+                execution ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setExecution(undefined)}
+                    >
+                      Back to filesystem changes
+                    </button>
+                    <Paged
+                      repository={repository}
+                      query={{ kind: "filesystemSteps", runId: execution }}
+                      empty="No filesystem steps recorded."
+                      render={(row) => (
+                        <>
+                          <span>
+                            {row.from} → {row.to}
+                          </span>
+                          <span>
+                            {row.status} · {row.verification}
+                            {row.evidenceOrigin === "recovered" &&
+                              " · Reconciled from disk"}
+                          </span>
+                          {row.reason && <p>{row.reason}</p>}
+                          {row.status === "needsReview" && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                reopenOrganization({
+                                  inspectRun: execution,
+                                  closeStep: row.id,
+                                })
+                              }
+                            >
+                              Leave as is with picker
+                            </button>
+                          )}
+                        </>
+                      )}
+                    />
+                  </>
+                ) : (
+                  <Paged
+                    repository={repository}
+                    query={{
+                      kind: "filesystemRuns",
+                      workspaceId: workspace.id,
+                    }}
+                    empty="No filesystem changes recorded."
+                    render={(row) => (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setExecution(row.id)}
+                        >
+                          {when(row.at)}
+                        </button>
+                        <span>
+                          {row.kind === "apply" ? "Apply" : "Undo"} ·{" "}
+                          {row.status} · {row.completed} completed
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            reopenOrganization({
+                              plan: row.plan,
+                              inspectRun: row.id,
+                            })
+                          }
+                        >
+                          Check current state with picker
+                        </button>
+                        {!!row.directoriesCreated && (
+                          <span>
+                            {row.directoriesCreated} directories created
+                          </span>
+                        )}
+                        {!!row.needsReview && (
+                          <span>{row.needsReview} need review</span>
+                        )}
+                        {!!row.reversed && (
+                          <span>
+                            {row.reversed === row.completed &&
+                            !row.needsReview &&
+                            !row.closedUnresolved
+                              ? "Undone"
+                              : "Partially undone"}{" "}
+                            · {row.reversed} reversed
+                          </span>
+                        )}
+                        {row.kind === "apply" && !!row.undoEligible && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              reopenOrganization({
+                                plan: row.plan,
+                                undoRun: row.id,
+                              })
+                            }
+                          >
+                            Undo with picker
+                          </button>
+                        )}
+                      </>
+                    )}
+                  />
+                )
+              ) : mode === "scans" ? (
                 <Paged
                   key={`scans-${workspace.id}`}
                   repository={repository}

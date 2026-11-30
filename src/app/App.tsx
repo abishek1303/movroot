@@ -1,3 +1,5 @@
+import { tauriExecution } from "../infrastructure/device/tauri-execution";
+import { useExecution } from "../features/organization/ui/useExecution";
 import type { OrganizationIntent } from "../features/history/application/history";
 import { tauriOrganization } from "../infrastructure/inference/tauri-organization";
 import { tauriFileAnalysisPersistence } from "../infrastructure/persistence/tauri-file-analysis-persistence";
@@ -27,6 +29,7 @@ const fileAnalysis = createFileAnalysis(
 const provider = createMuseEmber(muse.send);
 
 export function App() {
+  const filesystem = useExecution(tauriExecution);
   const picker = useRef<{
     open(parentRunId?: string, organization?: OrganizationIntent): void;
   }>(null);
@@ -351,6 +354,7 @@ export function App() {
             device={tauriDevice}
             analysis={fileAnalysis}
             organization={tauriOrganization}
+            filesystem={filesystem}
             onConfigure={openSettings}
             motionEnabled={tab === "organize" && motionEnabled}
           />

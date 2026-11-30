@@ -324,6 +324,7 @@ mod tests {
             let store = Store::start(&directory.0).unwrap();
             let workspace = store
                 .reconcile(Scan {
+                    missing_tracked: vec![],
                     root_key: vec![1],
                     label: "Fixture".into(),
                     status: "complete",
@@ -332,6 +333,9 @@ mod tests {
                     unavailable: 0,
                     files: (1..=2)
                         .map(|number| Observation {
+                            parents: vec![],
+                            parent_proofs: vec![],
+                            exact_leaf: None,
                             object_key: vec![number],
                             name_key: vec![number],
                             display_name: format!("{number}.txt"),
@@ -426,6 +430,7 @@ mod tests {
             let store = Store::start(&directory.0).unwrap();
             let workspace = store
                 .reconcile(Scan {
+                    missing_tracked: vec![],
                     root_key: vec![1],
                     label: "Fixture".into(),
                     status: "complete",
@@ -434,6 +439,9 @@ mod tests {
                     unavailable: 0,
                     files: (1..=2)
                         .map(|number| Observation {
+                            parents: vec![],
+                            parent_proofs: vec![],
+                            exact_leaf: None,
                             object_key: vec![number],
                             name_key: vec![number],
                             display_name: format!("{number}.txt"),

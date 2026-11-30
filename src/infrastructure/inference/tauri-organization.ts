@@ -64,6 +64,21 @@ export const tauriOrganization: OrganizationPort = {
     if (!completion.ok) throw completion.error;
     return z.uuid().parse(completion.value);
   },
+  async bindCurrentFolder(scope, planId, editRevision, listingFileId) {
+    return z
+      .strictObject({
+        folderId: z.uuid(),
+        editRevision: z.number().int().nonnegative(),
+      })
+      .parse(
+        await invoke("bind_organization_current_folder", {
+          binding: await bound(scope),
+          planId,
+          editRevision,
+          listingFileId,
+        }),
+      );
+  },
   async addFolder(scope, folder) {
     await invoke("add_organization_folder", {
       binding: await bound(scope),

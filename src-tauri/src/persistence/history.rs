@@ -21,6 +21,8 @@ pub(crate) enum HistoryQuery {
     RunFiles { run_id: Uuid },
     OrganizationRuns { workspace_id: Uuid },
     OrganizationFiles { plan_id: Uuid },
+    FilesystemRuns { workspace_id: Uuid },
+    FilesystemSteps { run_id: Uuid },
 }
 
 #[derive(Serialize)]
@@ -47,6 +49,10 @@ impl Store {
                 HistoryQuery::OrganizationRuns { workspace_id } => {
                     (ORGANIZATION_RUNS, workspace_id.to_string())
                 }
+                HistoryQuery::FilesystemRuns { workspace_id } => {
+                    (FILESYSTEM_RUNS, workspace_id.to_string())
+                }
+                HistoryQuery::FilesystemSteps { run_id } => (FILESYSTEM_STEPS, run_id.to_string()),
                 HistoryQuery::OrganizationFiles { plan_id } => {
                     (ORGANIZATION_FILES, plan_id.to_string())
                 }
@@ -206,3 +212,27 @@ SELECT i.rowid,json_object('id',i.rowid,'name',m.display_name,'status',i.disposi
 FROM organization_items i JOIN organization_members m ON m.run_id=i.run_id AND m.ordinal=i.member_ordinal
 WHERE i.plan_id=?1 AND i.rowid<coalesce(?2,9223372036854775807)
 ORDER BY i.rowid DESC LIMIT ?3";
+
+const FILESYSTEM_RUNS: &str = "
+SELECT r.rowid, json_object(
+    'id', r.id, 'plan', r.plan_id, 'at', r.authorized_at, 'kind', r.kind, 'status', r.state,
+    'completed', (SELECT count(*) FROM filesystem_steps s WHERE s.run_id=r.id AND s.kind='move' AND s.state='done'),
+    'directoriesCreated',(SELECT count(*) FROM filesystem_steps s WHERE s.run_id=r.id AND s.kind='mkdir' AND s.state='done'),
+    'needsReview', (SELECT count(*) FROM filesystem_steps s WHERE s.run_id=r.id AND s.state IN ('intent','needsReview')),
+    'closedUnresolved', (SELECT count(*) FROM filesystem_steps s WHERE s.run_id=r.id AND s.state='closedUnresolved'),
+    'undoEligible', (SELECT count(*) FROM filesystem_file_heads h JOIN filesystem_steps s ON s.id=h.apply_step_id
+        JOIN file_versions v ON v.id=h.expected_version_id AND v.superseded_at IS NULL WHERE s.run_id=r.id),
+    'reversed', (SELECT count(*) FROM filesystem_steps s JOIN filesystem_steps i ON i.inverse_of_step_id=s.id
+        WHERE s.run_id=r.id AND i.state='done')
+)
+FROM filesystem_runs r WHERE r.workspace_id=?1 AND r.rowid < coalesce(?2,9223372036854775807)
+ORDER BY r.rowid DESC LIMIT ?3";
+
+const FILESYSTEM_STEPS: &str = "
+SELECT s.id, json_object(
+    'id',s.id,'from',(SELECT group_concat(value, '/') FROM json_each(s.from_path_json)),
+    'to',(SELECT group_concat(value, '/') FROM json_each(s.to_path_json)),'status',s.state,
+    'reason',s.error_code,'verification',s.verification,'evidenceOrigin',s.evidence_origin
+)
+FROM filesystem_steps s WHERE s.run_id=?1 AND s.id < coalesce(?2,9223372036854775807)
+ORDER BY s.id DESC LIMIT ?3";

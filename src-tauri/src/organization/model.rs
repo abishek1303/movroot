@@ -293,3 +293,13 @@ mod tests {
         }
     }
 }
+
+pub(crate) fn destination_folder_name(name: &str) -> bool {
+    let key = name_key(name);
+    valid_component(name)
+        && name.len() <= 96
+        && !key.starts_with('.')
+        && ![".app", ".bundle", ".framework", ".pkg"]
+            .iter()
+            .any(|suffix| key.ends_with(suffix))
+}

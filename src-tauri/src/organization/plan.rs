@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -13,6 +14,15 @@ pub struct ApprovedOrganizationPlanV1 {
     pub validation_id: Uuid,
     pub folders: Vec<ApprovedFolder>,
     pub operations: Vec<ApprovedOperation>,
+}
+
+impl ApprovedOrganizationPlanV1 {
+    /// The V1 digest covers serde_json's value encoding, as published by M4.
+    pub(crate) fn canonical(&self) -> serde_json::Result<(serde_json::Value, [u8; 32])> {
+        let value = serde_json::to_value(self)?;
+        let digest = Sha256::digest(value.to_string()).into();
+        Ok((value, digest))
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]

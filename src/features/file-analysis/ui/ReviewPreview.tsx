@@ -1,3 +1,4 @@
+import type { ExecutionAction } from "../../organization/application/execution";
 import type { FileProgress } from "../application/run";
 import type { OrganizationIntent } from "../../history/application/history";
 import { useEffect, useMemo, useState } from "react";
@@ -25,6 +26,8 @@ const messages: Record<string, string> = {
   credentialMissing: "Add a Meta API key in Settings.",
   resourceChanged:
     "Some source files changed. Refresh the listing and analyze them again.",
+  caseOnlyRename:
+    "Choose a name that differs by more than letter case or Unicode spelling.",
   destinationConflict:
     "A proposed destination is already occupied. Edit or reject the affected placement.",
   destinationUnverified: "Movroot could not verify a destination.",
@@ -52,6 +55,7 @@ export function ReviewPreview({
   folder,
   busy,
   onBack,
+  onExecute,
   onPreview,
   preview,
   onPreviewError,
@@ -67,6 +71,7 @@ export function ReviewPreview({
   folder: string;
   busy: boolean;
   onBack: () => void;
+  onExecute?: (action: ExecutionAction) => Promise<void>;
   onPreview: (id: FileId, name: string) => void;
   preview?: { url: string; fileId: FileId };
   onPreviewError: () => void;
@@ -181,6 +186,7 @@ export function ReviewPreview({
         !current &&
         row &&
         !row.stale &&
+        !row.applied &&
         row.decision !== "rejected" &&
         (!plan?.approved || row.decision === "accepted");
       const name =
@@ -194,23 +200,58 @@ export function ReviewPreview({
         text.toLocaleLowerCase().includes(terms),
       ),
     );
+  if (current) root.folders = [];
+  const locations = new Map<string, Branch>();
+  if (!current) {
+    for (const node of plan?.folders ?? []) {
+      if (node.kind !== "existing" && !plan?.applyRun) continue;
+      const parts = [node.name];
+      let cursor = node.parent;
+      while (cursor && parts.length < 3) {
+        const ancestor = plan?.folders.find((folder) => folder.id === cursor);
+        if (!ancestor) break;
+        parts.unshift(ancestor.name);
+        cursor = ancestor.parent;
+      }
+      const branch = branches.get(node.id);
+      if (!cursor && branch) locations.set(parts.join("/"), branch);
+    }
+  }
+
+  const currentFolder = (parts: string[]) => {
+    let parent = root;
+    parts.forEach((name, index) => {
+      const id = parts.slice(0, index + 1).join("/");
+      let branch = locations.get(id);
+      if (!branch) {
+        branch = { id: `current:${id}`, name, folders: [], files: [] };
+        parent.folders.push(branch);
+        locations.set(id, branch);
+      }
+      parent = branch;
+    });
+    return parent;
+  };
   for (const leaf of leaves.slice(
     page * rowPageSize,
     (page + 1) * rowPageSize,
   )) {
     const row = leaf.row;
-    const branch =
+    const proposed =
       !current &&
       row &&
       !row.stale &&
       row.decision !== "rejected" &&
-      (!plan?.approved || row.decision === "accepted") &&
-      row.folder
-        ? branches.get(row.folder)
-        : null;
-    (branch || root).files.push(leaf);
+      !row.applied &&
+      row.kind === "place" &&
+      (!plan?.approved || row.decision === "accepted");
+    const branch = proposed
+      ? row.folder
+        ? (branches.get(row.folder) ?? root)
+        : root
+      : currentFolder(leaf.file.parentPath ?? []);
+    branch.files.push(leaf);
   }
-  if (current) root.folders = [];
   const active =
     plan?.rows.filter((row) => row.decision === "accepted").length ?? 0;
   const pending = plan?.rows.some(
@@ -323,6 +364,25 @@ export function ReviewPreview({
     }
   }
 
+  async function selectCurrentFolder() {
+    if (!plan || !file || !form || !organization.bindCurrentFolder) return;
+    setProcessing(true);
+    try {
+      const { folderId } = await organization.bindCurrentFolder(
+        scope,
+        plan.id,
+        plan.revision,
+        file.fileId,
+      );
+      setPlan(await organization.read(scope, plan.id));
+      setForm({ ...form, folder: folderId });
+    } catch (error) {
+      failure(error);
+    } finally {
+      setProcessing(false);
+    }
+  }
+
   function renderBranch(branch: Branch) {
     return (
       <li className="tree-folder" key={branch.id}>
@@ -343,7 +403,10 @@ export function ReviewPreview({
                   <FileTypeIcon tone={fileVisualKind(file.extension)} />
                   {name}
                 </button>
-                {row?.stale && <small data-status="error">Stale</small>}
+                {row?.applied && <small>Applied</small>}
+                {row?.stale && !row.applied && (
+                  <small data-status="error">Stale</small>
+                )}
                 {row?.kind === "review" && <small>Needs review</small>}
                 {row?.kind === "reasoningIncomplete" && (
                   <small>Incomplete</small>
@@ -539,14 +602,24 @@ export function ReviewPreview({
                       setForm({ ...form, folder: event.target.value })
                     }
                   >
-                    <option value="">{folder} (original folder)</option>
+                    <option value="">{folder} (workspace root)</option>
                     {plan.folders.map((node) => (
                       <option key={node.id} value={node.id}>
-                        {node.name}
+                        {folderNames.get(node.id) ?? node.name}
                       </option>
                     ))}
                   </select>
                 </label>
+                {!!file.parentPath?.length &&
+                  organization.bindCurrentFolder && (
+                    <button
+                      type="button"
+                      disabled={processing}
+                      onClick={() => void selectCurrentFolder()}
+                    >
+                      Use current folder
+                    </button>
+                  )}
                 <button type="submit" disabled={processing}>
                   Accept and save
                 </button>
@@ -653,6 +726,37 @@ export function ReviewPreview({
               : pending || plan.partial
                 ? "Approve accepted changes only"
                 : "Approve plan"}
+          </button>
+        )}
+        {plan?.approved &&
+          onExecute &&
+          !intent?.undoRun &&
+          !plan.applyRun &&
+          plan.approvedActionCount !== 0 && (
+            <button
+              type="button"
+              disabled={busy || processing}
+              onClick={() =>
+                void onExecute({
+                  kind: "apply",
+                  planId: plan.id,
+                  editRevision: plan.revision,
+                })
+              }
+            >
+              Apply approved changes
+            </button>
+          )}
+        {(intent?.undoRun || plan?.applyRun) && onExecute && (
+          <button
+            type="button"
+            disabled={busy || processing}
+            onClick={() => {
+              const run = intent?.undoRun ?? plan?.applyRun;
+              if (run) void onExecute({ kind: "undo", applyRunId: run });
+            }}
+          >
+            Undo changes
           </button>
         )}
         <button onClick={onBack}>Back to Analyze</button>

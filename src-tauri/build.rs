@@ -2,6 +2,10 @@ fn main() {
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
         tauri_build::AppManifest::new().commands(&[
             "select_device_scope",
+            "start_organization_execution",
+            "organization_execution_updates",
+            "cancel_organization_execution",
+            "reconcile_organization_execution",
             "start_organization_run",
             "organization_run_updates",
             "validate_organization_results",
@@ -10,6 +14,7 @@ fn main() {
             "edit_organization_plan",
             "accept_organization_moves",
             "add_organization_folder",
+            "bind_organization_current_folder",
             "approve_organization_plan",
             "check_organization_plan",
             "file_analysis_session",

@@ -10,7 +10,6 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -29,6 +28,12 @@ pub struct Binding {
 
 #[derive(Default)]
 pub struct Registry(Mutex<Option<Active>>);
+
+impl Registry {
+    pub(crate) fn is_running(&self) -> bool {
+        self.0.lock().unwrap().is_some()
+    }
+}
 
 struct Active {
     scope: Uuid,
@@ -108,6 +113,10 @@ pub async fn start_organization_run(
         base,
         excluded,
     } = request;
+    let _device_read = window
+        .state::<DeviceState>()
+        .mutation_read_lease()
+        .map_err(|_| "busy")?;
     let registry = window.state::<Registry>();
     let cancel = Arc::new(AtomicBool::new(false));
     let scope = Arc::new(bound(&window, binding, cancel.clone())?);
@@ -311,29 +320,43 @@ pub async fn read_organization_workspace(
         .catalog_workspace(&scope.scope.to_string())
         .map_err(|_| "scopeInactive")?;
     let mut plan = store
-        .read_organization(workspace, plan)
+        .read_organization(workspace.clone(), plan)
         .await
         .map_err(|_| "persistenceUnavailable")?;
     if let Some(plan) = plan.as_mut() {
         let (_, sources) = snapshot(&scope)?;
-        let mut ids = std::collections::HashMap::new();
-        for source in sources {
-            if let Some((file, version)) = store
-                .organization_file(
-                    source.workspace.clone(),
-                    source.object.clone(),
-                    source.stamp.clone(),
-                )
-                .await
-                .map_err(|_| "persistenceUnavailable")?
-            {
-                ids.insert(file, (version, source.file_id()));
-            }
+        let identities = sources
+            .iter()
+            .map(|source| (source.object.clone(), source.stamp.clone()))
+            .collect();
+        let known = store
+            .organization_files(workspace, identities)
+            .await
+            .map_err(|_| "persistenceUnavailable")?;
+        let ids = sources
+            .iter()
+            .zip(known)
+            .filter_map(|(source, entry)| {
+                entry.map(|(file, version)| (file, (version, source.file_id())))
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        let id = plan["id"]
+            .as_str()
+            .and_then(|id| Uuid::parse_str(id).ok())
+            .ok_or("invalidPlan")?;
+        let (actions, run, applied) = store
+            .organization_execution_overlay(id)
+            .await
+            .map_err(|_| "persistenceUnavailable")?;
+        if let Some(actions) = actions {
+            plan["approvedActionCount"] = json!(actions);
         }
+        plan["applyRun"] = json!(run);
         if let Some(rows) = plan["rows"].as_array_mut() {
             for row in rows {
                 let scope_match = row["file"].as_str().and_then(|id| ids.get(id));
                 row["listingFile"] = json!(scope_match.map(|(_, id)| id));
+                row["applied"] = json!(row["file"].as_str().is_some_and(|id| applied.contains(id)));
                 if !scope_match.is_some_and(|(version, _)| row["version"] == version.as_str()) {
                     row["stale"] = json!(true);
                 }
@@ -489,19 +512,19 @@ async fn organization_approval_data(
         .await
         .map_err(|_| "persistenceUnavailable")?;
     let mut current = std::collections::HashMap::new();
-    for source in sources {
+    let identities = sources
+        .iter()
+        .map(|source| (source.object.clone(), source.stamp.clone()))
+        .collect();
+    let known = store
+        .organization_files(workspace.clone(), identities)
+        .await
+        .map_err(|_| "persistenceUnavailable")?;
+    for (source, entry) in sources.into_iter().zip(known) {
         if !scope.live() {
             return Err("scopeInactive");
         }
-        if let Some((file, version)) = store
-            .organization_file(
-                workspace.clone(),
-                source.object.clone(),
-                source.stamp.clone(),
-            )
-            .await
-            .map_err(|_| "persistenceUnavailable")?
-        {
+        if let Some((file, version)) = entry {
             if let Some((wanted, hash)) = proofs.get(&file) {
                 if &version != wanted || !run::verify(source.clone(), *hash).await {
                     return Err("resourceChanged");
@@ -526,8 +549,19 @@ async fn organization_approval_data(
             None => source.exact_name().ok_or("invalidName")?,
         };
         let parts = folder_path(folders, row["folder"].as_str())?;
-        if parts.is_empty() && source.exact_name().as_deref() == Some(&name) {
+        let same_parent = parts
+            .iter()
+            .map(|part| part.segment)
+            .eq(source.relative_parents().iter().map(String::as_str));
+        if same_parent && source.exact_name().as_deref() == Some(&name) {
             continue;
+        }
+        if same_parent
+            && source
+                .exact_name()
+                .is_some_and(|original| model::name_key(&original) == model::name_key(&name))
+        {
+            return Err("caseOnlyRename");
         }
         let mut path = parts.iter().map(|part| part.segment).collect::<Vec<_>>();
         if !model::valid_component(&name)
@@ -594,8 +628,8 @@ async fn organization_approval_data(
         "validationId":validation,"folders":nodes.into_values().collect::<Vec<_>>(),"operations":operations});
     let typed: crate::organization::plan::ApprovedOrganizationPlanV1 =
         serde_json::from_value(payload).map_err(|_| "invalidPlan")?;
-    let canonical = serde_json::to_value(typed).map_err(|_| "invalidPlan")?;
-    let digest: [u8; 32] = Sha256::digest(canonical.to_string()).into();
+    let (canonical, digest) = typed.canonical().map_err(|_| "invalidPlan")?;
+    crate::execution::plan::decode(&canonical.to_string(), &digest).map_err(|_| "invalidPlan")?;
     Ok((store, scope, canonical, digest))
 }
 fn hex(bytes: [u8; 32]) -> String {
@@ -667,7 +701,7 @@ fn folder_path<'a>(
             .ok_or("invalidPlan")?;
         let segment = node["name"]
             .as_str()
-            .filter(|s| destination_folder_name(s))
+            .filter(|s| model::destination_folder_name(s))
             .ok_or("invalidName")?;
         parent = node["parent"].as_str();
         path.push(FolderPart {
@@ -679,16 +713,6 @@ fn folder_path<'a>(
     }
     path.reverse();
     Ok(path)
-}
-
-fn destination_folder_name(name: &str) -> bool {
-    let key = model::name_key(name);
-    model::valid_component(name)
-        && name.len() <= 96
-        && !key.starts_with('.')
-        && ![".app", ".bundle", ".framework", ".pkg"]
-            .iter()
-            .any(|suffix| key.ends_with(suffix))
 }
 
 #[derive(Deserialize)]
@@ -707,7 +731,7 @@ pub async fn add_organization_folder(
     binding: Binding,
     folder: NewFolder,
 ) -> Result<(), &'static str> {
-    if !destination_folder_name(&folder.name) {
+    if !model::destination_folder_name(&folder.name) {
         return Err("invalidName");
     }
     let scope = bound(&window, binding, Default::default())?;
@@ -773,4 +797,59 @@ pub async fn accept_organization_moves(
         .accept_organization_moves(workspace, plan, revision, move || scope.live())
         .await
         .map_err(|_| "revisionConflict")
+}
+
+#[tauri::command]
+pub(crate) async fn bind_organization_current_folder(
+    window: WebviewWindow,
+    binding: Binding,
+    plan_id: Uuid,
+    edit_revision: i64,
+    listing_file_id: Uuid,
+) -> Result<Value, &'static str> {
+    let scope = bound(&window, binding, Default::default())?;
+    let (workspace, source) = {
+        let (_, files) = scope
+            .device
+            .scoped_selection(scope.scope, scope.listing, &[listing_file_id])
+            .map_err(|_| "scopeInactive")?;
+        let file = files.into_iter().next().ok_or("resourceChanged")?;
+        (file.workspace.clone(), file)
+    };
+    let names = source
+        .relative_parents()
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    if names.is_empty() {
+        return Err("invalidPlan");
+    }
+    let before = source
+        .folder_proofs(&names)
+        .map_err(|_| "resourceChanged")?;
+    let mut parts = Vec::new();
+    for end in 1..=names.len() {
+        let Destination::Directory(identity) = source
+            .probe_destination(&names[..end])
+            .map_err(|_| "resourceChanged")?
+        else {
+            return Err("resourceChanged");
+        };
+        parts.push((names[end - 1].to_owned(), identity));
+    }
+    if source
+        .folder_proofs(&names)
+        .map_err(|_| "resourceChanged")?
+        != before
+        || before.as_slice() != source.relative_parent_proofs().as_slice()
+    {
+        return Err("resourceChanged");
+    }
+    let id = storage(&window)?
+        .bind_current_folder(workspace, plan_id, edit_revision, parts, move || {
+            scope.live()
+        })
+        .await
+        .map_err(|_| "revisionConflict")?;
+    Ok(json!({"folderId":id,"editRevision":edit_revision+1}))
 }

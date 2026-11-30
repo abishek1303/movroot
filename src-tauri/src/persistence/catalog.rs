@@ -10,6 +10,9 @@ pub(crate) struct Observation {
     pub size: Option<i64>,
     pub stamp: Vec<u8>,
     pub preparation_suffix: String,
+    pub parents: Vec<String>,
+    pub parent_proofs: crate::device::mutation::Parents,
+    pub exact_leaf: Option<String>,
 }
 
 pub(crate) struct Scan {
@@ -20,6 +23,7 @@ pub(crate) struct Scan {
     pub unavailable: usize,
     pub status: &'static str,
     pub files: Vec<Observation>,
+    pub missing_tracked: Vec<Vec<u8>>,
 }
 
 impl Store {
@@ -52,16 +56,24 @@ fn reconcile(transaction: &rusqlite::Transaction<'_>, scan: Scan) -> Result<(Str
         "CREATE TEMP TABLE IF NOT EXISTS scan_entries(
             object_key BLOB NOT NULL, name_key BLOB NOT NULL, display_name TEXT NOT NULL,
             extension TEXT, size_bytes INTEGER, stat_stamp BLOB NOT NULL, preparation_suffix TEXT NOT NULL,
-            proposed_id TEXT NOT NULL, proposed_version TEXT NOT NULL
+            proposed_id TEXT NOT NULL, proposed_version TEXT NOT NULL,
+            parent_key BLOB NOT NULL, parent_path TEXT NOT NULL, parent_proofs TEXT NOT NULL, location TEXT
          ) STRICT;
          CREATE INDEX IF NOT EXISTS scan_entries_object ON scan_entries(object_key);
-         CREATE INDEX IF NOT EXISTS scan_entries_name ON scan_entries(name_key);
+         CREATE INDEX IF NOT EXISTS scan_entries_name ON scan_entries(parent_key,name_key);
+         CREATE TEMP TABLE IF NOT EXISTS missing_tracked_objects(object_key BLOB PRIMARY KEY) STRICT;
+         DELETE FROM missing_tracked_objects;
          DELETE FROM scan_entries;",
     )?;
     {
         let mut insert = transaction
-            .prepare("INSERT INTO scan_entries VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")?;
+            .prepare("INSERT INTO scan_entries VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)")?;
         for file in scan.files {
+            let location = file.exact_leaf.as_ref().map(|leaf| {
+                let mut parts = file.parents.clone();
+                parts.push(leaf.clone());
+                serde_json::json!(parts).to_string()
+            });
             insert.execute(params![
                 file.object_key,
                 file.name_key,
@@ -71,8 +83,25 @@ fn reconcile(transaction: &rusqlite::Transaction<'_>, scan: Scan) -> Result<(Str
                 file.stamp,
                 file.preparation_suffix,
                 Uuid::new_v4().to_string(),
-                Uuid::new_v4().to_string()
+                Uuid::new_v4().to_string(),
+                file.parent_proofs.last().cloned().unwrap_or_default(),
+                serde_json::json!(file.parents).to_string(),
+                serde_json::json!(file.parent_proofs).to_string(),
+                location
             ])?;
+        }
+    }
+    transaction.execute(
+        "DELETE FROM scan_entries WHERE object_key IN (
+            SELECT s.source_object_key FROM filesystem_steps s JOIN filesystem_runs r ON r.id=s.run_id
+            WHERE r.workspace_id=?1 AND s.state IN ('intent','needsReview'))",
+        [&workspace],
+    )?;
+    {
+        let mut insert = transaction
+            .prepare_cached("INSERT OR IGNORE INTO missing_tracked_objects VALUES (?1)")?;
+        for object in scan.missing_tracked {
+            insert.execute([object])?;
         }
     }
     // Treat an ambiguous listing like an incomplete scan. Its unambiguous entries
@@ -80,35 +109,71 @@ fn reconcile(transaction: &rusqlite::Transaction<'_>, scan: Scan) -> Result<(Str
     let complete = scan.status == "complete"
         && transaction.query_row(
             "SELECT NOT EXISTS(SELECT 1 FROM scan_entries GROUP BY object_key HAVING count(*) > 1)
-                 AND NOT EXISTS(SELECT 1 FROM scan_entries GROUP BY name_key HAVING count(*) > 1)",
+                 AND NOT EXISTS(SELECT 1 FROM scan_entries GROUP BY parent_key,name_key HAVING count(*) > 1)",
             [],
             |row| row.get::<_, bool>(0),
         )?;
     transaction.execute(
         "DELETE FROM scan_entries WHERE object_key IN (
             SELECT object_key FROM scan_entries GROUP BY object_key HAVING count(*) > 1
-         ) OR name_key IN (
-            SELECT name_key FROM scan_entries GROUP BY name_key HAVING count(*) > 1
+         ) OR (parent_key,name_key) IN (
+            SELECT parent_key,name_key FROM scan_entries GROUP BY parent_key,name_key HAVING count(*) > 1
          )",
         [],
+    )?;
+    // A changed native leaf invalidates an M5 undo head even when the OS
+    // timestamp is unchanged. Ordinary discovery keeps its existing rules.
+    transaction.execute(
+        "UPDATE file_versions AS v SET superseded_at=?2
+         WHERE v.superseded_at IS NULL AND EXISTS (
+            SELECT 1 FROM files f JOIN scan_entries s ON s.object_key=f.object_key
+            JOIN filesystem_file_heads h ON h.file_id=f.id AND h.expected_version_id=v.id
+            WHERE f.id=v.file_id AND f.workspace_id=?1 AND (f.name_key<>s.name_key OR f.parent_key<>s.parent_key))",
+        params![workspace, observed],
+    )?;
+    transaction.execute(
+        "UPDATE filesystem_steps AS step SET verification='changed'
+         WHERE step.verification='verified' AND EXISTS (
+            SELECT 1 FROM filesystem_file_heads h JOIN files f ON f.id=h.file_id
+            JOIN file_versions v ON v.id=h.expected_version_id
+            JOIN scan_entries s ON s.object_key=f.object_key
+            WHERE h.apply_step_id=step.id AND f.workspace_id=?1
+              AND (v.stat_stamp<>s.stat_stamp OR f.name_key<>s.name_key OR f.parent_key<>s.parent_key))",
+        [&workspace],
+    )?;
+    transaction.execute(
+        "UPDATE filesystem_steps AS step SET verification='changed'
+         WHERE step.verification IN ('verified','uncertain') AND EXISTS (
+            SELECT 1 FROM filesystem_file_heads h JOIN files f ON f.id=h.file_id
+            WHERE h.apply_step_id=step.id AND f.workspace_id=?1 AND (
+              (?2 AND f.parent_key=X'') OR EXISTS (
+                SELECT 1 FROM missing_tracked_objects t WHERE t.object_key=f.object_key))
+              AND NOT EXISTS(SELECT 1 FROM scan_entries s WHERE s.object_key=f.object_key)
+         )",
+        params![workspace, complete],
     )?;
     // Free occupied names before upserts so swapping two names is atomic.
     transaction.execute(
         "UPDATE files SET removed_at = ?2
-         WHERE workspace_id = ?1 AND removed_at IS NULL AND (
-           EXISTS (SELECT 1 FROM scan_entries s WHERE s.name_key = files.name_key AND s.object_key <> files.object_key)
-           OR EXISTS (SELECT 1 FROM scan_entries s WHERE s.object_key = files.object_key AND s.name_key <> files.name_key)
-           OR (?3 AND NOT EXISTS (SELECT 1 FROM scan_entries s WHERE s.object_key = files.object_key))
+         WHERE workspace_id = ?1 AND removed_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM filesystem_steps s JOIN filesystem_runs r ON r.id=s.run_id
+               WHERE r.workspace_id=?1 AND s.file_id=files.id AND s.state IN ('intent','needsReview'))
+           AND (
+           EXISTS (SELECT 1 FROM scan_entries s WHERE s.parent_key=files.parent_key AND s.name_key=files.name_key AND s.object_key<>files.object_key)
+           OR EXISTS (SELECT 1 FROM scan_entries s WHERE s.object_key=files.object_key AND (s.name_key<>files.name_key OR s.parent_key<>files.parent_key))
+           OR ((?3 AND files.parent_key=X'' OR EXISTS(SELECT 1 FROM missing_tracked_objects t WHERE t.object_key=files.object_key))
+               AND NOT EXISTS (SELECT 1 FROM scan_entries s WHERE s.object_key=files.object_key))
          )",
         params![workspace, observed, complete],
     )?;
     transaction.execute(
-        "INSERT INTO files(id, workspace_id, object_key, name_key, display_name, extension, size_bytes, last_seen_at)
-         SELECT proposed_id, ?1, object_key, name_key, display_name, extension, size_bytes, ?2
+        "INSERT INTO files(id, workspace_id, object_key, name_key, display_name, extension, size_bytes, last_seen_at, parent_key,parent_path_json,parent_proofs_json)
+         SELECT proposed_id, ?1, object_key, name_key, display_name, extension, size_bytes, ?2,parent_key,parent_path,parent_proofs
          FROM scan_entries WHERE true
          ON CONFLICT(workspace_id, object_key) DO UPDATE SET name_key = excluded.name_key,
            display_name = excluded.display_name, extension = excluded.extension,
-           size_bytes = excluded.size_bytes, last_seen_at = excluded.last_seen_at, removed_at = NULL",
+           size_bytes = excluded.size_bytes, last_seen_at = excluded.last_seen_at, removed_at = NULL,
+           parent_key=excluded.parent_key,parent_path_json=excluded.parent_path_json,parent_proofs_json=excluded.parent_proofs_json",
         params![workspace, observed],
     )?;
     transaction.execute(
@@ -156,8 +221,8 @@ fn reconcile(transaction: &rusqlite::Transaction<'_>, scan: Scan) -> Result<(Str
         |row| row.get(0),
     )?;
     transaction.execute(
-        "INSERT INTO discovery_run_files(scan_id, file_version_id, display_name, size_bytes)
-         SELECT ?1, v.id, s.display_name, s.size_bytes FROM scan_entries s
+        "INSERT INTO discovery_run_files(scan_id, file_version_id, display_name, size_bytes,location_json)
+         SELECT ?1, v.id, s.display_name, s.size_bytes,s.location FROM scan_entries s
          JOIN files f ON f.workspace_id = ?2 AND f.object_key = s.object_key
          JOIN file_versions v ON v.file_id = f.id AND v.superseded_at IS NULL
          ORDER BY s.display_name, s.name_key",
@@ -259,6 +324,9 @@ mod tests {
 
     fn entry(number: u64, name: String) -> Observation {
         Observation {
+            parents: vec![],
+            parent_proofs: vec![],
+            exact_leaf: None,
             object_key: number.to_le_bytes().to_vec(),
             name_key: name.as_bytes().to_vec(),
             display_name: name,
@@ -278,6 +346,7 @@ mod tests {
             unavailable: 0,
             status,
             files,
+            missing_tracked: Vec::new(),
         }
     }
 
@@ -445,12 +514,16 @@ mod history_tests {
                         started_at: now(),
                         examined: 1,
                         unavailable: 0,
+                        missing_tracked: vec![],
                         files: vec![Observation {
                             object_key: vec![1],
                             name_key: name.as_bytes().to_vec(),
                             display_name: name,
                             stamp: vec![index],
                             preparation_suffix: "txt".into(),
+                            parents: vec![],
+                            parent_proofs: vec![],
+                            exact_leaf: None,
                             extension: Some("txt".into()),
                             size: Some(index.into()),
                         }],
@@ -506,5 +579,36 @@ mod history_tests {
                 .unwrap();
             assert_eq!(latest_file, "observation-25.txt");
         });
+    }
+}
+
+pub(crate) struct Tracked {
+    pub object: Vec<u8>,
+    pub leaf: String,
+    pub parents: Vec<String>,
+    pub proofs: crate::device::mutation::Parents,
+}
+
+impl Store {
+    pub(crate) async fn tracked_locations(&self, key: Vec<u8>) -> Result<Vec<Tracked>> {
+        self.read(move|db|{
+            let mut query=db.prepare(
+                "SELECT f.object_key,f.display_name,f.parent_path_json,f.parent_proofs_json
+                 FROM files f JOIN workspaces w ON w.id=f.workspace_id WHERE w.root_key=?1 AND f.parent_key<>X''
+                 AND NOT EXISTS(SELECT 1 FROM filesystem_steps s JOIN filesystem_runs r ON r.id=s.run_id
+                    WHERE r.workspace_id=w.id AND s.file_id=f.id AND s.state IN ('intent','needsReview'))
+                 ORDER BY f.removed_at IS NOT NULL,f.id LIMIT 10001"
+            )?;
+            let mut rows=query.query([key])?;
+            let mut tracked=Vec::new();
+            while let Some(row)=rows.next()?{
+                let path:String=row.get(2)?;
+                let proofs:String=row.get(3)?;
+                tracked.push(Tracked{object:row.get(0)?,leaf:row.get(1)?,
+                    parents:serde_json::from_str(&path).map_err(|_|super::Error::Unavailable)?,
+                    proofs:serde_json::from_str(&proofs).map_err(|_|super::Error::Unavailable)?});
+            }
+            Ok(tracked)
+        }).await
     }
 }

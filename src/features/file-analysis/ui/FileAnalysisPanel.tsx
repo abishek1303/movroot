@@ -1,10 +1,8 @@
+import type { ExecutionAction } from "../../organization/application/execution";
 import type { OrganizationIntent } from "../../history/application/history";
 import type { OrganizationPort } from "../../organization/application/organization";
 import { createAnalysisController, needsKey } from "../application/controller";
-import {
-  semanticCategory,
-  unclassifiedLabel,
-} from "../application/semantic-category";
+import { projectSemanticCategories } from "../application/semantic-category";
 import { Info, Layers, ArrowRight } from "lucide-react";
 import { AnalyzeSummary, rankCategories } from "./AnalyzeSummary";
 import { AnalyzeStatus, AnalyzeExcerpt } from "./AnalyzeFileRow";
@@ -20,7 +18,6 @@ import {
 import { fileVisualKind } from "../../../components/motion/Artwork";
 import type { Failure } from "../../inference/application/contracts";
 import { Flip, gsap, useGSAP } from "../../../components/motion/engine";
-import { analysisMotionSignal } from "./analysisMotionSignal";
 import {
   useCallback,
   useEffect,
@@ -174,6 +171,7 @@ export function FileAnalysisPanel({
   analysis,
   organization,
   organizationIntent,
+  onExecute,
   onConfigure,
   scope,
   files,
@@ -198,6 +196,7 @@ export function FileAnalysisPanel({
   analysis: FileAnalysis;
   organization: OrganizationPort;
   organizationIntent?: OrganizationIntent;
+  onExecute?: (action: ExecutionAction) => Promise<void>;
   generation?: string;
   parentRunId?: string;
   onConfigure: () => void;
@@ -520,9 +519,6 @@ export function FileAnalysisPanel({
         item.attempt.error.code === "cancelled"),
   ).length;
   const skipped = outcomes.filter((item) => item?.state === "skipped").length;
-  const uncertain = outcomes.filter(
-    (item) => item && analysisMotionSignal(item)?.kind === "uncertain",
-  ).length;
   const hasResults = Object.values(progress).some(
     (item) => item?.state === "finished" && "result" in item.attempt,
   );
@@ -614,9 +610,8 @@ export function FileAnalysisPanel({
   );
   const visibleAnalysisIds = [...new Set([...batch, ...restoredIds])];
   const activeBatch = new Set(visibleAnalysisIds);
-  const categories = new Map<FileId, string>();
-  const classifications = [];
-  let unclassified = 0;
+  const { categories, classifications, unclassified, withCaveats } =
+    projectSemanticCategories(visibleAnalysisIds, progress);
   const typeOf = (extension?: string) => {
     const suffix = extension?.toLowerCase() ?? "";
     if (/^(mp4|mov|mkv|webm|avi)$/.test(suffix))
@@ -637,15 +632,6 @@ export function FileAnalysisPanel({
       }[tone],
     };
   };
-  for (const id of visibleAnalysisIds) {
-    const outcome = progress[id];
-    if (outcome?.state !== "finished" || !("result" in outcome.attempt))
-      continue;
-    const category = semanticCategory(outcome.attempt.result);
-    categories.set(id, category?.name ?? unclassifiedLabel);
-    if (category) classifications.push(category);
-    else unclassified++;
-  }
   const groups = new Map<
     string,
     { name: string; count: number; tone?: string }
@@ -779,7 +765,7 @@ export function FileAnalysisPanel({
             <li>{skipped} skipped</li>
             <li>{cancelled} cancelled</li>
             {unclassified > 0 && <li>{unclassified} unclassified</li>}
-            {uncertain > 0 && <li>{uncertain} need organization review</li>}
+            {withCaveats > 0 && <li>{withCaveats} with analysis caveats</li>}
             {running && (
               <li>
                 {processing} processing · {batch.length - settled - processing}{" "}
@@ -1108,6 +1094,7 @@ export function FileAnalysisPanel({
             organization={organization}
             progress={progress}
             intent={organizationIntent}
+            onExecute={onExecute}
             scope={{ scopeId: scope, listingGeneration: generation }}
             originalImages={imageMode === "original"}
             visible={review}

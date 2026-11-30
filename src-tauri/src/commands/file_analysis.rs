@@ -85,6 +85,7 @@ pub(crate) async fn verified_result(
     let storage = window.state::<Result<persistence::Store, persistence::Error>>();
     let store = storage.as_ref().map_err(|_| DeviceError::Unavailable)?;
     let device = window.state::<DeviceState>();
+    let _workspace_read = device.mutation_read_lease()?;
     let resource = device.catalog_resource(scope, file_id)?;
     let candidate = store
         .lookup(persistence::results::Lookup {

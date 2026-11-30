@@ -4,6 +4,10 @@
   "windows": ["main"],
   "permissions": [
     "allow-select-device-scope",
+    "allow-start-organization-execution",
+    "allow-organization-execution-updates",
+    "allow-cancel-organization-execution",
+    "allow-reconcile-organization-execution",
     "allow-start-organization-run",
     "allow-organization-run-updates",
     "allow-validate-organization-results",
@@ -12,6 +16,7 @@
     "allow-edit-organization-plan",
     "allow-accept-organization-moves",
     "allow-add-organization-folder",
+    "allow-bind-organization-current-folder",
     "allow-approve-organization-plan",
     "allow-check-organization-plan",
     "allow-file-analysis-session",

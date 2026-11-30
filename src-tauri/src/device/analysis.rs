@@ -30,10 +30,11 @@ impl DeviceState {
         ids: &[Uuid],
     ) -> Result<(String, Vec<super::CatalogResource>), DeviceError> {
         let state = self.0.lock().unwrap();
-        if state
-            .operation
-            .as_ref()
-            .is_some_and(|operation| operation.discovering)
+        if state.mutation.is_some()
+            || state
+                .operation
+                .as_ref()
+                .is_some_and(|operation| operation.discovering)
         {
             return Err(DeviceError::Busy);
         }
@@ -77,10 +78,11 @@ impl DeviceState {
         generation: Uuid,
     ) -> Result<Vec<Uuid>, DeviceError> {
         let state = self.0.lock().unwrap();
-        if state
-            .operation
-            .as_ref()
-            .is_some_and(|operation| operation.discovering)
+        if state.mutation.is_some()
+            || state
+                .operation
+                .as_ref()
+                .is_some_and(|operation| operation.discovering)
         {
             return Err(DeviceError::Busy);
         }
@@ -104,10 +106,11 @@ impl DeviceState {
         action: impl FnOnce() -> T,
     ) -> Result<T, DeviceError> {
         let state = self.0.lock().unwrap();
-        if state
-            .operation
-            .as_ref()
-            .is_some_and(|operation| operation.discovering)
+        if state.mutation.is_some()
+            || state
+                .operation
+                .as_ref()
+                .is_some_and(|operation| operation.discovering)
         {
             return Err(DeviceError::Busy);
         }

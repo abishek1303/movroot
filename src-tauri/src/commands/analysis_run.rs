@@ -96,6 +96,7 @@ pub(crate) fn start_file_analysis_run(
         .as_ref()
         .map_err(|_| DeviceError::Unavailable)?
         .clone();
+    let _device_read = window.state::<DeviceState>().mutation_read_lease()?;
     let (label, sources) = window.state::<DeviceState>().scoped_selection(
         request.scope_id,
         request.listing_generation,

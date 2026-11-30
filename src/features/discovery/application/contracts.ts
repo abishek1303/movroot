@@ -41,6 +41,7 @@ export const discoverySchema = z.strictObject({
       z.strictObject({
         fileId: fileIdSchema,
         displayName: z.string().min(1).max(510),
+        parentPath: z.array(z.string().min(1).max(96)).max(3).optional(),
         extension: z.string().min(1).max(32).optional(),
         sizeBytes: z.number().int().nonnegative().optional(),
       }),

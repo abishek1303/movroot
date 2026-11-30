@@ -46,12 +46,12 @@ impl Store {
                 VALUES (?1,?2,?3,?4,'running',?5,?6,?7,?8,?9)", params![id,workspace,scan,process,budget,manifest.to_string(),now(),parent.map(|id|id.to_string()),base.map(|id|id.to_string())])?;
             for (ordinal,m) in members.into_iter().enumerate() {
                 let result = m.result.map(|id| id.to_string());
-                let inserted = db.execute("INSERT INTO organization_members(run_id,ordinal,alias,file_id,file_version_id,display_name,source_sha256,projection_sha256,analysis_result_id,result_id_at_capture,analysis_profile_id,representation,disposition,hold_reason)
-                    SELECT ?1,?2,?3,v.file_id,v.id,?6,?7,?12,a.id,a.id,a.profile_id,a.representation,CASE WHEN ?11 THEN 'inherited' WHEN a.id IS NULL THEN 'held' ELSE 'eligible' END,?9
-                    FROM file_versions v JOIN files f ON f.id=v.file_id LEFT JOIN analysis_results a ON a.id=?8 AND a.file_version_id=v.id AND a.state='published'
+                let inserted = db.execute("INSERT INTO organization_members(run_id,ordinal,alias,file_id,file_version_id,display_name,source_sha256,projection_sha256,analysis_result_id,result_id_at_capture,analysis_profile_id,representation,disposition,hold_reason,location_json)
+                    SELECT ?1,?2,?3,v.file_id,v.id,?6,?7,?12,a.id,a.id,a.profile_id,a.representation,CASE WHEN ?11 THEN 'inherited' WHEN a.id IS NULL THEN 'held' ELSE 'eligible' END,?9,(SELECT location_json FROM discovery_run_files WHERE scan_id=?13 AND file_version_id=v.id)
+                    FROM file_versions v JOIN files f ON f.id=v.file_id LEFT JOIN analysis_results a ON a.id=?8 AND a.id IN (SELECT analysis_result_id FROM published_file_result_refs WHERE file_version_id=v.id)
                     WHERE f.id=?4 AND v.id=?5 AND f.workspace_id=?10 AND f.removed_at IS NULL AND v.superseded_at IS NULL
                       AND (?8 IS NULL OR (v.source_sha256=?7 AND a.id IS NOT NULL))",
-                    params![id,ordinal as i64,m.alias,m.file,m.version,m.name,m.digest.as_ref().map(|d| d.as_slice()),result,m.hold,workspace,m.inherited,m.projection.as_ref().map(|d|d.as_slice())])?;
+                    params![id,ordinal as i64,m.alias,m.file,m.version,m.name,m.digest.as_ref().map(|d| d.as_slice()),result,m.hold,workspace,m.inherited,m.projection.as_ref().map(|d|d.as_slice()),scan])?;
                 if inserted != 1 { return Err(Error::Unavailable); }
             }
             Ok(())
@@ -510,5 +510,128 @@ impl Store {
         ) SELECT count(DISTINCT s.kind||':'||s.ordinal) FROM previous p JOIN organization_steps s ON s.run_id=p.id
           WHERE s.state IN ('validated','reused','interrupted') AND s.output_json IS NOT NULL",
           [parent.to_string()],|row|row.get::<_,i64>(0))? as usize)).await
+    }
+}
+
+impl Store {
+    pub(crate) async fn settled_organization_members(
+        &self,
+        base: Uuid,
+    ) -> Result<std::collections::HashMap<String, String>> {
+        self.read(move|db|{
+            let mut query=db.prepare(
+                "SELECT h.file_id,h.expected_version_id FROM filesystem_file_heads h
+                  JOIN filesystem_steps s ON s.id=h.apply_step_id
+                  JOIN filesystem_runs r ON r.id=s.run_id
+                  JOIN file_versions v ON v.id=h.expected_version_id AND v.superseded_at IS NULL
+                  WHERE r.plan_id=?1 AND r.kind='apply' AND s.state='done' AND s.verification='verified'"
+            )?;
+            let rows=query.query_map([base.to_string()],|r|Ok((r.get(0)?,r.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        }).await
+    }
+
+    pub(crate) async fn organization_created_folders(
+        &self,
+        base: Uuid,
+    ) -> Result<std::collections::HashMap<String, Vec<u8>>> {
+        self.read(move |db| {
+            let mut query = db.prepare(
+                "SELECT s.folder_id,s.created_directory_key FROM filesystem_steps s
+                JOIN filesystem_runs r ON r.id=s.run_id WHERE r.plan_id=?1 AND r.kind='apply'
+                AND s.kind='mkdir' AND s.state='done' AND s.created_directory_key IS NOT NULL",
+            )?;
+            let rows = query.query_map([base.to_string()], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
+    pub(crate) async fn bind_current_folder(
+        &self,
+        workspace: String,
+        plan: Uuid,
+        revision: i64,
+        parts: Vec<(String, Vec<u8>)>,
+        claim: impl FnOnce() -> bool + Send + 'static,
+    ) -> Result<Uuid> {
+        self.write(move|db|{
+            let plan=plan.to_string();
+            if !claim() || parts.is_empty() || parts.len()>3{return Err(Error::Unavailable);}
+            let changed=db.execute("UPDATE organization_plans SET edit_revision=edit_revision+1
+                WHERE id=?1 AND edit_revision=?2 AND approved_at IS NULL
+                AND run_id IN (SELECT id FROM organization_runs WHERE workspace_id=?3)",params![plan,revision,workspace])?;
+            if changed!=1{return Err(Error::Unavailable);}
+            let mut total:i64=db.query_row("SELECT count(*) FROM organization_folders WHERE plan_id=?1",[&plan],|r|r.get(0))?;
+            let mut parent:Option<String>=None;
+            for (segment,identity) in parts {
+                let mut query=db.prepare_cached("SELECT id,segment,kind,directory_identity FROM organization_folders
+                    WHERE plan_id=?1 AND parent_id IS ?2")?;
+                let siblings=query.query_map(params![plan,parent],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<Vec<u8>>>(3)?)))?;
+                let mut reuse=None;
+                for sibling in siblings{
+                    let (id,name,kind,seen)=sibling?;
+                    if crate::organization::model::name_key(&name)!=crate::organization::model::name_key(&segment){continue;}
+                    if name!=segment || kind!="existing" || seen.as_ref()!=Some(&identity) {return Err(Error::Unavailable);}
+                    reuse=Some(id);
+                }
+                if let Some(id)=reuse{parent=Some(id);continue;}
+                if total>=128{return Err(Error::Unavailable);}
+                let id=Uuid::new_v4().to_string();
+                db.execute("INSERT INTO organization_folders(plan_id,id,parent_id,segment,kind,origin,directory_identity)
+                    VALUES (?1,?2,?3,?4,'existing','user',?5)",params![plan,id,parent,segment,identity])?;
+                parent=Some(id);total+=1;
+            }
+            Uuid::parse_str(parent.as_deref().ok_or(Error::Unavailable)?).map_err(|_|Error::Unavailable)
+        }).await
+    }
+}
+
+impl Store {
+    pub(crate) async fn organization_execution_overlay(
+        &self,
+        plan: Uuid,
+    ) -> Result<(
+        Option<i64>,
+        Option<String>,
+        std::collections::HashSet<String>,
+    )> {
+        self.read(move|db|{
+            let plan=plan.to_string();
+            let (actions,run):(Option<i64>,Option<String>)=db.query_row(
+                "SELECT json_array_length(p.approval_json,'$.operations'),
+                    (SELECT id FROM filesystem_runs WHERE plan_id=p.id AND kind='apply')
+                 FROM organization_plans p WHERE id=?1",[&plan],|r|Ok((r.get(0)?,r.get(1)?)))?;
+            let mut query=db.prepare("SELECT h.file_id FROM filesystem_file_heads h JOIN filesystem_steps s ON s.id=h.apply_step_id
+                JOIN file_versions v ON v.id=h.expected_version_id AND v.superseded_at IS NULL
+                WHERE s.run_id=?1 AND s.verification='verified'")?;
+            let rows=query.query_map([&run],|r|r.get(0))?;
+            Ok((actions,run,rows.collect::<rusqlite::Result<_>>()?))
+        }).await
+    }
+
+    pub(crate) async fn organization_files(
+        &self,
+        workspace: String,
+        identities: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<Vec<Option<(String, String)>>> {
+        self.read(move |db| {
+            let mut query = db.prepare_cached(
+                "SELECT f.id,v.id FROM files f JOIN file_versions v ON v.file_id=f.id
+                WHERE f.workspace_id=?1 AND f.object_key=?2 AND v.stat_stamp=?3
+                AND f.removed_at IS NULL AND v.superseded_at IS NULL",
+            )?;
+            identities
+                .into_iter()
+                .map(|(object, stamp)| {
+                    Ok(query
+                        .query_row(params![workspace, object, stamp], |r| {
+                            Ok((r.get(0)?, r.get(1)?))
+                        })
+                        .optional()?)
+                })
+                .collect()
+        })
+        .await
     }
 }

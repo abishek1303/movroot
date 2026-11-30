@@ -55,16 +55,29 @@ pub(super) fn content_digest(
     if length > MAX_BYTES as u64 {
         return Err(DeviceError::LimitExceeded);
     }
+    let digest = digest_handle(&mut file, length, cancel, started)?;
+    root.verify_file(&file, resource)?;
+    root.open_file(resource)?;
+    check(cancel, started)?;
+    Ok(digest)
+}
+
+pub(super) fn digest_handle(
+    file: &mut std::fs::File,
+    length: u64,
+    cancel: &AtomicBool,
+    started: Instant,
+) -> Result<[u8; 32], DeviceError> {
+    if length > MAX_BYTES as u64 {
+        return Err(DeviceError::LimitExceeded);
+    }
     let mut hash = Sha256::new();
     let mut bytes = 0;
-    read_chunks(&mut file, MAX_BYTES, cancel, started, |chunk| {
+    read_chunks(file, MAX_BYTES, cancel, started, |chunk| {
         hash.update(chunk);
         bytes += chunk.len();
         Ok(())
     })?;
-    root.verify_file(&file, resource)?;
-    root.open_file(resource)?;
-    check(cancel, started)?;
     if bytes as u64 != length {
         return Err(DeviceError::ResourceChanged);
     }

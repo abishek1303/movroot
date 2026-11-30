@@ -572,7 +572,7 @@ mod tests {
     #[test]
     fn screenshot_preparation_uses_a_separate_resolution() {
         let mut input = Cursor::new(Vec::new());
-        DynamicImage::new_rgb8(3000, 900)
+        DynamicImage::new_rgb8(2600, 260)
             .write_to(&mut input, ImageFormat::Png)
             .unwrap();
         let result = prepare(
@@ -587,8 +587,8 @@ mod tests {
         assert!(matches!(
             result.coverage,
             Coverage::Image {
-                original: [3000, 900],
-                transmitted: [2560, 768],
+                original: [2600, 260],
+                transmitted: [2560, 256],
                 resized: true,
                 ..
             }

@@ -79,6 +79,7 @@ pub enum DeviceError {
     Unavailable,
     UnknownFile,
     ResourceChanged,
+    TargetOccupied,
     LimitExceeded,
     DecodeFailed,
     PdfEncrypted,
@@ -161,6 +162,8 @@ struct Session {
     accept_picker: bool,
     active: Option<Grant>,
     operation: Option<Operation>,
+    mutation: Option<Uuid>,
+    mutation_readers: usize,
 }
 
 #[derive(Clone, Default)]
@@ -331,7 +334,7 @@ impl DeviceState {
     ) -> Result<Option<Work>, DeviceError> {
         let scope = parse_scope(scope)?;
         let mut session = self.0.lock().unwrap();
-        let busy = session.operation.is_some();
+        let busy = session.operation.is_some() || session.mutation.is_some();
         let grant = session
             .active
             .as_mut()
@@ -383,9 +386,29 @@ impl DeviceState {
         persistence: Option<&Result<crate::persistence::Store, crate::persistence::Error>>,
     ) -> Result<Discovery, DeviceError> {
         let started_at = crate::persistence::now();
-        let scanned =
-            std::panic::catch_unwind(|| discovery::scan(&work.root, &work.operation.cancelled))
-                .unwrap_or(Err(DeviceError::Unavailable));
+        let recovery_ok = persistence
+            .and_then(|store| store.as_ref().ok())
+            .is_none_or(|store| {
+                mutation::recover(&work.root, store, &work.operation.cancelled, || true).is_ok()
+            });
+        let tracked = persistence
+            .and_then(|store| store.as_ref().ok())
+            .map(|store| {
+                work.root
+                    .persistent_key()
+                    .map_err(|_| crate::persistence::Error::Unavailable)
+                    .and_then(|key| tauri::async_runtime::block_on(store.tracked_locations(key)))
+            })
+            .transpose();
+        let recovery_ok = recovery_ok && tracked.is_ok();
+        let scanned = std::panic::catch_unwind(|| {
+            discovery::scan(
+                &work.root,
+                &work.operation.cancelled,
+                tracked.ok().flatten().unwrap_or_default(),
+            )
+        })
+        .unwrap_or(Err(DeviceError::Unavailable));
         let label = {
             let mut session = self.0.lock().unwrap();
             let label = session
@@ -406,7 +429,7 @@ impl DeviceState {
         let mut workspace = None;
         if let Some(persistence) = persistence {
             let reconciled = match (persistence, work.root.persistent_key()) {
-                (Ok(store), Ok(key)) => result
+                (Ok(store), Ok(key)) if recovery_ok => result
                     .catalog_scan(started_at, key, label, &resources)
                     .map(|scan| {
                         workspace =
@@ -515,6 +538,9 @@ impl DeviceState {
     ) -> Result<CatalogResource, DeviceError> {
         let scope = parse_scope(scope)?;
         let session = self.0.lock().unwrap();
+        if session.mutation.is_some() {
+            return Err(DeviceError::Busy);
+        }
         let grant = session
             .active
             .as_ref()
@@ -807,6 +833,14 @@ mod tests {
 }
 
 impl CatalogResource {
+    pub(crate) fn relative_parent_proofs(&self) -> &mutation::Parents {
+        &self.resource.parent_proofs
+    }
+
+    pub(crate) fn relative_parents(&self) -> &[String] {
+        &self.resource.parents
+    }
+
     pub(crate) fn exact_name(&self) -> Option<String> {
         self.resource.name.to_str().map(str::to_owned)
     }
@@ -840,6 +874,462 @@ impl CatalogResource {
         {
             let _ = parts;
             Err(DeviceError::UnsupportedResource)
+        }
+    }
+}
+
+pub(crate) mod mutation;
+
+#[cfg(target_os = "macos")]
+#[cfg(test)]
+mod execution_tests {
+    use super::*;
+    use crate::{
+        execution::contracts::{Action, Binding, Request},
+        organization::plan::ApprovedOrganizationPlanV1,
+        persistence::Store,
+    };
+    use rusqlite::params;
+    use serde_json::json;
+
+    #[test]
+    fn root_apply_and_undo_keep_identity_and_journal_both_directions() {
+        execution_fixture(false, false, false);
+    }
+
+    #[test]
+    fn root_undo_recovers_from_mutation_before_settlement() {
+        execution_fixture(false, true, false);
+    }
+
+    #[test]
+    fn hierarchy_move_rediscovery_and_undo_keep_folders_and_cache() {
+        execution_fixture(true, false, false);
+    }
+
+    #[test]
+    fn nested_inverse_reconciles_once_after_unsettled_rename() {
+        execution_fixture(true, true, false);
+    }
+
+    #[test]
+    fn unsettled_mkdir_leaves_existing_directory_unattributed() {
+        execution_fixture(true, false, true);
+    }
+
+    fn execution_fixture(nested: bool, interrupt_undo: bool, interrupt_folder: bool) {
+        struct Fixture(std::path::PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let path = std::path::Path::new("/private/tmp")
+            .join(format!("movroot-execution-{}", Uuid::new_v4()));
+        std::fs::create_dir(&path).unwrap();
+        let fixture = Fixture(path);
+        let workspace = fixture.0.join("fixture");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("first.txt"), b"synthetic test content").unwrap();
+        let identity = |name: &str| {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = std::fs::symlink_metadata(workspace.join(name)).unwrap();
+            assert!(metadata.is_file());
+            (metadata.dev(), metadata.ino(), metadata.nlink())
+        };
+        let original_identity = identity("first.txt");
+        let store = Store::start(&fixture.0.join("database")).unwrap();
+        let persistence = Ok(store.clone());
+        let device = DeviceState::default();
+        device.page_ready();
+        let Selection::Selected { scope } = device
+            .finish_picker(device.begin_picker().unwrap(), Some(workspace.clone()))
+            .unwrap()
+        else {
+            panic!("fixture scope was not selected")
+        };
+        let scan = |request| {
+            device
+                .discover_and_reconcile(
+                    device
+                        .start(&scope.scope_id.to_string(), request, None)
+                        .unwrap()
+                        .unwrap(),
+                    Some(&persistence),
+                )
+                .unwrap()
+                .generation
+                .unwrap()
+        };
+        let binding = Binding {
+            scope_id: scope.scope_id,
+            listing_generation: scan(1),
+        };
+        let lease = device
+            .mutation_lease(binding.scope_id, binding.listing_generation)
+            .unwrap();
+        lease.supported().unwrap();
+        if nested {
+            assert_eq!(
+                lease.mkdir("Projects", &vec![], || false),
+                Err(DeviceError::Cancelled)
+            );
+            assert!(!workspace.join("Projects").exists());
+        }
+        let observed = lease
+            .observe("first.txt", &AtomicBool::new(false))
+            .unwrap()
+            .unwrap();
+        let workspace_id = lease.workspace.clone();
+        let (file, version, scan_id): (String, String, i64) =
+            tauri::async_runtime::block_on(store.read(|db| {
+                Ok(db.query_row(
+                    "SELECT f.id,v.id,s.scan_id FROM files f JOIN file_versions v ON v.file_id=f.id
+                JOIN discovery_run_files s ON s.file_version_id=v.id",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?)
+            }))
+            .unwrap();
+        let plan_id = Uuid::new_v4();
+        let validation = Uuid::new_v4();
+        let encoded: String = observed
+            .digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let top = Uuid::new_v4();
+        let child = Uuid::new_v4();
+        let folders = if nested {
+            json!([
+                {"folderId":top,"parentId":null,"segment":"Projects","kind":"create","expectedDirectory":{"kind":"missing"}},
+                {"folderId":child,"parentId":top,"segment":"Reports","kind":"create","expectedDirectory":{"kind":"missing"}}
+            ])
+        } else {
+            json!([])
+        };
+        let target = if nested {
+            "Projects/Reports/second.txt"
+        } else {
+            "second.txt"
+        };
+        let plan:ApprovedOrganizationPlanV1=serde_json::from_value(json!({
+            "version":1,"workspaceId":workspace_id,"scanId":scan_id,"planId":plan_id,"editRevision":0,
+            "validationSchema":1,"validationId":validation,"folders":folders,
+            "operations":[{"fileId":file,"versionId":version,"sourceSha256":encoded,
+                "destinationFolderId":nested.then_some(child),"targetName":"second.txt","expectTargetMissing":true}]
+        })).unwrap();
+        let (payload, digest) = plan.canonical().unwrap();
+        let file_copy = file.clone();
+        let semantic_receipt = Uuid::new_v4();
+        tauri::async_runtime::block_on(store.write(move |db| {
+            db.execute("UPDATE file_versions SET source_sha256=?1 WHERE id=?2",params![observed.digest.as_slice(),version])?;
+            db.execute("INSERT INTO analysis_profiles VALUES ('fixture-profile','meta','fixture','v1',1)", [])?;
+            db.execute("INSERT INTO analysis_runs(id,workspace_id,profile_id,process_id,state,budget_nanos,requested_image_mode,started_at,finished_at)
+              VALUES ('analysis',?1,'fixture-profile','fixture','completed',5000000,'prepared',1,2)",[&workspace_id])?;
+            db.execute("INSERT INTO analysis_run_items(id,run_id,file_version_id,ordinal,representation,state)
+              VALUES ('item','analysis',?1,0,'standard','succeeded')",[&version])?;
+            db.execute("INSERT INTO inference_attempts(id,run_item_id,attempt_no,transport_state,accounting_state,reserve_nanos,
+                input_tokens,output_tokens,estimated_nanos,pricing_revision,reserved_at)
+              VALUES ('attempt','item',1,'reply','reconciled',1,1,1,1,'fixture',1)",[])?;
+            db.execute("INSERT INTO analysis_results VALUES (?1,?2,'fixture-profile','standard','attempt',
+                'published','text','{}','{}',1,2)", params![semantic_receipt.to_string(),version])?;
+            db.execute("INSERT INTO organization_runs(id,workspace_id,scan_id,process_id,state,budget_nanos,manifest_json,started_at,finished_at)
+             VALUES ('proposal',?1,?2,'fixture','completed',1,'{}',1,1)",params![workspace_id,scan_id])?;
+            db.execute("INSERT INTO organization_plans(id,run_id,completeness,created_at) VALUES (?1,'proposal','complete',1)",[plan_id.to_string()])?;
+            db.execute("INSERT INTO organization_validations VALUES (?1,?2,0,1,1,?3,'clear',?4)",
+             params![validation.to_string(),plan_id.to_string(),digest.as_slice(),payload.to_string()])?;
+            db.execute("UPDATE organization_plans SET approved_at=1,approval_sha256=?2,approval_json=?3,validation_id=?4 WHERE id=?1",
+             params![plan_id.to_string(),digest.as_slice(),payload.to_string(),validation.to_string()])?;
+            db.execute("INSERT INTO organization_members(run_id,ordinal,alias,file_id,file_version_id,display_name,disposition)
+             VALUES ('proposal',0,'f',?1,?2,'first.txt','eligible')", params![file_copy,version])?;
+            db.execute("INSERT INTO organization_items(plan_id,run_id,member_ordinal,disposition,decision)
+             VALUES (?1,'proposal',0,'place','accepted')",[plan_id.to_string()])?;
+            Ok(())
+        })).unwrap();
+
+        if interrupt_folder {
+            tauri::async_runtime::block_on(async {
+                let run = Uuid::new_v4();
+                let action = Action::Apply {
+                    plan_id,
+                    edit_revision: 0,
+                };
+                let batch = store
+                    .execution_batch(lease.workspace.clone(), action)
+                    .await
+                    .unwrap();
+                let request = Request {
+                    binding,
+                    action,
+                    request_id: Uuid::new_v4(),
+                };
+                store
+                    .admit_execution(run, lease.workspace.clone(), request, &batch, [0; 32])
+                    .await
+                    .unwrap();
+                let first = batch.folders[0].clone();
+                store
+                    .arm_directory(run, first.clone(), 10000, vec![])
+                    .await
+                    .unwrap();
+                lease.mkdir(&first.path, &vec![], || true).unwrap();
+                store
+                    .finish_execution(run, "interrupted", Some("processExit"))
+                    .await
+                    .unwrap();
+            });
+            drop(lease);
+            scan(2);
+            scan(3);
+            let state:(String,Option<Vec<u8>>)=tauri::async_runtime::block_on(store.read(|db|{
+                Ok(db.query_row("SELECT state, created_directory_key FROM filesystem_steps WHERE kind='mkdir'",[],|r|Ok((r.get(0)?,r.get(1)?)))?)
+            })).unwrap();
+            assert_eq!(state, ("needsReview".into(), None));
+            assert!(workspace.join("Projects").is_dir());
+            assert!(!workspace.join("Projects/Reports").exists());
+            assert!(workspace.join("first.txt").exists());
+            return;
+        }
+
+        let apply = Uuid::new_v4();
+        let execute = |lease: &mutation::Lease, run, binding, action, interrupt: bool| {
+            tauri::async_runtime::block_on(async {
+                let request = Request {
+                    binding,
+                    action,
+                    request_id: Uuid::new_v4(),
+                };
+                if !interrupt {
+                    assert_eq!(
+                        crate::commands::execution::execute_fixture(&store, lease, run, request)
+                            .await
+                            .unwrap(),
+                        "completed"
+                    );
+                    return;
+                }
+                let batch = store
+                    .execution_batch(lease.workspace.clone(), action)
+                    .await
+                    .unwrap();
+                assert_eq!(batch.moves.len(), 1);
+                let ids = store
+                    .admit_execution(run, lease.workspace.clone(), request, &batch, [0; 32])
+                    .await
+                    .unwrap();
+                let [step] = ids.as_slice() else {
+                    panic!("expected one step")
+                };
+                let item = batch.moves.into_iter().next().unwrap();
+                let intent = (*step, item.from_parents.clone(), item.to_parents.clone());
+                assert!(
+                    store
+                        .arm_moves(vec![intent.clone(), intent.clone()])
+                        .await
+                        .is_err()
+                );
+                store
+                    .arm_moves(vec![(
+                        *step,
+                        item.from_parents.clone(),
+                        item.to_parents.clone(),
+                    )])
+                    .await
+                    .unwrap();
+                lease.invalidate_listing().unwrap();
+                lease
+                    .rename_bound(
+                        &item.from,
+                        &item.to,
+                        &item.object,
+                        &item.stamp,
+                        &item.digest,
+                        &AtomicBool::new(false),
+                        &item.from_parents,
+                        &item.to_parents,
+                        || true,
+                    )
+                    .unwrap();
+                store
+                    .finish_execution(run, "interrupted", Some("processExit"))
+                    .await
+                    .unwrap();
+            })
+        };
+        execute(
+            &lease,
+            apply,
+            binding,
+            Action::Apply {
+                plan_id,
+                edit_revision: 0,
+            },
+            false,
+        );
+        assert!(!workspace.join("first.txt").exists());
+        assert_eq!(
+            std::fs::read(workspace.join(target)).unwrap(),
+            b"synthetic test content"
+        );
+        assert_eq!(identity(target), original_identity);
+        let parent_proofs = if nested {
+            lease.parents(&["Projects", "Reports"]).unwrap()
+        } else {
+            Vec::new()
+        };
+        let current = lease
+            .observe_bound(target, &parent_proofs, &AtomicBool::new(false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            lease.rename_bound(
+                target,
+                "first.txt",
+                &current.object,
+                &current.stamp,
+                &current.digest,
+                &AtomicBool::new(false),
+                &parent_proofs,
+                &Vec::new(),
+                || false
+            ),
+            Err(DeviceError::Cancelled)
+        );
+        assert!(!workspace.join("first.txt").exists());
+        let candidate = tauri::async_runtime::block_on(
+            store.lookup(crate::persistence::results::Lookup {
+                workspace: device
+                    .catalog_workspace(&scope.scope_id.to_string())
+                    .unwrap(),
+                object: current.object,
+                stamp: current.stamp,
+                image_representation: "preparedImage",
+                provider: "meta",
+                model: "fixture",
+                schema: "v1",
+                pipeline: 1,
+                receipt: None,
+            }),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(candidate.receipt, semantic_receipt);
+        assert_eq!(candidate.digest, current.digest);
+        drop(lease);
+        if nested {
+            // A newly opened app device state has no listing or retained handles.
+            let reopened = DeviceState::default();
+            reopened.page_ready();
+            let Selection::Selected { scope } = reopened
+                .finish_picker(reopened.begin_picker().unwrap(), Some(workspace.clone()))
+                .unwrap()
+            else {
+                panic!("fixture workspace was not reopened")
+            };
+            let key = scope.scope_id.to_string();
+            let generation = reopened
+                .discover_and_reconcile(
+                    reopened.start(&key, 1, None).unwrap().unwrap(),
+                    Some(&persistence),
+                )
+                .unwrap()
+                .generation
+                .unwrap();
+            let files = reopened.listing_files(scope.scope_id, generation).unwrap();
+            assert_eq!(files.len(), 1);
+            let resource = reopened.catalog_resource(&key, files[0]).unwrap();
+            assert_eq!(resource.relative_parents(), ["Projects", "Reports"]);
+            assert_eq!(resource.digest().unwrap(), candidate.digest);
+        }
+        let binding = Binding {
+            listing_generation: scan(2),
+            ..binding
+        };
+        let listed = device
+            .listing_files(binding.scope_id, binding.listing_generation)
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        let resource = device
+            .catalog_resource(&binding.scope_id.to_string(), listed[0])
+            .unwrap();
+        assert_eq!(resource.digest().unwrap(), candidate.digest);
+        let lease = device
+            .mutation_lease(binding.scope_id, binding.listing_generation)
+            .unwrap();
+        if nested {
+            assert_eq!(resource.relative_parents(), ["Projects", "Reports"]);
+            let outside = fixture.0.join("unrelated");
+            std::fs::create_dir(&outside).unwrap();
+            std::fs::write(outside.join("second.txt"), b"unrelated bytes").unwrap();
+            let original = workspace.join("Projects/Reports");
+            let saved = workspace.join("Projects/Saved");
+            std::fs::rename(&original, &saved).unwrap();
+            std::os::unix::fs::symlink(&outside, &original).unwrap();
+            assert!(resource.digest().is_err());
+            assert!(
+                lease
+                    .rename_bound(
+                        target,
+                        "first.txt",
+                        &resource.object,
+                        &resource.stamp,
+                        &candidate.digest,
+                        &AtomicBool::new(false),
+                        &parent_proofs,
+                        &Vec::new(),
+                        || true
+                    )
+                    .is_err()
+            );
+            assert_eq!(
+                std::fs::read(outside.join("second.txt")).unwrap(),
+                b"unrelated bytes"
+            );
+            std::fs::remove_file(&original).unwrap();
+            std::fs::rename(&saved, &original).unwrap();
+        }
+        execute(
+            &lease,
+            Uuid::new_v4(),
+            binding,
+            Action::Undo {
+                apply_run_id: apply,
+            },
+            interrupt_undo,
+        );
+        drop(lease);
+        assert_eq!(
+            std::fs::read(workspace.join("first.txt")).unwrap(),
+            b"synthetic test content"
+        );
+        assert_eq!(identity("first.txt"), original_identity);
+        assert!(!workspace.join(target).exists());
+        if interrupt_undo {
+            scan(3);
+            scan(4);
+        }
+
+        let (stored_file,revisions,steps):(String,i64,i64)=tauri::async_runtime::block_on(store.read(|db| {
+            Ok(db.query_row("SELECT id,(SELECT count(*) FROM file_versions),(SELECT count(*) FROM filesystem_steps WHERE state='done' AND kind='move') FROM files",
+                [],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?)
+        })).unwrap();
+        assert_eq!((stored_file, revisions, steps), (file, 3, 2));
+        tauri::async_runtime::block_on(store.read(|db| {
+            let result: String = db.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+            assert_eq!(result, "ok");
+            let mut statement = db.prepare("PRAGMA foreign_key_check")?;
+            assert!(statement.query([])?.next()?.is_none());
+            Ok(())
+        }))
+        .unwrap();
+        if nested {
+            assert!(workspace.join("Projects/Reports").is_dir());
+            let created =
+                tauri::async_runtime::block_on(store.organization_created_folders(plan_id))
+                    .unwrap();
+            assert_eq!(created.get(&child.to_string()), parent_proofs.last());
+            assert!(created.contains_key(&top.to_string()));
         }
     }
 }
