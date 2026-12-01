@@ -283,10 +283,8 @@ export function InferencePanel({
             void update("save");
           }}
         >
-          <label htmlFor="replacement-meta-key">
-            {configured ? "Replacement API key" : "Meta API key"}
-          </label>
           <div className="key-controls">
+            <label htmlFor="replacement-meta-key">API key</label>
             <input
               id="replacement-meta-key"
               type={showDraft ? "text" : "password"}
@@ -330,12 +328,14 @@ export function InferencePanel({
         </form>
       ) : (
         <div className="key-controls">
+          <label htmlFor="masked-meta-key">API key</label>
           <input
+            id="masked-meta-key"
             className="masked-key"
             aria-label={configured ? "Stored API key is masked" : "API key"}
             readOnly
             type="password"
-            placeholder={configured ? "••••••••••••" : "API key"}
+            placeholder={configured ? "••••••••••••" : "Enter a key"}
           />
           {canEdit && (
             <button

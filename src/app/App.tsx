@@ -216,6 +216,7 @@ export function App() {
                 className="workflow-icon-button"
                 type="button"
                 aria-label="Back"
+                title="Back"
                 onClick={closeSettings}
               >
                 <ArrowLeft aria-hidden="true" />
@@ -232,8 +233,9 @@ export function App() {
                 new URLSearchParams(window.location.search).has("diagnostics")
               }
             />
-            <div className="appearance-fields">
+            <section className="appearance-fields" aria-label="Appearance">
               <h3>Appearance</h3>
+              <span className="appearance-label">Theme</span>
               <AppearanceSegments
                 label="Appearance mode"
                 value={appearance.mode}
@@ -267,7 +269,7 @@ export function App() {
                   </button>
                 ))}
               </div>
-              <span className="appearance-label motion-label">Motion</span>
+              <span className="appearance-label">Motion</span>
               <AppearanceSegments
                 label="Motion"
                 value={appearance.motion}
@@ -283,7 +285,7 @@ export function App() {
               {storageError && (
                 <p role="status">Appearance changes could not be saved.</p>
               )}
-            </div>
+            </section>
           </section>
         )}
         <div className="workspace" hidden={settingsOpen || tab !== "organize"}>
@@ -308,10 +310,7 @@ export function App() {
             <HistoryScreen
               refreshKey={`${historyRevision}/${filesystem.status?.phase ?? ""}`}
               repository={tauriHistory}
-              reopen={(parentRunId) => {
-                setTab("organize");
-                picker.current?.open(parentRunId);
-              }}
+              motionEnabled={motionEnabled && !settingsOpen}
               reopenOrganization={(intent) => {
                 setTab("organize");
                 picker.current?.open(undefined, intent);

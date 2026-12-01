@@ -1,6 +1,6 @@
-import { useRef } from "react";
+import { useId, useRef } from "react";
 import { gsap, useGSAP } from "../../../components/motion/engine";
-import type { ReactNode, RefObject } from "react";
+import type { CSSProperties, ReactNode, RefObject } from "react";
 import type { Discovery } from "../../discovery/application/contracts";
 
 export type BrowserFile = Discovery["files"][number];
@@ -40,26 +40,21 @@ export function FilesystemBrowser({
   query,
   onSearch,
   controls,
-  compact,
   children,
   scrollRef,
   footer,
   embedded,
+  searchLimit,
 }: {
   title: string;
   query: string;
   onSearch: (value: string) => void;
   controls?: ReactNode;
-  compact?: {
-    motion: boolean;
-    filter: ReactNode;
-    filtered: boolean;
-    sorted: boolean;
-  };
   children: ReactNode;
   scrollRef?: RefObject<HTMLDivElement | null>;
   footer?: ReactNode;
   embedded?: boolean;
+  searchLimit?: number;
 }) {
   return (
     <section className="filesystem-browser" aria-label={title}>
@@ -67,12 +62,18 @@ export function FilesystemBrowser({
         <strong>{title}</strong>
         <input
           type="search"
+          maxLength={searchLimit}
           aria-label={`Search ${title.toLowerCase()}`}
-          placeholder={embedded ? "Search files and folders…" : "Search files…"}
+          placeholder={
+            title === "History"
+              ? "Search history…"
+              : embedded
+                ? "Search files and folders…"
+                : "Search files…"
+          }
           value={query}
           onChange={(event) => onSearch(event.target.value)}
         />
-        {compact?.filter}
         {controls}
       </div>
       {embedded ? (
@@ -96,98 +97,155 @@ export function FilesystemBrowser({
 export function DistributionBreakdown({
   label,
   groups,
-  compact,
   active,
   onFilter,
   motion,
 }: {
   label: string;
   groups: { name: string; count: number; tone?: string }[];
-  compact?: boolean;
   active?: string;
   onFilter: (name?: string) => void;
   motion: boolean;
 }) {
   const root = useRef<HTMLElement>(null);
-  const version = groups.map(({ name, count }) => `${name}:${count}`).join("|");
-  useGSAP(
-    () => {
-      if (motion && version)
-        gsap.from(".distribution-bar", {
-          scaleX: 0.92,
-          opacity: 0.7,
-          transformOrigin: "left",
-          duration: 0.22,
-          ease: "power2.out",
-        });
-    },
-    { scope: root, dependencies: [version, motion], revertOnUpdate: true },
-  );
-  if (!groups.length) return null;
+  const dialog = useRef<HTMLDialogElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const title = useId();
+  const previous = useRef(new Map<string, number>());
   const total = groups.reduce((sum, item) => sum + item.count, 0);
   const ordered = [...groups].sort(
     (a, b) => b.count - a.count || a.name.localeCompare(b.name),
   );
+  const remainder = ordered.slice(3);
+  const top = ordered.slice(0, 3);
+  const otherCount = remainder.reduce((sum, item) => sum + item.count, 0);
+  const segments = otherCount
+    ? [...top, { name: "Others", count: otherCount, tone: "other" }]
+    : top;
+  const version = JSON.stringify(
+    segments.map(({ name, count }) => [name, count]),
+  );
+  const order = JSON.stringify(segments.map(({ name }) => name));
+
+  useGSAP(
+    () => {
+      for (const segment of root.current?.querySelectorAll<HTMLElement>(
+        "[data-distribution-segment]",
+      ) ?? []) {
+        const key = segment.dataset.distributionSegment!;
+        const next = Number(segment.dataset.share);
+        const prior = previous.current.get(key) ?? 0;
+        previous.current.set(key, next);
+        if (motion && prior !== next)
+          gsap.fromTo(
+            segment,
+            { flexGrow: prior },
+            {
+              flexGrow: next,
+              duration: 0.38,
+              ease: "power2.out",
+              clearProps: "flexGrow",
+            },
+          );
+      }
+    },
+    { scope: root, dependencies: [version, motion], revertOnUpdate: true },
+  );
+
+  useGSAP(
+    () => {
+      if (motion)
+        gsap.from(".distribution-groups > button", {
+          opacity: 0,
+          y: 4,
+          duration: 0.24,
+          stagger: 0.045,
+          clearProps: "opacity,transform",
+        });
+    },
+    { scope: root, dependencies: [order, motion], revertOnUpdate: true },
+  );
+  if (!total) return null;
+
+  function category(name: string, count: number, tone?: string) {
+    return (
+      <>
+        <FileTypeIcon tone={tone} />
+        <span>
+          <strong>{name}</strong>
+          <small>
+            {count.toLocaleString()} · {Math.round((count / total) * 100)}%
+          </small>
+        </span>
+      </>
+    );
+  }
   return (
     <section className="distribution" aria-label={label} ref={root}>
       <div className="distribution-bar" aria-hidden="true">
-        {ordered.slice(0, 6).map(({ name, count, tone }, index) => (
-          <progress
+        {segments.map(({ name, count, tone }) => (
+          <span
             key={name}
-            data-tone={tone ?? index}
-            value={1}
-            max={1}
-            style={{ flexGrow: count }}
+            data-distribution-segment={name}
+            data-tone={tone}
+            data-share={count / total}
+            style={{ "--distribution-share": count / total } as CSSProperties}
           />
         ))}
-        {ordered.length > 6 && (
-          <progress
-            data-tone="other"
-            value={1}
-            max={1}
-            style={{
-              flexGrow: ordered
-                .slice(6)
-                .reduce((sum, item) => sum + item.count, 0),
-            }}
-          />
-        )}
       </div>
       <div className="distribution-groups">
-        {ordered.slice(0, 6).map(({ name, count, tone }, index) => (
+        {top.map(({ name, count, tone }) => (
           <button
             key={name}
-            data-tone={tone ?? index}
+            type="button"
+            data-tone={tone}
             aria-pressed={name === active}
             onClick={() => onFilter(name === active ? undefined : name)}
           >
-            <FileTypeIcon tone={tone} />
-            <span>
-              <strong>{name}</strong>
-              <small>
-                {count.toLocaleString()} · {Math.round((count / total) * 100)}%
-              </small>
-            </span>
+            {category(name, count, tone)}
           </button>
         ))}
-      </div>
-      {!compact && ordered.length > 6 && (
-        <label>
-          More groups{" "}
-          <select
-            value={
-              ordered.slice(6).some(({ name }) => name === active) ? active : ""
-            }
-            onChange={(event) => onFilter(event.target.value || undefined)}
+        {!!otherCount && (
+          <button
+            type="button"
+            ref={trigger}
+            data-tone="other"
+            aria-haspopup="dialog"
+            data-active={remainder.some(({ name }) => name === active)}
+            onClick={() => dialog.current?.showModal()}
           >
-            <option value="">All groups</option>
-            {ordered.slice(6).map(({ name, count }) => (
-              <option key={name} value={name}>
-                {name} · {count}
-              </option>
+            {category("Others", otherCount, "other")}
+          </button>
+        )}
+      </div>
+      {!!otherCount && (
+        <dialog
+          className="workflow-dialog"
+          ref={dialog}
+          aria-labelledby={title}
+          onClose={() => trigger.current?.focus()}
+        >
+          <h2 id={title}>Other file types</h2>
+          <div className="analysis-other-list">
+            {remainder.map(({ name, count, tone }) => (
+              <button
+                key={name}
+                type="button"
+                data-tone={tone}
+                aria-pressed={active === name}
+                onClick={() => {
+                  onFilter(name === active ? undefined : name);
+                  dialog.current?.close();
+                }}
+              >
+                {category(name, count, tone)}
+              </button>
             ))}
-          </select>
-        </label>
+          </div>
+          <button type="button" onClick={() => dialog.current?.close()}>
+            Close
+          </button>
+        </dialog>
       )}
     </section>
   );

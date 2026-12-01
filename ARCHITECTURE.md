@@ -347,3 +347,17 @@ Discover and Organize share one keyboard-navigable explorer. Search evaluates th
 The `invalidFolderGraph` response comes from native validation of the direct or taxonomy proposal. It covers invalid names, aliases, references, duplicates, hierarchy depth and folder-count limits. The code alone does not identify which condition the original response violated. Validation and provider integration are unchanged.
 
 This refinement passed frontend unit tests, type checking, lint, formatting and the production frontend build on macOS ARM64. The fake-IPC browser harness was updated for 10,000 synthetic files, collapsed-folder search, keyboard navigation and Settings state retention. Runtime execution and screenshot capture were deferred at the user's request.
+
+### Visual consistency and proposal diagnostics
+
+Discover and Organize use alphabetical folder-first ordering in their shared bounded explorer. Discover's distribution shows the three most common types and groups remaining types in an interactive Others control. Analyze and History use the same collection search and pagination controls. History keeps its native cursors. Settings uses responsive rows and retains the existing credential and appearance behavior.
+
+Folder graph validation preserves the provider contract and native limits. The native validator now records a static reason code for the first failing rule, including naming, duplicate IDs or sibling names, evidence references, missing parents, cycles, depth, and total or Direct folder-count limits. The workflow and History can display these reasons without receiving provider output. Older entries that recorded only `invalidFolderGraph` continue to display the combined message.
+
+### Organization details and recorded History
+
+The Analyze collection opens a modal for a file’s full summary and optional submission coverage. Organization generation uses the existing SVG artwork and GSAP lifecycle. The generation interface reports the operation state without estimating progress.
+
+History shows organization sessions and distinguishes proposal publication from filesystem completion. Its list and snapshots reuse scoped native history reads. Before uses immutable member paths and journal source paths. After uses verified journal destinations and original paths for members with no executed move. Ambiguous outcomes are omitted and identified as incomplete evidence. The snapshot shows the original Apply outcome even if subsequently undone. The existing commands still handle Undo, reconciliation, and continuation. History displays reconciled organization estimates only. Analysis may have been reused across runs and is not attributed to an organization session.
+
+Provider folder IDs are response-local references. Native validation checks the graph and rewrites new aliases to deterministic application-owned IDs before verdict, persistence, or downstream assignment. Folder and path safety rules remain in force.

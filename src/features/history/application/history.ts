@@ -33,6 +33,30 @@ const file = {
 };
 
 export const historyRows = {
+  organizationSessions: z.strictObject({
+    id: z.uuid(),
+    workspaceId: z.uuid(),
+    name: z.string(),
+    at: count,
+    status: z.string(),
+    files: count,
+    cost: count.nullable(),
+    upperEstimate: z.union([z.literal(0), z.literal(1)]).nullable(),
+    plan: z.uuid().nullable(),
+    applyRun: z.uuid().nullable(),
+    applyAt: count.nullable(),
+    stopReason: z.string().nullable(),
+    undoEligible: z.union([z.literal(0), z.literal(1)]),
+    needsReview: z.union([z.literal(0), z.literal(1)]),
+    recoveryRun: z.uuid().nullable(),
+    canContinue: z.union([z.literal(0), z.literal(1)]),
+  }),
+  organizationSnapshot: z.strictObject({
+    id: cursor,
+    folder: z.boolean(),
+    before: z.array(z.string()).max(4).nullable(),
+    after: z.array(z.string()).max(4).nullable(),
+  }),
   filesystemRuns: z.strictObject({
     id: z.uuid(),
     plan: z.uuid(),
@@ -122,6 +146,8 @@ export const historyRows = {
 };
 
 export type HistoryQuery =
+  | { kind: "organizationSessions" }
+  | { kind: "organizationSnapshot"; runId: string }
   | { kind: "workspaces" }
   | { kind: "scans" | "runs"; workspaceId: string }
   | { kind: "organizationRuns" | "filesystemRuns"; workspaceId: string }

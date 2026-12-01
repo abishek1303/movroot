@@ -109,6 +109,27 @@ export const proposalResponseMessages: Readonly<Record<string, string>> = {
     "Ember returned an unexpected proposal structure. Usage may still be recorded.",
   invalidFolderGraph:
     "Ember returned an invalid folder hierarchy or exceeded folder limits. Usage may still be recorded.",
+  proposalFolderCount:
+    "Ember proposed more folders than the workspace limit allows.",
+  proposalDirectFolderCount:
+    "Ember proposed more folders than allowed for these files.",
+  proposalFolderShape:
+    "Ember returned a folder entry with missing or invalid fields.",
+  proposalFolderName:
+    "Ember proposed a folder name that does not meet naming rules.",
+  proposalFolderId: "Ember returned an invalid folder identifier.",
+  proposalFolderDuplicateId: "Ember reused a folder identifier.",
+  proposalFolderDuplicateName:
+    "Ember proposed duplicate folder names in the same location.",
+  proposalFolderEvidence:
+    "Ember referenced missing or invalid file evidence for a folder.",
+  proposalFolderDescription:
+    "Ember exceeded the length limit for a folder description.",
+  proposalFolderCycle:
+    "Ember proposed folders that contain one another in a loop.",
+  proposalFolderParent: "Ember referenced a parent folder that does not exist.",
+  proposalFolderDepth:
+    "Ember proposed folders nested more than three levels deep.",
   invalidProposalChoices:
     "Ember returned invalid file assignments or destinations. Usage may still be recorded.",
   proposalVerdictRejected:

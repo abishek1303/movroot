@@ -1,4 +1,4 @@
-import { ArrowLeft, Pencil } from "lucide-react";
+import { ArrowLeft, Folder, Pencil, RefreshCw } from "lucide-react";
 import type { ImageMode } from "../../file-analysis/application/contracts";
 import type { useExecution } from "../../organization/ui/useExecution";
 import type { ExecutionAction } from "../../organization/application/execution";
@@ -592,34 +592,41 @@ export function DiscoveryScreen({
             >
               <ArrowLeft aria-hidden="true" />
             </button>
+            <div className="workflow-folder" title={scope.label}>
+              <Folder aria-hidden="true" />
+              <div className="workflow-folder-copy">
+                <span>{scope.label}</span>
+                {listing && (
+                  <small className="workflow-folder-size">
+                    {listing.files.length.toLocaleString()} files
+                    {listing.files.length > 0 &&
+                    listing.files.every((file) => file.sizeBytes !== undefined)
+                      ? ` · ${fileSize(listing.files.reduce((size, file) => size + (file.sizeBytes ?? 0), 0))}`
+                      : ""}
+                  </small>
+                )}
+              </div>
+            </div>
             <button
               type="button"
-              className="workflow-folder"
+              className="workflow-icon-button"
               aria-label={`Change folder, currently ${scope.label}`}
-              title={`Change folder · ${scope.label}`}
+              title="Change folder"
               disabled={busy || filesystem?.busy}
               onClick={() => void selectFolder()}
             >
-              <span>{scope.label}</span>
               <Pencil aria-hidden="true" />
             </button>
-            {listing && (
-              <small className="workflow-folder-size">
-                {listing.files.length.toLocaleString()} files
-                {listing.files.length > 0 &&
-                listing.files.every((file) => file.sizeBytes !== undefined)
-                  ? ` · ${fileSize(listing.files.reduce((size, file) => size + (file.sizeBytes ?? 0), 0))}`
-                  : ""}
-              </small>
-            )}
             {step === 0 && !outcome && (
               <button
                 type="button"
-                className="workflow-refresh"
+                className="workflow-icon-button"
+                aria-label="Refresh folder"
+                title="Refresh folder"
                 disabled={busy || filesystem?.busy}
                 onClick={() => void discover()}
               >
-                Refresh
+                <RefreshCw aria-hidden="true" />
               </button>
             )}
           </div>

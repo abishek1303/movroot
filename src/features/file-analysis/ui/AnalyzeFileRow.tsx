@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Check, CircleMinus, SkipForward, X } from "lucide-react";
 import { gsap, useGSAP } from "../../../components/motion/engine";
 
-type Status =
+export type Status =
   "queued" | "processing" | "successful" | "failed" | "skipped" | "cancelled";
 const marks = {
   queued: null,
@@ -16,9 +16,11 @@ const marks = {
 export function AnalyzeStatus({
   status,
   motion,
+  label = status[0].toUpperCase() + status.slice(1),
 }: {
   status: Status;
   motion: boolean;
+  label?: string;
 }) {
   const root = useRef<HTMLSpanElement>(null);
   const [visible, setVisible] = useState(false);
@@ -32,20 +34,35 @@ export function AnalyzeStatus({
   }, [motion]);
   useGSAP(
     () => {
-      if (!motion || !visible || status === "queued") return;
-      const pulse = status === "processing";
-      gsap.fromTo(
-        ".analysis-status-mark",
-        { opacity: 0.5, scale: 0.75 },
-        {
-          opacity: 1,
-          scale: 1,
-          duration: pulse ? 0.65 : 0.23,
-          repeat: pulse ? -1 : 0,
-          yoyo: pulse,
+      if (!motion || !visible) return;
+      if (status === "processing") {
+        gsap.to(".analysis-status-mark", {
+          rotation: 360,
+          duration: 0.9,
+          repeat: -1,
+          ease: "none",
+        });
+      } else if (status === "queued") {
+        gsap.fromTo(
+          ".analysis-status-mark",
+          { opacity: 0.45, scale: 0.75 },
+          {
+            opacity: 1,
+            scale: 1,
+            duration: 0.8,
+            repeat: -1,
+            yoyo: true,
+            ease: "sine.inOut",
+          },
+        );
+      } else {
+        gsap.from(".analysis-status-mark", {
+          opacity: 0.5,
+          scale: 0.75,
+          duration: 0.23,
           ease: "power2.out",
-        },
-      );
+        });
+      }
     },
     {
       scope: root,
@@ -54,7 +71,6 @@ export function AnalyzeStatus({
     },
   );
   const Mark = marks[status];
-  const label = status[0].toUpperCase() + status.slice(1);
   return (
     <span
       className="analysis-row-status"
@@ -73,33 +89,43 @@ export function AnalyzeStatus({
 
 export function AnalyzeExcerpt({
   summary,
-  expanded,
   onInspect,
 }: {
   summary: string;
-  expanded: boolean;
-  onInspect: () => void;
+  onInspect(): void;
 }) {
-  const excerpt = useRef<HTMLSpanElement>(null);
+  const measure = useRef<HTMLSpanElement>(null);
+  const region = useRef<HTMLDivElement>(null);
   const [truncated, setTruncated] = useState(false);
   useEffect(() => {
-    const element = excerpt.current;
-    if (!element) return;
-    function measure() {
-      if (element)
-        setTruncated(element.scrollHeight > element.clientHeight + 1);
+    const container = region.current;
+    const text = measure.current;
+    if (!container || !text) return;
+    function update() {
+      if (container && text)
+        setTruncated(
+          text.getBoundingClientRect().width > container.clientWidth + 0.5,
+        );
     }
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(element);
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(container);
+    observer.observe(text);
     return () => observer.disconnect();
   }, [summary]);
   return (
-    <div className="analyze-excerpt">
-      <span ref={excerpt}>{summary}</span>
+    <div className="analysis-excerpt" ref={region}>
+      <span
+        className="analysis-excerpt-measure"
+        ref={measure}
+        aria-hidden="true"
+      >
+        {summary}
+      </span>
+      <span className="analysis-excerpt-text">{summary}</span>
       {truncated && (
-        <button type="button" aria-expanded={expanded} onClick={onInspect}>
-          {expanded ? "Read less" : "Read more"}
+        <button type="button" aria-haspopup="dialog" onClick={onInspect}>
+          Read more
         </button>
       )}
     </div>

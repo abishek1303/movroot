@@ -14,7 +14,9 @@ export const tauriHistory: HistoryRepository = {
     search?: string,
   ) {
     const page = z.strictObject({
-      rows: z.array(historyRows[query.kind]).max(25),
+      rows: z
+        .array(historyRows[query.kind])
+        .max(query.kind === "organizationSnapshot" ? 256 : 25),
       next: z.number().int().positive().nullable(),
     });
     return page.parse(

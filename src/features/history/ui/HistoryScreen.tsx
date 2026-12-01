@@ -1,10 +1,26 @@
-import { ChevronLeft, ChevronRight } from "lucide-react";
+import {
+  FolderExplorer,
+  folderPath,
+  type ExplorerFolder,
+} from "../../file-analysis/ui/FolderExplorer";
+
+import { fileIdSchema } from "../../discovery/application/contracts";
+import { gsap, useGSAP } from "../../../components/motion/engine";
+import { ArrowLeft, Folder, RefreshCw } from "lucide-react";
+import { PageControls } from "../../../components/Pagination";
+import { FilesystemBrowser } from "../../file-analysis/ui/FilesystemBrowser";
+import {
+  AnalyzeStatus,
+  type Status,
+} from "../../file-analysis/ui/AnalyzeFileRow";
 import { proposalResponseMessages } from "../../organization/application/organization";
 import {
   createContext,
   useContext,
   useEffect,
   useState,
+  useMemo,
+  useRef,
   type ReactNode,
 } from "react";
 import type {
@@ -18,29 +34,32 @@ import type {
 const when = (time: number) => new Date(time).toLocaleString();
 const money = (cost: number) => `$${(cost / 1_000_000_000).toFixed(6)}`;
 const label = (status: string) =>
-  status === "awaitingValidation"
-    ? "Awaiting validation"
-    : status[0].toUpperCase() + status.slice(1);
+  status === "proposed"
+    ? "Proposal ready"
+    : status === "awaitingValidation"
+      ? "Awaiting validation"
+      : (status[0]?.toUpperCase() ?? "") + status.slice(1);
 
-function Usage({
-  value,
-}: {
-  value: Pick<HistoryRow<"runs">, "cost" | "reserve" | "upperEstimate">;
-}) {
+function HistoryStatus({ status }: { status: string }) {
+  const kind: Status = [
+    "complete",
+    "completed",
+    "succeeded",
+    "applied",
+    "ready",
+  ].includes(status)
+    ? "successful"
+    : ["failed", "needsReview", "blocked", "unavailable"].includes(status)
+      ? "failed"
+      : ["running", "discovering", "awaitingValidation"].includes(status)
+        ? "processing"
+        : status === "cancelled"
+          ? "cancelled"
+          : "skipped";
   return (
-    <span className="history-meta">
-      {value.cost !== null && (
-        <span>
-          {value.upperEstimate ? "Upper estimate" : "Estimated usage"}{" "}
-          {money(value.cost)}
-        </span>
-      )}
-      {value.reserve !== null && (
-        <span>Outstanding reserve {money(value.reserve)}</span>
-      )}
-      {value.cost === null && value.reserve === null && (
-        <span>No usage recorded</span>
-      )}
+    <span className="history-status" data-outcome={status}>
+      <AnalyzeStatus status={kind} label={label(status)} motion={false} />
+      {label(status)}
     </span>
   );
 }
@@ -92,476 +111,529 @@ function Paged<Q extends HistoryQuery>({
       ? result
       : undefined;
   return (
-    <>
-      <input
-        type="search"
-        aria-label="Search history"
-        placeholder="Search history…"
-        maxLength={128}
-        value={search}
-        onChange={(event) => {
-          setSearch(event.target.value);
-          setTrail([]);
-        }}
-      />
+    <FilesystemBrowser
+      title="History"
+      query={search}
+      onSearch={(value) => {
+        setSearch(value);
+        setTrail([]);
+      }}
+      searchLimit={128}
+      embedded
+      footer={
+        (trail.length > 0 || current?.page?.next) && (
+          <PageControls
+            label="History pages"
+            indicator={`Page ${trail.length + 1}`}
+            onPrevious={
+              trail.length ? () => setTrail(trail.slice(0, -1)) : undefined
+            }
+            onNext={
+              current?.page?.next
+                ? () => {
+                    const next = current.page?.next;
+                    if (next) setTrail([...trail, next]);
+                  }
+                : undefined
+            }
+          />
+        )
+      }
+    >
       {!current ? (
         <p role="status">Loading history…</p>
       ) : !current.page ? (
         <p role="status">
           Could not load history.{" "}
-          <button type="button" onClick={() => setRetry(retry + 1)}>
-            Retry
+          <button
+            type="button"
+            className="workflow-icon-button"
+            title="Retry loading history"
+            aria-label="Retry loading history"
+            onClick={() => setRetry(retry + 1)}
+          >
+            <RefreshCw aria-hidden="true" />
           </button>
         </p>
       ) : current.page.rows.length ? (
-        <ul className="history-list">
+        <ul className="history-list" data-collection={query.kind}>
           {current.page.rows.map((row) => (
-            <li key={row.id}>{render(row)}</li>
+            <li className="browser-row" key={row.id}>
+              {render(row)}
+            </li>
           ))}
         </ul>
       ) : (
         <p>{search ? "No matching records." : empty}</p>
       )}
-      {(trail.length > 0 || current?.page?.next) && (
-        <nav
-          className="history-actions collection-pages"
-          aria-label="History pages"
-        >
-          <button
-            type="button"
-            aria-label="Previous page"
-            disabled={!trail.length}
-            onClick={() => setTrail(trail.slice(0, -1))}
-          >
-            <ChevronLeft aria-hidden="true" size={16} />
-          </button>
-          <span className="page-indicator">Page {trail.length + 1}</span>
-          <button
-            type="button"
-            aria-label="Next page"
-            disabled={!current?.page?.next}
-            onClick={() => {
-              const next = current?.page?.next;
-              if (next) setTrail([...trail, next]);
-            }}
-          >
-            <ChevronRight aria-hidden="true" size={16} />
-          </button>
-        </nav>
-      )}
-    </>
+    </FilesystemBrowser>
   );
 }
 
-const workspaces = { kind: "workspaces" } as const;
+const sessions = { kind: "organizationSessions" } as const;
+type Session = HistoryRow<"organizationSessions">;
+type SnapshotRow = HistoryRow<"organizationSnapshot">;
+
+function Cost({ session }: { session: Session }) {
+  if (session.cost === null) return null;
+  const label = session.upperEstimate
+    ? "Organization cost up to"
+    : "Estimated organization cost";
+  return (
+    <span
+      className="history-cost"
+      title={label}
+      aria-label={`${label} ${money(session.cost)}`}
+    >
+      {session.upperEstimate ? "≤ " : "~"}
+      {money(session.cost)}
+    </span>
+  );
+}
+
+function pathsMatch(before: string[], after: string[]) {
+  return (
+    before.length === after.length &&
+    before.every((part, index) => part === after[index])
+  );
+}
+
+function RunDetails({
+  session,
+  repository,
+  motion,
+  onBack,
+  reopen,
+  refreshKey,
+}: {
+  session: Session;
+  repository: HistoryRepository;
+  motion: boolean;
+  onBack(): void;
+  reopen(intent: OrganizationIntent): void;
+  refreshKey: string;
+}) {
+  const [side, setSide] = useState<"before" | "after">("before");
+  const [search, setSearch] = useState("");
+  const [snapshot, setSnapshot] = useState<{
+    key: string;
+    rows?: SnapshotRow[];
+  }>();
+  const [recovery, setRecovery] = useState<string>();
+  const tree = useRef<HTMLDivElement>(null);
+  const detail = useRef<HTMLElement>(null);
+  const back = useRef<HTMLButtonElement>(null);
+  const { id, name, workspaceId } = session;
+  const key = refreshKey + "/" + id;
+  useEffect(() => {
+    back.current?.focus();
+  }, []);
+  useEffect(() => {
+    let live = true;
+    async function read() {
+      const rows: SnapshotRow[] = [];
+      let cursor: number | undefined;
+      do {
+        const page = await repository.read(
+          { kind: "organizationSnapshot", runId: id },
+          cursor,
+        );
+        if (!live) return;
+        if (
+          page.rows.length + rows.length > 10_128 ||
+          (cursor !== undefined && page.next !== null && page.next >= cursor)
+        )
+          throw Error("Invalid history page");
+        rows.push(...page.rows);
+        cursor = page.next ?? undefined;
+      } while (cursor !== undefined);
+      setSnapshot({ key, rows });
+    }
+    void read().catch(() => {
+      if (live) setSnapshot({ key });
+    });
+    return () => {
+      live = false;
+    };
+  }, [id, key, repository]);
+  const current = snapshot?.key === key ? snapshot : undefined;
+  const counts = useMemo(() => {
+    let moved = 0;
+    let unchanged = 0;
+    let created = 0;
+    for (const item of current?.rows ?? []) {
+      if (item.folder) {
+        if (item.after?.length) created++;
+      } else if (item.before?.length && item.after?.length) {
+        if (pathsMatch(item.before, item.after)) unchanged++;
+        else moved++;
+      }
+    }
+    return {
+      moved,
+      unchanged,
+      created,
+      unknown: Math.max(0, session.files - moved - unchanged),
+    };
+  }, [current, session.files]);
+  const applied = session.applyAt !== null;
+  const canShowAfter =
+    applied &&
+    (session.status === "completed" ||
+      session.status === "partial" ||
+      counts.moved > 0 ||
+      counts.created > 0 ||
+      (counts.unknown > 0 && Boolean(current?.rows)));
+  const shownSide = canShowAfter ? side : "before";
+  const projection = useMemo(() => {
+    const root: ExplorerFolder = { id: "", name, folders: [], files: [] };
+    const locations = new Map<string, ExplorerFolder>();
+    const terms = search.trim().toLocaleLowerCase();
+    let unknown = 0;
+    let matches = 0;
+    for (const item of current?.rows ?? []) {
+      const path = item[shownSide];
+      if (!path?.length) {
+        if (!item.folder) unknown++;
+        continue;
+      }
+      if (
+        terms &&
+        ![name, path.join("/")].some((text) =>
+          text.toLocaleLowerCase().includes(terms),
+        )
+      )
+        continue;
+      matches++;
+      if (item.folder) folderPath(root, locations, path);
+      else {
+        const filename = path[path.length - 1];
+        const extension = filename.includes(".")
+          ? filename.split(".").at(-1)
+          : undefined;
+        folderPath(root, locations, path.slice(0, -1)).files.push({
+          name: filename,
+          status:
+            applied && session.status !== "completed"
+              ? !item.after?.length
+                ? "Needs attention"
+                : item.before?.length && pathsMatch(item.before, item.after)
+                  ? "Unchanged"
+                  : undefined
+              : undefined,
+          file: {
+            fileId: fileIdSchema.parse(String(item.id)),
+            displayName: filename,
+            extension,
+          },
+        });
+      }
+    }
+    for (const folder of [root, ...locations.values()])
+      folder.files.sort((a, b) => a.name.localeCompare(b.name));
+    return { root, unknown, matches, searching: Boolean(terms) };
+  }, [applied, current, name, search, session.status, shownSide]);
+
+  useGSAP(
+    () => {
+      if (motion && detail.current)
+        gsap.from(detail.current, {
+          opacity: 0,
+          x: 8,
+          duration: 0.22,
+          ease: "power2.out",
+          clearProps: "opacity,transform",
+        });
+    },
+    { dependencies: [motion], revertOnUpdate: true },
+  );
+
+  useGSAP(
+    () => {
+      if (motion && tree.current)
+        gsap.from(tree.current, {
+          opacity: 0,
+          y: 5,
+          duration: 0.23,
+          ease: "power2.out",
+          clearProps: "opacity,transform",
+        });
+    },
+    { dependencies: [shownSide, current, motion], revertOnUpdate: true },
+  );
+  const recoveryRuns = [
+    { run: session.needsReview ? session.applyRun : null, action: "Apply" },
+    { run: session.recoveryRun, action: "Undo" },
+  ].flatMap(({ run, action }) => (run ? [{ run, action }] : []));
+  return (
+    <section ref={detail} className="history-run" aria-label="Organization run">
+      <header className="history-run-heading">
+        <button
+          ref={back}
+          type="button"
+          className="workflow-icon-button"
+          aria-label="Back to history"
+          title="Back to history"
+          onClick={onBack}
+        >
+          <ArrowLeft aria-hidden="true" />
+        </button>
+        <div>
+          <h2>{name}</h2>
+          <div className="history-meta">
+            <span>{when(session.at)}</span>
+            <HistoryStatus status={session.status} />
+            <Cost session={session} />
+          </div>
+        </div>
+      </header>
+      {["failed", "cancelled", "interrupted"].includes(session.status) && (
+        <div
+          className="workflow-notice history-outcome"
+          data-severity={session.status === "failed" ? "error" : "warning"}
+        >
+          <div>
+            <strong>
+              {session.status === "failed"
+                ? "Organization failed"
+                : `Organization ${session.status}`}
+            </strong>
+            {session.status === "failed" && (
+              <p>
+                {(session.stopReason &&
+                  proposalResponseMessages[session.stopReason]) ||
+                  (session.applyRun
+                    ? "Movroot could not finish moving files."
+                    : "Movroot could not create an organization proposal.")}
+              </p>
+            )}
+            {(!session.applyRun ||
+              (applied &&
+                current?.rows &&
+                !counts.moved &&
+                !counts.unknown)) && <p>No files were moved.</p>}
+          </div>
+        </div>
+      )}
+      {applied && session.status !== "completed" && current?.rows && (
+        <p className="history-evidence-note" role="status">
+          {counts.moved.toLocaleString()} organized ·{" "}
+          {counts.unchanged.toLocaleString()} unchanged
+          {counts.unknown > 0
+            ? ` · ${counts.unknown.toLocaleString()} need attention`
+            : ""}
+        </p>
+      )}
+      {canShowAfter && (
+        <div
+          className="segmented history-snapshot-tabs"
+          role="group"
+          aria-label="Recorded structure"
+        >
+          <button
+            type="button"
+            aria-pressed={shownSide === "before"}
+            onClick={() => setSide("before")}
+          >
+            Before
+          </button>
+          <button
+            type="button"
+            aria-pressed={shownSide === "after"}
+            onClick={() => setSide("after")}
+          >
+            After
+          </button>
+        </div>
+      )}
+      {!current ? (
+        <p role="status">Loading recorded structure…</p>
+      ) : !current.rows ? (
+        <p role="alert">Could not load the recorded structure.</p>
+      ) : (
+        <>
+          {(projection.unknown > 0 ||
+            current.rows.filter((item) => !item.folder).length <
+              session.files) && (
+            <p className="history-evidence-note" role="status">
+              Some file locations could not be verified from this run’s records.
+            </p>
+          )}
+          <FilesystemBrowser
+            title={shownSide === "before" ? "Before" : "After"}
+            embedded
+            query={search}
+            onSearch={setSearch}
+          >
+            <div ref={tree}>
+              {projection.matches ? (
+                <FolderExplorer
+                  key={shownSide}
+                  label={
+                    shownSide === "before"
+                      ? "Recorded original folders"
+                      : "Recorded resulting folders"
+                  }
+                  root={projection.root}
+                  searching={projection.searching}
+                />
+              ) : (
+                <p className="collection-empty">
+                  {projection.searching
+                    ? "No matching files or folders."
+                    : "No recorded paths available."}
+                </p>
+              )}
+            </div>
+          </FilesystemBrowser>
+        </>
+      )}
+      {recovery && (
+        <Paged
+          repository={repository}
+          query={{ kind: "filesystemSteps", runId: recovery }}
+          empty="No filesystem steps recorded."
+          render={(step) => (
+            <>
+              <span>
+                {step.from} → {step.to}
+              </span>
+              <HistoryStatus status={step.status} />
+              {step.status === "needsReview" && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    reopen({
+                      workspaceId,
+                      inspectRun: recovery,
+                      closeStep: step.id,
+                    })
+                  }
+                >
+                  Leave as is
+                </button>
+              )}
+            </>
+          )}
+        />
+      )}
+      <footer className="history-actions history-run-footer">
+        {!!session.undoEligible && session.applyRun && (
+          <button
+            type="button"
+            onClick={() =>
+              reopen({
+                workspaceId,
+                plan: session.plan ?? undefined,
+                undoRun: session.applyRun!,
+              })
+            }
+          >
+            Undo
+          </button>
+        )}
+        {recoveryRuns.map(({ run, action }) => (
+          <div className="history-actions" key={run}>
+            <button
+              type="button"
+              onClick={() => reopen({ workspaceId, inspectRun: run })}
+            >
+              Check {action.toLowerCase()} state
+            </button>
+            <button
+              type="button"
+              aria-expanded={recovery === run}
+              onClick={() => setRecovery(recovery === run ? undefined : run)}
+            >
+              Unresolved {action.toLowerCase()} changes
+            </button>
+          </div>
+        ))}
+        {!!session.canContinue && (
+          <button
+            type="button"
+            onClick={() => reopen({ workspaceId, parent: id })}
+          >
+            Continue organization
+          </button>
+        )}
+        {!session.applyRun && session.plan && (
+          <button
+            type="button"
+            onClick={() => reopen({ workspaceId, plan: session.plan! })}
+          >
+            Open proposal
+          </button>
+        )}
+      </footer>
+    </section>
+  );
+}
 
 export function HistoryScreen({
   repository,
   refreshKey,
-  reopen,
   reopenOrganization,
+  motionEnabled,
 }: {
   repository: HistoryRepository;
   refreshKey: string;
-  reopen(parentRunId?: string): void;
   reopenOrganization(intent: OrganizationIntent): void;
+  motionEnabled: boolean;
 }) {
-  const [workspace, setWorkspace] = useState<HistoryRow<"workspaces">>();
-  const [detail, setDetail] = useState<
-    { kind: "scanFiles"; scanId: number } | { kind: "runFiles"; runId: string }
-  >();
-  const [proposal, setProposal] = useState<string>();
-  const [mode, setMode] = useState<
-    "scans" | "runs" | "organization" | "filesystem"
-  >("filesystem");
-  const [execution, setExecution] = useState<string>();
-
+  const [selected, setSelected] = useState<Session>();
+  const trigger = useRef<HTMLButtonElement | null>(null);
+  const restoreFocus = useRef(false);
+  useEffect(() => {
+    if (!selected && restoreFocus.current) {
+      restoreFocus.current = false;
+      trigger.current?.focus();
+    }
+  }, [selected]);
   return (
     <HistoryRefresh.Provider value={refreshKey}>
-      <section className="history" aria-labelledby="history-title">
-        <h2 id="history-title">History</h2>
-        {workspace ? (
-          <>
-            <div className="history-actions">
-              <button
-                type="button"
-                onClick={() => {
-                  if (detail) setDetail(undefined);
-                  else setWorkspace(undefined);
-                }}
-              >
-                {detail ? "Back to runs" : "All workspaces"}
-              </button>
-              <button type="button" onClick={() => reopen()}>
-                Reopen with picker
-              </button>
-            </div>
-            <h3>{workspace.name}</h3>
-            {detail?.kind === "scanFiles" ? (
-              <Paged
-                key={`scan-${detail.scanId}`}
-                repository={repository}
-                query={detail}
-                empty="No files recorded in this scan."
-                render={(row) => (
-                  <>
-                    <strong>{row.name}</strong>
-                    <span className="history-meta">
-                      Revision {row.revision}
-                      {row.size === null
-                        ? ""
-                        : ` · ${row.size.toLocaleString()} bytes`}
-                    </span>
-                    {row.summary && <p>{row.summary}</p>}
-                  </>
-                )}
-              />
-            ) : detail?.kind === "runFiles" ? (
-              <Paged
-                key={detail.runId}
-                repository={repository}
-                query={detail}
-                empty="No files recorded in this run."
-                render={(row) => (
-                  <>
-                    <strong>{row.name}</strong>
-                    <span className="history-meta">
-                      {label(row.status)} · Revision {row.revision}
-                      {row.historicalName ? "" : " · Catalog filename"}
-                    </span>
-                    {row.failure && <p>{row.failure}</p>}
-                    {row.completionSource === "cache" && (
-                      <p>Reused saved analysis</p>
-                    )}
-                    {row.summary && <p>{row.summary}</p>}
-                    <Usage value={row} />
-                  </>
-                )}
-              />
-            ) : (
-              <>
-                <div className="history-actions">
-                  <button
-                    type="button"
-                    aria-pressed={mode === "scans"}
-                    onClick={() => setMode("scans")}
-                  >
-                    Discovery scans
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={mode === "runs"}
-                    onClick={() => setMode("runs")}
-                  >
-                    Analysis runs
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={mode === "organization"}
-                    onClick={() => {
-                      setMode("organization");
-                      setProposal(undefined);
-                    }}
-                  >
-                    Organization
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={mode === "filesystem"}
-                    onClick={() => {
-                      setExecution(undefined);
-                      setMode("filesystem");
-                    }}
-                  >
-                    Filesystem changes
-                  </button>
-                </div>
-                {mode === "filesystem" ? (
-                  execution ? (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => setExecution(undefined)}
-                      >
-                        Back to filesystem changes
-                      </button>
-                      <Paged
-                        repository={repository}
-                        query={{ kind: "filesystemSteps", runId: execution }}
-                        empty="No filesystem steps recorded."
-                        render={(row) => (
-                          <>
-                            <span>
-                              {row.from} → {row.to}
-                            </span>
-                            <span>
-                              {row.status} · {row.verification}
-                              {row.evidenceOrigin === "recovered" &&
-                                " · Reconciled from disk"}
-                            </span>
-                            {row.reason && <p>{row.reason}</p>}
-                            {row.status === "needsReview" && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  reopenOrganization({
-                                    workspaceId: workspace.id,
-                                    inspectRun: execution,
-                                    closeStep: row.id,
-                                  })
-                                }
-                              >
-                                Leave as is with picker
-                              </button>
-                            )}
-                          </>
-                        )}
-                      />
-                    </>
-                  ) : (
-                    <Paged
-                      repository={repository}
-                      query={{
-                        kind: "filesystemRuns",
-                        workspaceId: workspace.id,
-                      }}
-                      empty="No filesystem changes recorded."
-                      render={(row) => (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => setExecution(row.id)}
-                          >
-                            {when(row.at)}
-                          </button>
-                          <span>
-                            {row.kind === "apply" ? "Apply" : "Undo"} ·{" "}
-                            {row.status} · {row.completed} completed
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              reopenOrganization({
-                                plan: row.plan,
-                                workspaceId: workspace.id,
-                                inspectRun: row.id,
-                              })
-                            }
-                          >
-                            Check current state with picker
-                          </button>
-                          {!!row.directoriesCreated && (
-                            <span>
-                              {row.directoriesCreated} directories created
-                            </span>
-                          )}
-                          {!!row.needsReview && (
-                            <span>{row.needsReview} need review</span>
-                          )}
-                          {!!row.reversed && (
-                            <span>
-                              {row.reversed === row.completed &&
-                              !row.needsReview &&
-                              !row.closedUnresolved
-                                ? "Undone"
-                                : "Partially undone"}{" "}
-                              · {row.reversed} reversed
-                            </span>
-                          )}
-                          {row.kind === "apply" && !!row.undoEligible && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                reopenOrganization({
-                                  plan: row.plan,
-                                  workspaceId: workspace.id,
-                                  undoRun: row.id,
-                                })
-                              }
-                            >
-                              Undo with picker
-                            </button>
-                          )}
-                        </>
-                      )}
-                    />
-                  )
-                ) : mode === "scans" ? (
-                  <Paged
-                    key={`scans-${workspace.id}`}
-                    repository={repository}
-                    query={{ kind: "scans", workspaceId: workspace.id }}
-                    empty="No historical scans recorded for this workspace."
-                    render={(row) => (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setDetail({ kind: "scanFiles", scanId: row.id })
-                          }
-                        >
-                          {when(row.at)}
-                        </button>
-                        <span className="history-meta">
-                          {label(row.status)} · {row.files} files ·{" "}
-                          {row.analyzed} analyzed · {row.examined} examined
-                          {row.unavailable
-                            ? ` · ${row.unavailable} unavailable`
-                            : ""}
-                        </span>
-                        <span className="history-meta">
-                          Started {when(row.startedAt)}
-                        </span>
-                      </>
-                    )}
-                  />
-                ) : mode === "organization" ? (
-                  proposal ? (
-                    <>
-                      <button onClick={() => setProposal(undefined)}>
-                        Back to organization runs
-                      </button>
-                      <Paged
-                        repository={repository}
-                        query={{ kind: "organizationFiles", planId: proposal }}
-                        empty="No proposal members."
-                        render={(row) => (
-                          <>
-                            <span>{row.name}</span>
-                            <span className="history-meta">
-                              {row.status} · {row.decision}
-                              {row.decision !== "rejected" && row.destination
-                                ? ` · ${row.destination}`
-                                : ""}
-                            </span>
-                          </>
-                        )}
-                      />
-                    </>
-                  ) : (
-                    <Paged
-                      repository={repository}
-                      query={{
-                        kind: "organizationRuns",
-                        workspaceId: workspace.id,
-                      }}
-                      empty="No organization runs recorded for this workspace."
-                      render={(row) => (
-                        <>
-                          <span>{when(row.at)}</span>
-                          <span className="history-meta">
-                            {label(row.status)} · {row.files} files
-                            {row.approved ? " · Approved" : ""}
-                          </span>
-                          {row.stopReason && (
-                            <p>
-                              {proposalResponseMessages[row.stopReason] ??
-                                row.stopReason}
-                            </p>
-                          )}
-                          <Usage value={row} />
-                          {row.plan && (
-                            <button
-                              onClick={() => setProposal(row.plan ?? undefined)}
-                            >
-                              View proposal
-                            </button>
-                          )}
-                          {row.plan && (
-                            <button
-                              onClick={() =>
-                                reopenOrganization({
-                                  plan: row.plan ?? undefined,
-                                })
-                              }
-                            >
-                              Reopen with picker
-                            </button>
-                          )}
-                          {[
-                            "interrupted",
-                            "failed",
-                            "cancelled",
-                            "partial",
-                          ].includes(row.status) && (
-                            <button
-                              onClick={() =>
-                                reopenOrganization({ parent: row.id })
-                              }
-                            >
-                              Continue with picker
-                            </button>
-                          )}
-                        </>
-                      )}
-                    />
-                  )
-                ) : (
-                  <Paged
-                    key={`runs-${workspace.id}`}
-                    repository={repository}
-                    query={{ kind: "runs", workspaceId: workspace.id }}
-                    empty="No analysis runs recorded for this workspace."
-                    render={(row) => (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setDetail({ kind: "runFiles", runId: row.id })
-                          }
-                        >
-                          {when(row.startedAt)}
-                        </button>
-                        <span className="history-meta">
-                          {label(row.status)} · {row.model} · {row.analyzed}/
-                          {row.files} successful
-                        </span>
-                        {row.at !== null && (
-                          <span className="history-meta">
-                            Ended {when(row.at)}
-                          </span>
-                        )}
-                        {row.stopReason && row.stopReason !== "finished" && (
-                          <p>{row.stopReason}</p>
-                        )}
-                        {row.parentRunId && (
-                          <p>Continued from a previous run</p>
-                        )}
-                        <Usage value={row} />
-                        {row.status !== "running" && (
-                          <button type="button" onClick={() => reopen(row.id)}>
-                            Continue with picker
-                          </button>
-                        )}
-                      </>
-                    )}
-                  />
-                )}
-              </>
-            )}
-          </>
-        ) : (
+      <section className="history" aria-label="History">
+        <div hidden={Boolean(selected)}>
+          <h2>History</h2>
           <Paged
             repository={repository}
-            query={workspaces}
-            empty="No workspaces scanned yet."
+            query={sessions}
+            empty="No organization activity yet."
             render={(row) => (
               <>
                 <button
+                  className="history-workspace-name"
                   type="button"
-                  onClick={() => {
-                    setMode("filesystem");
-                    setWorkspace(row);
+                  onClick={(event) => {
+                    trigger.current = event.currentTarget;
+                    setSelected(row);
                   }}
                 >
-                  {row.name}
+                  <Folder aria-hidden="true" />
+                  <span>{row.name}</span>
                 </button>
-                <span className="history-meta">
-                  Last scan {when(row.at)} · {label(row.status)} · {row.files}{" "}
-                  known files · {row.analyzed} analyzed
+                <span className="history-file-count">
+                  {row.files.toLocaleString()} files
                 </span>
+                <HistoryStatus status={row.status} />
+                <span>{when(row.at)}</span>
+                <Cost session={row} />
               </>
             )}
+          />
+        </div>
+        {selected && (
+          <RunDetails
+            key={selected.id}
+            session={selected}
+            repository={repository}
+            refreshKey={refreshKey}
+            motion={motionEnabled}
+            reopen={reopenOrganization}
+            onBack={() => {
+              restoreFocus.current = true;
+              setSelected(undefined);
+            }}
           />
         )}
       </section>

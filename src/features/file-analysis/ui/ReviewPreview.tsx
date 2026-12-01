@@ -1,3 +1,5 @@
+import { ProposalLoading } from "./ProposalLoading";
+import { RefreshCw } from "lucide-react";
 import { gsap, useGSAP } from "../../../components/motion/engine";
 import { useRef } from "react";
 import { createPortal } from "react-dom";
@@ -190,7 +192,6 @@ export function ReviewPreview({
         continuation,
       );
       setPlan(await organization.read(scope, id));
-      onHistoryChange();
       if (continuation) setHasContinued(true);
       setForm(undefined);
     } catch (error) {
@@ -198,6 +199,7 @@ export function ReviewPreview({
     } finally {
       setGenerating(false);
       setProcessing(false);
+      onHistoryChange();
     }
   }
 
@@ -493,30 +495,24 @@ export function ReviewPreview({
       className="review-preview"
       ref={previewRoot}
     >
-      {generating && (
-        <div className="workflow-notice" data-severity="info" role="status">
-          Checking analyses and generating a proposal…
-          <button
-            type="button"
-            onClick={() => void organization.cancel(scope).catch(failure)}
-          >
-            Cancel
-          </button>
-        </div>
-      )}
+      {generating && <ProposalLoading motion={motionEnabled && visible} />}
       {message && (
-        <div className="workflow-notice" data-severity="error" role="alert">
-          <div>
-            <strong>Organization could not continue</strong>
-            <p>{message}</p>
-          </div>
+        <div
+          className={plan ? "workflow-notice" : "proposal-error"}
+          data-severity="error"
+          role="alert"
+        >
+          <p>{message}</p>
           {!plan && (
             <button
               type="button"
+              className="workflow-icon-button"
+              aria-label="Retry proposal"
+              title="Retry proposal"
               disabled={busy || processing}
               onClick={() => void generate()}
             >
-              Retry proposal
+              <RefreshCw aria-hidden="true" />
             </button>
           )}
         </div>
@@ -768,6 +764,14 @@ export function ReviewPreview({
         footerHost &&
         createPortal(
           <div className="proposal-actions">
+            {generating && (
+              <button
+                type="button"
+                onClick={() => void organization.cancel(scope).catch(failure)}
+              >
+                Cancel
+              </button>
+            )}
             {!intent?.undoRun && !plan?.applyRun && (
               <button
                 className="primary"

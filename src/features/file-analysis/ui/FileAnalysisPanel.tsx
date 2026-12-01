@@ -14,8 +14,8 @@ import type { OrganizationIntent } from "../../history/application/history";
 import type { OrganizationPort } from "../../organization/application/organization";
 import { createAnalysisController, needsKey } from "../application/controller";
 import { projectSemanticCategories } from "../application/semantic-category";
-import { Info, Layers, ArrowRight } from "lucide-react";
-import { AnalyzeStatus, AnalyzeExcerpt } from "./AnalyzeFileRow";
+import { Info, Layers, ArrowRight, X } from "lucide-react";
+import { AnalyzeExcerpt, AnalyzeStatus } from "./AnalyzeFileRow";
 import {
   FilesystemBrowser,
   DistributionBreakdown,
@@ -38,7 +38,6 @@ import type {
   FileId,
   ScopeId,
 } from "../../discovery/application/contracts";
-import { formatMismatch, suggestedName } from "../application/contracts";
 import type {
   Entry,
   ImageMode,
@@ -62,77 +61,6 @@ const displayMoney = (nanodollars: number) => {
     maximumFractionDigits: 3,
   }).format(dollars);
 };
-
-function description(entry: Entry) {
-  if (entry.status === "excluded") {
-    return (
-      (
-        {
-          pdfEncrypted: "Encrypted PDFs are unsupported.",
-          unsupportedResource: "Unsupported file format or structure.",
-          limitExceeded: "File exceeds preparation limits.",
-          decodeFailed: "Malformed content or unsupported encoding.",
-          resourceChanged: "File changed. Refresh the listing and check again.",
-        } as Record<string, string>
-      )[entry.error] ?? `Excluded (${entry.error}).`
-    );
-  }
-  const coverage = entry.coverage;
-  if (coverage.kind === "original") {
-    const detail = coverage.dimensions
-      ? coverage.dimensions.join(" × ")
-      : "PDF page coverage is uncertain";
-    return `Original ${entry.format.toUpperCase()} · all ${coverage.sourceBytes} source bytes · ${detail} · embedded metadata and hidden content included${formatMismatch(entry) ? " · extension differs from detected format" : ""}`;
-  }
-  const detail =
-    coverage.kind === "text"
-      ? `${coverage.sourceBytes === coverage.coveredBytes ? "Full text" : "Text excerpt"} · ${coverage.coveredBytes} of ${coverage.sourceBytes} source bytes · ${coverage.transmittedBytes} normalized bytes${coverage.bomRemoved ? " · BOM removed" : ""}${coverage.lineEndingsNormalized ? " · line endings normalized" : ""}`
-      : `Full frame · ${coverage.original.join(" × ")} → ${coverage.transmitted.join(" × ")} · re-encoded${coverage.resized ? " and resized" : ""}${coverage.orientationApplied ? " · orientation applied" : ""} · ${coverage.sourceBytes} source bytes → ${coverage.transmittedBytes} prepared bytes`;
-  return `${entry.format.toUpperCase()} · ${detail}${formatMismatch(entry) ? " · extension differs from detected format" : ""}`;
-}
-
-function ModelText({
-  text,
-  preview = text,
-  limit = 240,
-}: {
-  text: string;
-  preview?: string;
-  limit?: number;
-}) {
-  const characters = Array.from(preview);
-  const shortened = characters.length > limit;
-  if (!shortened && preview === text) return text;
-  const excerpt = shortened
-    ? `${characters
-        .slice(0, limit - 1)
-        .join("")
-        .trimEnd()}…`
-    : preview;
-  return (
-    <details>
-      <summary>{excerpt} (show full)</summary>
-      <p>{text}</p>
-    </details>
-  );
-}
-
-function ModelList({
-  values,
-  count,
-  separator,
-}: {
-  values: string[];
-  count: number;
-  separator: string;
-}) {
-  return (
-    <ModelText
-      text={values.join(separator)}
-      preview={values.slice(0, count).join(separator)}
-    />
-  );
-}
 
 function failureMessage(code: Failure["code"]) {
   switch (code) {
@@ -568,9 +496,7 @@ export function FileAnalysisPanel({
   const [analysisFilter, setAnalysisFilter] = useState<string>();
   const filter = discovering ? discoverFilter : analysisFilter;
   const setFilter = discovering ? setDiscoverFilter : setAnalysisFilter;
-  const [sort, setSort] = useState<"name" | "size" | "summary" | "status">(
-    "name",
-  );
+  const [sort, setSort] = useState<"name" | "summary" | "status">("name");
   const [descending, setDescending] = useState(false);
   const chargesDialog = useRef<HTMLDialogElement>(null);
   const chargesTrigger = useRef<HTMLButtonElement>(null);
@@ -578,6 +504,26 @@ export function FileAnalysisPanel({
   const [page, setPage] = useState(0);
   const pageSize = rowPageSize;
   const [inspected, setInspected] = useState<FileId>();
+  const fileDialog = useRef<HTMLDialogElement>(null);
+  const detailTrigger = useRef<HTMLElement | null>(null);
+  const selectedFile = files.find(({ fileId }) => fileId === inspected);
+  function inspect(id: FileId) {
+    detailTrigger.current =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    setInspected(id);
+    fileDialog.current?.showModal();
+    const file = files.find(({ fileId }) => fileId === id);
+    if (
+      file &&
+      preview?.fileId !== id &&
+      !deviceBusy &&
+      !stage &&
+      /^(png|jpe?g)$/i.test(file.extension ?? "")
+    )
+      onPreview(id, file.displayName);
+  }
   const details = useRef(new Map<string, SemanticFileAnalysis>());
   const [detail, setDetail] = useState<{
     key: string;
@@ -635,24 +581,12 @@ export function FileAnalysisPanel({
   ]);
   const inspectedDetail = detail?.key === detailKey ? detail?.value : undefined;
 
-  useGSAP(
-    () => {
-      if (!motionEnabled || discovering || review) return;
-      if (inspected)
-        gsap.from(".browser-inspection", { y: -4, opacity: 0, duration: 0.2 });
-      if (preview)
-        gsap.from(".analysis-format img", {
-          opacity: 0,
-          scale: 0.92,
-          duration: 0.22,
-        });
-    },
-    {
-      scope: discoverStage,
-      dependencies: [inspected, preview, motionEnabled, discovering, review],
-      revertOnUpdate: true,
-    },
-  );
+  const detailResult =
+    inspectedDetail ??
+    (inspectedAttempt?.state === "finished" &&
+    "result" in inspectedAttempt.attempt
+      ? inspectedAttempt.attempt.result
+      : undefined);
   const visibleAnalysisIds = [...new Set([...batch, ...restoredIds])];
   const activeBatch = new Set(visibleAnalysisIds);
   const { categories, classifications, unclassified, withCaveats } =
@@ -722,20 +656,11 @@ export function FileAnalysisPanel({
             ? typeOf(file.extension).name
             : categories.get(file.fileId))),
   );
-  const activeSort = (
-    discovering ? sort === "status" || sort === "summary" : sort === "size"
-  )
-    ? "name"
-    : sort;
-  const direction = descending && activeSort === sort ? -1 : 1;
+  const activeSort = discovering ? "name" : sort;
+  const direction = !discovering && descending ? -1 : 1;
   visibleFiles.sort((a, b) => {
     let comparison = 0;
     switch (activeSort) {
-      case "size":
-        if (a.sizeBytes === undefined && b.sizeBytes !== undefined) return 1;
-        if (b.sizeBytes === undefined && a.sizeBytes !== undefined) return -1;
-        comparison = (a.sizeBytes ?? 0) - (b.sizeBytes ?? 0);
-        break;
       case "summary":
         comparison = (summaries.get(a.fileId) ?? "").localeCompare(
           summaries.get(b.fileId) ?? "",
@@ -908,6 +833,7 @@ export function FileAnalysisPanel({
             type="button"
             className="workflow-icon-button"
             aria-label="AI charges information"
+            title="AI charges information"
             aria-haspopup="dialog"
             onClick={() => {
               const dialog = chargesDialog.current;
@@ -1073,6 +999,86 @@ export function FileAnalysisPanel({
           Close
         </button>
       </dialog>
+      <dialog
+        ref={fileDialog}
+        className="workflow-dialog file-details-dialog"
+        aria-labelledby="file-details-title"
+        onClose={() => {
+          setInspected(undefined);
+          detailTrigger.current?.focus({ preventScroll: true });
+        }}
+      >
+        <div className="file-details-heading">
+          <FileTypeIcon tone={typeOf(selectedFile?.extension).tone} />
+          <h2 id="file-details-title">{selectedFile?.displayName}</h2>
+          <button
+            type="button"
+            className="workflow-icon-button"
+            aria-label="Close file details"
+            title="Close file details"
+            autoFocus
+            onClick={() => fileDialog.current?.close()}
+          >
+            <X aria-hidden="true" />
+          </button>
+        </div>
+        {selectedFile && (
+          <>
+            {preview?.fileId === selectedFile.fileId ? (
+              <img
+                src={preview.url}
+                alt={selectedFile.displayName}
+                onLoad={onPreviewLoad}
+                onError={onPreviewError}
+              />
+            ) : (
+              /^(png|jpe?g)$/i.test(selectedFile.extension ?? "") && (
+                <button
+                  type="button"
+                  disabled={deviceBusy || Boolean(stage)}
+                  onClick={() =>
+                    onPreview(selectedFile.fileId, selectedFile.displayName)
+                  }
+                >
+                  Preview image
+                </button>
+              )
+            )}
+            {detailResult && (
+              <>
+                <p className="file-details-summary">{detailResult.summary}</p>
+                <p className="file-details-category">
+                  {categories.get(selectedFile.fileId) ??
+                    detailResult.semanticType}
+                </p>
+                {detailResult.tags.length > 0 && (
+                  <ul className="file-details-tags" aria-label="Tags">
+                    {detailResult.tags.map((tag, index) => (
+                      <li key={index}>{tag}</li>
+                    ))}
+                  </ul>
+                )}
+                {detailResult.observations.length > 0 && (
+                  <section className="file-details-observations">
+                    <h3>Observations</h3>
+                    <ul>
+                      {detailResult.observations.map((observation, index) => (
+                        <li key={index}>{observation}</li>
+                      ))}
+                    </ul>
+                  </section>
+                )}
+              </>
+            )}
+            {inspectedAttempt?.state === "finished" &&
+              "error" in inspectedAttempt.attempt && (
+                <p role="status">
+                  {failureMessage(inspectedAttempt.attempt.error.code)}
+                </p>
+              )}
+          </>
+        )}
+      </dialog>
       {(openedReview || organizationIntent) && generation && (
         <div
           hidden={!review}
@@ -1117,7 +1123,6 @@ export function FileAnalysisPanel({
             <DistributionBreakdown
               label="File types"
               groups={[...groups.values()]}
-              compact
               active={filter}
               motion={motionEnabled && !review}
               onFilter={(name) => {
@@ -1170,32 +1175,25 @@ export function FileAnalysisPanel({
             setQuery(value);
             setPage(0);
           }}
-          compact={{
-            motion: motionEnabled,
-            filtered: Boolean(filter),
-            sorted: true,
-            filter: (
+          controls={
+            !discovering && (
               <select
-                aria-label={
-                  discovering ? "Filter by file type" : "Filter by category"
-                }
+                aria-label="Filter by category"
                 value={filter ?? ""}
                 onChange={(event) => {
                   setFilter(event.target.value || undefined);
                   setPage(0);
                 }}
               >
-                <option value="">
-                  {discovering ? "All file types" : "All categories"}
-                </option>
+                <option value="">All categories</option>
                 {[...groups.keys()].sort().map((name) => (
                   <option key={name} value={name}>
                     {name}
                   </option>
                 ))}
               </select>
-            ),
-          }}
+            )
+          }
           footer={
             !discovering &&
             visibleFiles.length > pageSize && (
@@ -1222,18 +1220,12 @@ export function FileAnalysisPanel({
                   update: updateSelection,
                 }}
                 inspected={inspected}
-                onInspect={(id) =>
-                  setInspected(inspected === id ? undefined : id)
-                }
-                compareFolders={(a, b) =>
-                  a.name.localeCompare(b.name) *
-                  (activeSort === "name" ? direction : 1)
-                }
+                onInspect={inspect}
                 header={
                   <div className="explorer-header">
                     <input
                       type="checkbox"
-                      aria-label="Select matching files"
+                      id="select-matching-files"
                       checked={allMatchingSelected}
                       ref={(box) => {
                         if (box)
@@ -1251,8 +1243,9 @@ export function FileAnalysisPanel({
                         )
                       }
                     />
-                    {sortHeader("name", "Name")}
-                    <span>{sortHeader("size", "Size")}</span>
+                    <label htmlFor="select-matching-files">
+                      Select matching files
+                    </label>
                   </div>
                 }
               />
@@ -1274,37 +1267,36 @@ export function FileAnalysisPanel({
                   const outcome = progress[id];
                   const result =
                     outcome?.state === "finished" && "result" in outcome.attempt
-                      ? ((inspected === id ? inspectedDetail : undefined) ??
-                        outcome.attempt.result)
+                      ? outcome.attempt.result
                       : undefined;
                   const error =
                     outcome?.state === "finished" && "error" in outcome.attempt
                       ? outcome.attempt.error
                       : undefined;
                   const entry = entries.find((item) => item.fileId === id);
-                  const state = result
-                    ? "Analyzed"
-                    : error
-                      ? error.code === "cancelled"
-                        ? "Cancelled"
-                        : "Failed"
-                      : entry?.status === "excluded"
-                        ? "Excluded"
-                        : outcome?.state === "analyzing"
-                          ? "Analyzing…"
-                          : outcome?.state === "queued"
-                            ? "Queued"
-                            : outcome?.state === "skipped"
-                              ? "Skipped"
-                              : outcome?.state === "cancelled"
-                                ? "Cancelled"
-                                : stage === "checking" && selected.has(id)
-                                  ? "Preparing…"
-                                  : "Eligibility checked at preparation";
                   return (
                     <li key={id} className="browser-row">
                       {
                         <>
+                          <AnalyzeStatus
+                            status={
+                              result
+                                ? "successful"
+                                : error?.code === "cancelled" ||
+                                    outcome?.state === "cancelled"
+                                  ? "cancelled"
+                                  : error
+                                    ? "failed"
+                                    : outcome?.state === "skipped" ||
+                                        outcome?.state === "excluded" ||
+                                        entry?.status === "excluded"
+                                      ? "skipped"
+                                      : outcome?.state === "analyzing"
+                                        ? "processing"
+                                        : "queued"
+                            }
+                            motion={motionEnabled && !review}
+                          />
                           <div className="analysis-file-identity">
                             <span
                               className="analysis-format"
@@ -1326,12 +1318,8 @@ export function FileAnalysisPanel({
                             <div className="analysis-file-copy">
                               <button
                                 className="analysis-filename"
-                                aria-expanded={inspected === id}
-                                onClick={() =>
-                                  setInspected(
-                                    inspected === id ? undefined : id,
-                                  )
-                                }
+                                aria-haspopup="dialog"
+                                onClick={() => inspect(id)}
                               >
                                 {file.displayName}
                               </button>
@@ -1341,75 +1329,12 @@ export function FileAnalysisPanel({
                             {result && (
                               <AnalyzeExcerpt
                                 summary={result.summary}
-                                expanded={inspected === id}
-                                onInspect={() =>
-                                  setInspected(
-                                    inspected === id ? undefined : id,
-                                  )
-                                }
+                                onInspect={() => inspect(id)}
                               />
                             )}
                           </div>
-                          <AnalyzeStatus
-                            status={
-                              result
-                                ? "successful"
-                                : error?.code === "cancelled" ||
-                                    outcome?.state === "cancelled"
-                                  ? "cancelled"
-                                  : error
-                                    ? "failed"
-                                    : outcome?.state === "skipped" ||
-                                        outcome?.state === "excluded" ||
-                                        entry?.status === "excluded"
-                                      ? "skipped"
-                                      : outcome?.state === "analyzing"
-                                        ? "processing"
-                                        : "queued"
-                            }
-                            motion={motionEnabled && !review}
-                          />
                         </>
                       }
-                      {inspected === id && (
-                        <div className="browser-inspection">
-                          {!discovering && result && <p>{result.summary}</p>}
-                          <p>
-                            {error
-                              ? failureMessage(error.code)
-                              : entry
-                                ? description(entry)
-                                : state}
-                          </p>
-                          {result && (
-                            <p>
-                              {[
-                                result.semanticType,
-                                result.likelyPurpose,
-                                ...result.uncertainty,
-                              ]
-                                .filter(Boolean)
-                                .join(" · ")}
-                            </p>
-                          )}
-                          {/^(png|jpe?g)$/i.test(file.extension ?? "") && (
-                            <button
-                              disabled={deviceBusy || Boolean(stage)}
-                              onClick={() => onPreview(id, file.displayName)}
-                            >
-                              Preview image
-                            </button>
-                          )}
-                          {preview?.fileId === id && (
-                            <img
-                              src={preview.url}
-                              alt={file.displayName}
-                              onLoad={onPreviewLoad}
-                              onError={onPreviewError}
-                            />
-                          )}
-                        </div>
-                      )}
                     </li>
                   );
                 })}
@@ -1418,198 +1343,6 @@ export function FileAnalysisPanel({
             </div>
           )}
         </FilesystemBrowser>
-        {entries.some((entry) => entry.fileId === inspected) && (
-          <details className="analysis-details">
-            <summary>File details and submission coverage</summary>
-            <ul>
-              {entries
-                .filter((entry) => entry.fileId === inspected)
-                .map((entry) => {
-                  const current = progress[entry.fileId];
-                  const attempt =
-                    current?.state === "finished" ? current.attempt : undefined;
-                  const value =
-                    attempt && "result" in attempt
-                      ? (inspectedDetail ?? attempt.result)
-                      : undefined;
-                  const proposal =
-                    value && entry.status === "ready"
-                      ? suggestedName(value.suggestedStem, entry)
-                      : null;
-                  const error =
-                    attempt && "error" in attempt ? attempt.error : undefined;
-                  const usage = attempt?.metrics?.usage;
-                  const cost = attempt?.metrics?.cost;
-                  return (
-                    <li key={entry.fileId}>
-                      <strong>{entry.name}</strong>
-                      <p>
-                        {entry.status === "ready" && (
-                          <strong>Submission coverage · </strong>
-                        )}
-                        {description(entry)}
-                      </p>
-                      {current && (
-                        <p>
-                          {current.state === "finished"
-                            ? error
-                              ? failureMessage(error.code)
-                              : "Complete"
-                            : current.state}
-                        </p>
-                      )}
-                      {value && entry.status === "ready" && (
-                        <>
-                          <h3>Model interpretation</h3>
-                          <p>
-                            Use the submission coverage above for what was sent.
-                            Model descriptions of coverage can be mistaken.
-                          </p>
-                          <ModelText text={value.summary} />
-                          <dl>
-                            <dt>Presentation</dt>
-                            <dd>{value.presentation}</dd>
-                            <dt>Semantic content</dt>
-                            <dd>
-                              {
-                                <ModelText
-                                  text={value.semanticType}
-                                  limit={60}
-                                />
-                              }
-                            </dd>
-                            {value.observations.length > 0 && (
-                              <>
-                                <dt>Observations</dt>
-                                <dd>
-                                  <ModelList
-                                    values={value.observations}
-                                    count={3}
-                                    separator=" · "
-                                  />
-                                </dd>
-                              </>
-                            )}
-                            {value.topic && (
-                              <>
-                                <dt>Inferred topic</dt>
-                                <dd>
-                                  {<ModelText text={value.topic} limit={80} />}
-                                </dd>
-                              </>
-                            )}
-                            {value.likelyPurpose && (
-                              <>
-                                <dt>Likely purpose</dt>
-                                <dd>
-                                  {
-                                    <ModelText
-                                      text={value.likelyPurpose}
-                                      limit={100}
-                                    />
-                                  }
-                                </dd>
-                              </>
-                            )}
-                            {value.tags.length > 0 && (
-                              <>
-                                <dt>Tags</dt>
-                                <dd>
-                                  <ModelList
-                                    values={value.tags}
-                                    count={5}
-                                    separator=", "
-                                  />
-                                </dd>
-                              </>
-                            )}
-                            {value.entities.length > 0 && (
-                              <>
-                                <dt>Entities</dt>
-                                <dd>
-                                  <ModelList
-                                    values={value.entities}
-                                    count={4}
-                                    separator=", "
-                                  />
-                                </dd>
-                              </>
-                            )}
-                            {proposal && (
-                              <>
-                                <dt>Proposed filename</dt>
-                                <dd>{proposal}</dd>
-                              </>
-                            )}
-                            <dt>Sensitivity flags</dt>
-                            <dd>
-                              {value.sensitivity.join(", ") ||
-                                "None reported by the model"}
-                            </dd>
-                            {value.uncertainty.length > 0 && (
-                              <>
-                                <dt>Uncertainty</dt>
-                                <dd>{value.uncertainty.join(" · ")}</dd>
-                              </>
-                            )}
-                          </dl>
-                        </>
-                      )}
-                      {attempt?.metrics && (
-                        <p>
-                          {attempt.metrics.elapsedMs} ms ·{" "}
-                          {attempt.metrics.diagnostics?.providerStatus ??
-                            "Provider status unavailable"}
-                          {attempt.metrics.diagnostics?.httpStatus &&
-                            ` · HTTP ${attempt.metrics.diagnostics.httpStatus}`}
-                        </p>
-                      )}
-                      {attempt?.metrics?.diagnostics?.validationIssues
-                        ?.length ? (
-                        <p>
-                          {attempt.metrics.diagnostics.validationIssues.some(
-                            (issue) => issue.endsWith(": too_big"),
-                          )
-                            ? "Validation · local safety limit exceeded · "
-                            : "Validation · "}
-                          {attempt.metrics.diagnostics.validationIssues.join(
-                            " · ",
-                          )}
-                        </p>
-                      ) : null}
-                      {value && (
-                        <p>
-                          Normalization ·{" "}
-                          {attempt?.metrics?.diagnostics?.normalizedFields?.join(
-                            ", ",
-                          ) || "None"}
-                        </p>
-                      )}
-                      {usage && (
-                        <p>
-                          {usage.inputTokens} input / {usage.outputTokens}{" "}
-                          output tokens
-                          {usage.cachedInputTokens !== undefined &&
-                            ` · ${usage.cachedInputTokens} cached`}
-                          {usage.reasoningTokens !== undefined &&
-                            ` · ${usage.reasoningTokens} reasoning`}
-                          {cost &&
-                            ` · ${cost.upperEstimate ? "upper estimate" : "estimated"} ${money(cost.nanodollars)}`}
-                        </p>
-                      )}
-                      {attempt?.dispatch !== "local" && attempt && !cost && (
-                        <p>
-                          {attempt.dispatch === "ambiguous"
-                            ? "Dispatch uncertain"
-                            : "Dispatched without usable billing data"}
-                        </p>
-                      )}
-                    </li>
-                  );
-                })}
-            </ul>
-          </details>
-        )}
         <div className="collection-auxiliary">
           {discovering && !stage && (
             <div className="selection-actions">

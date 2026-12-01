@@ -155,15 +155,19 @@ pub fn valid_component(name: &str) -> bool {
         && !name.chars().any(|c| c.is_control() || matches!(c, '<'|'>'|':'|'"'|'/'|'\\'|'|'|'?'|'*'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
 }
 
-pub fn validate_folders(folders: &[Value], aliases: &HashSet<&str>, locked: &[Value]) -> bool {
+pub fn validate_folders(
+    folders: &[Value],
+    aliases: &HashSet<&str>,
+    locked: &[Value],
+) -> Result<(), &'static str> {
     if folders.len() + locked.len() > 128 {
-        return false;
+        return Err("proposalFolderCount");
     }
     let mut ids = HashMap::new();
     let mut keys = HashSet::new();
     for folder in locked {
         let (Some(id), Some(name)) = (folder["id"].as_str(), folder["name"].as_str()) else {
-            return false;
+            return Err("proposalFolderShape");
         };
         let parent = folder["parent"].as_str();
         ids.insert(id, parent);
@@ -175,39 +179,85 @@ pub fn validate_folders(folders: &[Value], aliases: &HashSet<&str>, locked: &[Va
             folder["name"].as_str(),
             folder["evidence"].as_array(),
         ) else {
-            return false;
+            return Err("proposalFolderShape");
         };
         let parent = folder["parent"].as_str();
-        if !valid_component(name)
-            || name.len() > 96
-            || id
-                .strip_prefix('g')
-                .and_then(|n| n.parse::<u16>().ok())
-                .is_none_or(|n| !(1..=128).contains(&n) || format!("g{n}") != id)
-            || ids.insert(id, parent).is_some()
-            || !keys.insert((parent, name_key(name)))
-            || !(1..=3).contains(&evidence.len())
+        if !valid_component(name) || name.len() > 96 {
+            return Err("proposalFolderName");
+        }
+        if id.trim().is_empty() {
+            return Err("proposalFolderId");
+        }
+        if ids.insert(id, parent).is_some() {
+            return Err("proposalFolderDuplicateId");
+        }
+        if !keys.insert((parent, name_key(name))) {
+            return Err("proposalFolderDuplicateName");
+        }
+        if !(1..=3).contains(&evidence.len())
             || evidence
                 .iter()
                 .any(|item| item.as_str().is_none_or(|id| !aliases.contains(id)))
-            || folder["why"].as_str().unwrap_or_default().len()
-                + folder["rule"].as_str().unwrap_or_default().len()
-                > 144
         {
-            return false;
+            return Err("proposalFolderEvidence");
+        }
+        if folder["why"].as_str().unwrap_or_default().len()
+            + folder["rule"].as_str().unwrap_or_default().len()
+            > 144
+        {
+            return Err("proposalFolderDescription");
         }
     }
-    ids.values().all(|parent| {
-        let mut next = *parent;
-        for _ in 0..2 {
-            let Some(key) = next else { return true };
-            let Some(parent) = ids.get(key) else {
-                return false;
-            };
-            next = *parent;
+    // Walk in proposal order so the same response returns the same diagnosis.
+    for folder in locked.iter().chain(folders) {
+        let id = folder["id"].as_str().ok_or("proposalFolderShape")?;
+        let mut next = *ids.get(id).ok_or("proposalFolderShape")?;
+        let mut ancestors = HashSet::new();
+        while let Some(key) = next {
+            if !ancestors.insert(key) {
+                return Err("proposalFolderCycle");
+            }
+            next = *ids.get(key).ok_or("proposalFolderParent")?;
         }
-        next.is_none()
-    })
+        if ancestors.len() > 2 {
+            return Err("proposalFolderDepth");
+        }
+    }
+    Ok(())
+}
+
+/// Replace response-local aliases with application-owned IDs after graph and choice validation.
+pub fn assign_folder_ids(output: &mut Value, locked: &[Value]) -> Result<(), &'static str> {
+    let reserved: HashSet<_> = locked
+        .iter()
+        .filter_map(|node| node["id"].as_str())
+        .collect();
+    let mut ids = (1..=128)
+        .map(|index| format!("g{index}"))
+        .filter(|id| !reserved.contains(id.as_str()));
+    let folders = output["folders"]
+        .as_array_mut()
+        .ok_or("proposalFolderShape")?;
+    let mut aliases = HashMap::new();
+    for folder in folders.iter() {
+        let alias = folder["id"].as_str().ok_or("proposalFolderShape")?;
+        aliases.insert(alias.to_owned(), ids.next().ok_or("proposalFolderCount")?);
+    }
+    fn rewrite(reference: &mut Value, aliases: &HashMap<String, String>) {
+        if let Some(id) = reference.as_str().and_then(|alias| aliases.get(alias)) {
+            *reference = json!(id);
+        }
+    }
+    for folder in folders {
+        rewrite(&mut folder["id"], &aliases);
+        rewrite(&mut folder["parent"], &aliases);
+    }
+    if let Some(choices) = output["choices"].as_array_mut() {
+        for row in choices {
+            rewrite(&mut row["d"], &aliases);
+        }
+    }
+    Ok(())
 }
 
 pub fn validate_choices(
@@ -251,6 +301,83 @@ pub fn validate_choices(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rewrites_aliases_and_leaves_locked_references_intact() {
+        let locked = [json!({"id":"g1","parent":null,"name":"Existing"})];
+        let aliases = HashSet::from(["f1", "f2", "f3"]);
+        let mut output = json!({
+            "folders": [
+                {"id":"receipts-2026","parent":"g1","name":"Receipts","rule":"receipts","why":"project","evidence":["f1"]},
+                {"id":"folder_02","parent":"receipts-2026","name":"Paid","rule":"paid receipts","why":"project","evidence":["f2"]}
+            ],
+            "choices": [
+                {"f":"f1","d":"receipts-2026","k":"place","n":null,"r":"record"},
+                {"f":"f2","d":"folder_02","k":"place","n":null,"r":"record"},
+                {"f":"f3","d":"g1","k":"place","n":null,"r":"existingFit"}
+            ]
+        });
+        assert_eq!(
+            validate_folders(output["folders"].as_array().unwrap(), &aliases, &locked),
+            Ok(())
+        );
+        assign_folder_ids(&mut output, &locked).unwrap();
+        assert_eq!(output["folders"][0]["id"], "g2");
+        assert_eq!(output["folders"][0]["parent"], "g1");
+        assert_eq!(output["folders"][1]["id"], "g3");
+        assert_eq!(output["folders"][1]["parent"], "g2");
+        assert_eq!(output["choices"][0]["d"], "g2");
+        assert_eq!(output["choices"][1]["d"], "g3");
+        assert_eq!(output["choices"][2]["d"], "g1");
+    }
+
+    #[test]
+    fn diagnoses_invalid_folder_graphs_without_returning_provider_fields() {
+        let aliases = HashSet::from(["f1"]);
+        let folder = |id: &str, parent: Option<&str>, name: &str| json!({"id":id,"parent":parent,"name":name,"evidence":["f1"],"why":"file type","rule":"matching files"});
+        let root = folder("g1", None, "Documents");
+        let child = folder("g2", Some("g1"), "Reports");
+        let leaf = folder("g3", Some("g2"), "Annual");
+        assert_eq!(
+            validate_folders(&[root.clone(), child.clone(), leaf.clone()], &aliases, &[]),
+            Ok(())
+        );
+        assert_eq!(
+            validate_folders(
+                &[root.clone(), child, leaf, folder("g4", Some("g3"), "2026")],
+                &aliases,
+                &[]
+            ),
+            Err("proposalFolderDepth")
+        );
+        assert_eq!(
+            validate_folders(
+                &[root.clone(), folder("g2", None, "documents")],
+                &aliases,
+                &[]
+            ),
+            Err("proposalFolderDuplicateName")
+        );
+        assert_eq!(
+            validate_folders(&[folder("g1", Some("g2"), "Documents")], &aliases, &[]),
+            Err("proposalFolderParent")
+        );
+        assert_eq!(
+            validate_folders(
+                &[
+                    folder("g1", Some("g2"), "Documents"),
+                    folder("g2", Some("g1"), "Reports")
+                ],
+                &aliases,
+                &[]
+            ),
+            Err("proposalFolderCycle")
+        );
+        assert_eq!(
+            validate_folders(&[root], &HashSet::new(), &[]),
+            Err("proposalFolderEvidence")
+        );
+    }
 
     #[test]
     fn direct_ember_envelope_preserves_noncontiguous_references_and_rejects_invalid_choices() {

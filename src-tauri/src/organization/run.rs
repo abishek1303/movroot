@@ -460,6 +460,12 @@ impl Execution<'_> {
                         .ok_or("invalidResponse")
                         .and_then(|value| stage.response(&value))
                         .and_then(|output| self.validate(stage, output, members, destinations))
+                        .and_then(|mut output| {
+                            if matches!(stage, Stage::Direct | Stage::Taxonomy) {
+                                model::assign_folder_ids(&mut output, destinations)?;
+                            }
+                            Ok(output)
+                        })
                 } else {
                     Err(transport::http_failure(reply.http_status, reply.cooldown).code)
                 };
@@ -544,11 +550,11 @@ impl Execution<'_> {
             .collect::<HashSet<_>>();
         let empty = Vec::new();
         let folders = output["folders"].as_array().unwrap_or(&empty);
-        if matches!(stage, Stage::Direct | Stage::Taxonomy)
-            && (!model::validate_folders(folders, &aliases, destinations)
-                || (matches!(stage, Stage::Direct) && folders.len() > members.len().min(32)))
-        {
-            return Err("invalidFolderGraph");
+        if matches!(stage, Stage::Direct | Stage::Taxonomy) {
+            model::validate_folders(folders, &aliases, destinations)?;
+            if matches!(stage, Stage::Direct) && folders.len() > members.len().min(32) {
+                return Err("proposalDirectFolderCount");
+            }
         }
         if folders
             .iter()
@@ -928,12 +934,20 @@ mod tests {
                     || input["themes"][0]["evidence"][0].clone(),
                     |cards| cards[0]["ref"].clone(),
                 );
-                let folder = json!({"id":"g1","parent":null,"name":"Launch","rule":"Launch records","why":"Product launch planning","evidence":[evidence]});
+                let folder = json!({"id":"launch-records","parent":null,"name":"Launch","rule":"Launch records","why":"Product launch planning","evidence":[evidence]});
                 let choices = || {
                     refs.unwrap().iter().map(|card| json!({"f":card["ref"],"k":"place","d":"g1","n":null,"r":"project"})).collect::<Vec<_>>()
                 };
                 let mut value = match stage {
-                    "org_direct_v1" => json!({"folders":[folder],"choices":choices()}),
+                    "org_direct_v1" => {
+                        let mut placements = choices();
+                        for choice in &mut placements {
+                            if choice["d"] == "g1" {
+                                choice["d"] = json!("launch-records");
+                            }
+                        }
+                        json!({"folders":[folder],"choices":placements})
+                    }
                     "org_evidence_v1" => {
                         assert!(refs.unwrap().len() <= 400);
                         json!({"themes":[{"label":"Launch", "cue":"Launch records", "evidence":[evidence], "signal":"theme"}]})
@@ -1006,25 +1020,30 @@ mod tests {
 
     #[test]
     fn fake_provider_publishes_only_after_bound_verdict() {
-        check_publication(1);
+        check_publication(1, false);
     }
 
     #[test]
     fn shared_taxonomy_publishes_three_assignment_batches() {
-        check_publication(320);
+        check_publication(320, false);
     }
 
     #[test]
     fn sharded_taxonomy_publishes_evidence_and_assignments() {
-        check_publication(1600);
+        check_publication(1600, false);
     }
 
     #[test]
     fn rejected_direct_reply_keeps_usage_without_staging_or_publication() {
-        check_publication(4);
+        check_publication(4, true);
     }
 
-    fn check_publication(count: usize) {
+    #[test]
+    fn four_file_direct_proposal_accepts_response_local_folder_aliases() {
+        check_publication(4, false);
+    }
+
+    fn check_publication(count: usize, invalid: bool) {
         tauri::async_runtime::block_on(async {
             #[cfg(target_os = "macos")]
             let base = std::path::PathBuf::from("/private/tmp");
@@ -1167,16 +1186,14 @@ mod tests {
                         id,
                         prepared,
                         graph,
-                        &Fake {
-                            invalid: count == 4,
-                        },
+                        &Fake { invalid },
                         Some("fixture"),
                         None,
                     )
                     .await
                 }
             });
-            if count == 4 {
+            if invalid {
                 assert_eq!(task.await.unwrap(), Err("invalidProposalChoices"));
                 assert!(scope.gate.candidate().is_none());
                 store
@@ -1222,7 +1239,8 @@ mod tests {
                     .unwrap();
                 assert_eq!(saved["rows"].as_array().unwrap().len(), count);
                 let stages = store.read(move |db| {
-                    Ok(db.query_row("SELECT count(*) FROM organization_steps s JOIN inference_attempts a ON a.organization_step_id=s.id WHERE s.run_id=?1 AND s.state='validated' AND a.accounting_state='reconciled'",
+                    Ok(db.query_row("SELECT count(*) FROM organization_steps s JOIN inference_attempts a ON a.organization_step_id=s.id WHERE s.run_id=?1 AND s.state='validated' AND a.accounting_state='reconciled'
+                        AND (s.kind NOT IN ('direct','taxonomy') OR json_extract(s.output_json,'$.folders[0].id')='g1')",
                         [id.to_string()], |r| r.get::<_, i64>(0))?)
                 }).await.unwrap();
                 assert_eq!(stages, requests as i64);
@@ -1278,6 +1296,7 @@ mod tests {
                 }
                 let row = &saved["rows"][0];
                 assert_eq!(row["folder"], saved["folders"][0]["id"]);
+                assert!(Uuid::parse_str(saved["folders"][0]["id"].as_str().unwrap()).is_ok());
                 assert_eq!(row["decision"], "pending");
                 let file = Uuid::parse_str(row["file"].as_str().unwrap()).unwrap();
                 store

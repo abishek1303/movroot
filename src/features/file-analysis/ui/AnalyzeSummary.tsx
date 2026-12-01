@@ -89,6 +89,7 @@ export function AnalyzeSummary({
   const previous = useRef<ReturnType<typeof Flip.getState> | undefined>(
     undefined,
   );
+  const counts = useRef(new Map<string, number>());
   const ring = useRef<HTMLDivElement>(null);
   const arc = useRef<SVGCircleElement>(null);
   const number = useRef<HTMLSpanElement>(null);
@@ -101,12 +102,22 @@ export function AnalyzeSummary({
     if (!motion || updateTimer.current !== undefined) return;
     updateTimer.current = window.setTimeout(() => {
       updateTimer.current = undefined;
-      if (cards.current)
-        previous.current = Flip.getState(
-          cards.current.querySelectorAll("[data-category-card]"),
+      const next = JSON.parse(pendingGroups.current) as Ranked;
+      if (cards.current) {
+        const current = cards.current.querySelectorAll<HTMLElement>(
+          "[data-category-card]",
         );
-      setDisplayed(JSON.parse(pendingGroups.current) as Ranked);
-    }, 100);
+        const nextOrder = next.slice(0, 3).map(({ name }) => name);
+        if (next.length > 3) nextOrder.push("others-card");
+        const orderChanged =
+          current.length !== nextOrder.length ||
+          nextOrder.some(
+            (key, index) => current[index]?.dataset.flipId !== key,
+          );
+        if (orderChanged) previous.current = Flip.getState(current);
+      }
+      setDisplayed(next);
+    }, 200);
   }, [groupKey, motion]);
   useEffect(
     () => () => {
@@ -114,6 +125,24 @@ export function AnalyzeSummary({
       updateTimer.current = undefined;
     },
     [motion],
+  );
+  const visibleGroups = motion ? displayed : groups;
+  const top = visibleGroups.slice(0, 3);
+  const others = visibleGroups.slice(3);
+  const cardOrder =
+    JSON.stringify(top.map(({ name }) => name)) + Boolean(others.length);
+  useGSAP(
+    () => {
+      if (!motion) return;
+      gsap.from("[data-category-card]", {
+        opacity: 0,
+        y: 5,
+        duration: 0.26,
+        stagger: 0.045,
+        clearProps: "opacity,transform",
+      });
+    },
+    { scope: cards, dependencies: [motion], revertOnUpdate: true },
   );
   useGSAP(
     () => {
@@ -135,16 +164,53 @@ export function AnalyzeSummary({
               opacity: 1,
               y: 0,
               duration: 0.23,
+              stagger: 0.045,
               clearProps: "opacity,transform",
             },
           ),
       });
-      gsap.from(".category-count", { opacity: 0.55, y: 3, duration: 0.22 });
       return () => {
         flip.revert();
       };
     },
-    { scope: cards, dependencies: [displayed, motion], revertOnUpdate: true },
+    { scope: cards, dependencies: [cardOrder, motion], revertOnUpdate: true },
+  );
+  useGSAP(
+    () => {
+      for (const element of cards.current?.querySelectorAll<HTMLElement>(
+        "[data-count]",
+      ) ?? []) {
+        const key =
+          element.closest<HTMLElement>("[data-flip-id]")?.dataset.flipId;
+        if (!key) continue;
+        const target = Number(element.dataset.count);
+        const prior = counts.current.get(key) ?? 0;
+        counts.current.set(key, target);
+        if (!motion || prior === target) {
+          element.textContent = target.toLocaleString();
+          continue;
+        }
+        const value = { count: prior };
+        const paint = () => {
+          element.textContent = Math.round(value.count).toLocaleString();
+        };
+        paint();
+        gsap.to(value, {
+          count: target,
+          duration: 0.32,
+          ease: "power2.out",
+          onUpdate: paint,
+          onInterrupt: () => {
+            element.textContent = target.toLocaleString();
+          },
+        });
+      }
+    },
+    {
+      scope: cards,
+      dependencies: [visibleGroups, motion],
+      revertOnUpdate: true,
+    },
   );
   const ratio = total ? settled / total : 0;
   const count = phase === "running" ? settled : success;
@@ -230,9 +296,6 @@ export function AnalyzeSummary({
     failed: X,
     cancelled: CircleMinus,
   }[phase];
-  const visibleGroups = motion ? displayed : groups;
-  const top = visibleGroups.slice(0, 3);
-  const others = visibleGroups.slice(3);
   return (
     <div className="analyze-summary">
       {outcomes && phase !== "running" && <p role="status">{outcomes}</p>}
@@ -290,13 +353,13 @@ export function AnalyzeSummary({
             >
               <Icon aria-hidden="true" />
               <span>{name}</span>
-              <strong className="category-count">
+              <strong className="category-count" data-count={count}>
                 {count.toLocaleString()}
               </strong>
             </button>
           );
         })}
-        {visibleGroups.length > 0 && (
+        {others.length > 0 && (
           <div
             className="analysis-others"
             data-category-card
@@ -306,14 +369,16 @@ export function AnalyzeSummary({
               type="button"
               className="discover-icon"
               ref={othersTrigger}
-              disabled={!others.length}
               aria-haspopup="dialog"
               aria-pressed={others.some(({ name }) => name === active)}
               onClick={() => othersDialog.current?.showModal()}
             >
               <Ellipsis aria-hidden="true" />
               <span>Others</span>
-              <strong className="category-count">
+              <strong
+                className="category-count"
+                data-count={others.reduce((sum, item) => sum + item.count, 0)}
+              >
                 {others
                   .reduce((sum, item) => sum + item.count, 0)
                   .toLocaleString()}

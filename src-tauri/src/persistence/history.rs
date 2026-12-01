@@ -15,6 +15,8 @@ const PAGE_SIZE: usize = 25;
 )]
 pub(crate) enum HistoryQuery {
     Workspaces,
+    OrganizationSessions,
+    OrganizationSnapshot { run_id: Uuid },
     Scans { workspace_id: Uuid },
     Runs { workspace_id: Uuid },
     ScanFiles { scan_id: i64 },
@@ -50,7 +52,10 @@ impl Store {
     ) -> Result<HistoryPage> {
         self.read(move |db| {
             // The renderer supplies filters and a cursor. Query text and page size stay native.
+            let page_size = if matches!(&query, HistoryQuery::OrganizationSnapshot { .. }) { 256 } else { PAGE_SIZE };
             let (sql, filter) = match query {
+                HistoryQuery::OrganizationSessions => (ORGANIZATION_SESSIONS, String::new()),
+                HistoryQuery::OrganizationSnapshot { run_id } => (ORGANIZATION_SNAPSHOT, run_id.to_string()),
                 HistoryQuery::Workspaces => (WORKSPACES, String::new()),
                 HistoryQuery::Scans { workspace_id } => (SCANS, workspace_id.to_string()),
                 HistoryQuery::Runs { workspace_id } => (RUNS, workspace_id.to_string()),
@@ -80,16 +85,16 @@ impl Store {
             };
             let mut statement = db.prepare_cached(statement_sql)?;
             let mut cursor = if search.is_empty() {
-                statement.query(params![filter,before,PAGE_SIZE as i64+1])?
+                statement.query(params![filter,before,page_size as i64+1])?
             } else {
-                statement.query(params![filter,before,PAGE_SIZE as i64+1,search])?
+                statement.query(params![filter,before,page_size as i64+1,search])?
             };
             let mut values = Vec::new();
             let mut next = None;
             while let Some(row) = cursor.next()? {
                 let id: i64 = row.get(0)?;
                 let row: String = row.get(1)?;
-                if values.len() == PAGE_SIZE {
+                if values.len() == page_size {
                     return Ok(HistoryPage { rows: values, next });
                 }
                 values.push(serde_json::from_str(&row).map_err(|_| super::Error::Unavailable)?);
@@ -259,3 +264,117 @@ SELECT s.id, json_object(
 )
 FROM filesystem_steps s WHERE s.run_id=?1 AND s.id < coalesce(?2,9223372036854775807)
 ORDER BY s.id DESC LIMIT ?3";
+
+const ORGANIZATION_SESSIONS: &str = "
+SELECT r.rowid, json_object(
+  'id',r.id,'workspaceId',w.id,'name',w.label,'at',coalesce(a.authorized_at,r.started_at),
+  'status', CASE WHEN a.id IS NOT NULL THEN a.state WHEN r.state='completed' THEN 'proposed' ELSE r.state END,
+  'plan',p.id,'applyRun',a.id,'applyAt',a.finished_at,'stopReason',coalesce(a.stop_reason,r.stop_reason),
+  'files',(SELECT count(*) FROM organization_members m WHERE m.run_id=r.id),
+  'cost',(SELECT sum(ia.estimated_nanos) FROM inference_attempts ia JOIN organization_steps s
+     ON s.id=ia.organization_step_id WHERE s.run_id=r.id AND ia.accounting_state<>'outstanding'),
+  'upperEstimate',(SELECT max(ia.upper_estimate) FROM inference_attempts ia JOIN organization_steps s
+     ON s.id=ia.organization_step_id WHERE s.run_id=r.id AND ia.estimated_nanos IS NOT NULL AND ia.accounting_state<>'outstanding'),
+  'undoEligible',EXISTS(SELECT 1 FROM filesystem_steps s JOIN filesystem_file_heads h ON h.apply_step_id=s.id
+     JOIN file_versions v ON v.id=h.expected_version_id AND v.superseded_at IS NULL WHERE s.run_id=a.id),
+  'needsReview',EXISTS(SELECT 1 FROM filesystem_steps s WHERE s.run_id=a.id AND s.state IN ('intent','needsReview')),
+  'recoveryRun',(SELECT u.id FROM filesystem_runs u WHERE u.apply_run_id=a.id AND EXISTS(
+     SELECT 1 FROM filesystem_steps s WHERE s.run_id=u.id AND s.state IN ('intent','needsReview')) ORDER BY u.rowid DESC LIMIT 1),
+  'canContinue',a.id IS NULL AND r.state IN ('failed','partial','interrupted','cancelled'))
+FROM organization_runs r JOIN workspaces w ON w.id=r.workspace_id
+LEFT JOIN organization_plans p ON p.run_id=r.id
+LEFT JOIN filesystem_runs a ON a.plan_id=p.id AND a.kind='apply'
+WHERE ?1='' AND r.rowid < coalesce(?2,9223372036854775807)
+ORDER BY r.rowid DESC LIMIT ?3";
+
+// Use only recorded paths. A destination appears in After only when the journal verified it.
+const ORGANIZATION_SNAPSHOT: &str = "
+SELECT id,row FROM (
+  SELECT m.ordinal+1 AS id, json_object('id',m.ordinal+1,'folder',json('false'),
+    'before',json(coalesce(s.from_path_json,m.location_json)),
+    'after',json(CASE
+      WHEN a.finished_at IS NULL THEN NULL
+      WHEN s.id IS NULL OR s.state='queued' THEN m.location_json
+      WHEN s.state='done' AND s.verification='verified' THEN s.to_path_json
+    END)) AS row
+  FROM organization_members m
+  LEFT JOIN organization_plans p ON p.run_id=m.run_id
+  LEFT JOIN filesystem_runs a ON a.plan_id=p.id AND a.kind='apply'
+  LEFT JOIN filesystem_steps s ON s.run_id=a.id AND s.file_id=m.file_id
+  WHERE m.run_id=?1
+  UNION ALL
+  SELECT s.ordinal+10001 AS id, json_object('id',s.ordinal+10001,'folder',json('true'),
+    'before',NULL,'after',json(s.to_path_json)) AS row
+  FROM filesystem_steps s JOIN filesystem_runs a ON s.run_id=a.id
+  JOIN organization_plans p ON p.id=a.plan_id
+  WHERE p.run_id=?1 AND a.kind='apply' AND a.finished_at IS NOT NULL
+    AND s.kind='mkdir' AND s.state='done' AND s.verification='verified'
+) WHERE id < coalesce(?2,9223372036854775807)
+ORDER BY id DESC LIMIT ?3";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn organization_history_distinguishes_a_partial_apply_from_its_proposal() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            r#"
+            CREATE TABLE workspaces(id,label);
+            CREATE TABLE organization_runs(id,workspace_id,started_at,state,stop_reason);
+            CREATE TABLE organization_plans(id,run_id);
+            CREATE TABLE organization_members(run_id,ordinal,file_id,location_json);
+            CREATE TABLE organization_steps(id,run_id);
+            CREATE TABLE inference_attempts(organization_step_id,estimated_nanos,accounting_state,upper_estimate);
+            CREATE TABLE filesystem_runs(id,plan_id,apply_run_id,kind,state,authorized_at,finished_at,stop_reason);
+            CREATE TABLE filesystem_steps(id,run_id,ordinal,file_id,from_path_json,to_path_json,kind,state,verification);
+            CREATE TABLE filesystem_file_heads(apply_step_id,expected_version_id);
+            CREATE TABLE file_versions(id,superseded_at);
+            INSERT INTO workspaces VALUES ('workspace','Synthetic workspace');
+            INSERT INTO organization_runs VALUES ('applied','workspace',1,'completed',NULL), ('draft','workspace',2,'completed',NULL);
+            INSERT INTO organization_plans VALUES ('plan','applied'), ('draft-plan','draft');
+            INSERT INTO organization_members VALUES
+              ('applied',0,'moved','["Old","receipt.txt"]'),
+              ('applied',1,'uncertain','["notes.txt"]'),
+              ('applied',2,'untouched','["reference.txt"]');
+            INSERT INTO filesystem_runs VALUES ('apply','plan',NULL,'apply','partial',3,4,NULL);
+            INSERT INTO filesystem_steps VALUES
+              (10,'apply',0,NULL,NULL,'["Receipts"]','mkdir','done','verified'),
+              (11,'apply',1,'moved','["Old","receipt.txt"]','["Receipts","receipt.txt"]','move','done','verified'),
+              (12,'apply',2,'uncertain','["notes.txt"]','["Receipts","notes.txt"]','move','needsReview','uncertain');
+            INSERT INTO organization_steps VALUES ('step','applied');
+            INSERT INTO inference_attempts VALUES ('step',230,'reconciled',0), ('step',NULL,'outstanding',1);
+            "#,
+        ).unwrap();
+        let read = |sql, filter| {
+            db.prepare(sql)
+                .unwrap()
+                .query_map(params![filter, None::<i64>, 26], |row| {
+                    let json: String = row.get(1)?;
+                    Ok(serde_json::from_str::<Value>(&json).unwrap())
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        let sessions = read(ORGANIZATION_SESSIONS, "");
+        assert_eq!(sessions[0]["status"], "proposed");
+        assert_eq!(sessions[1]["status"], "partial");
+        assert_eq!(sessions[1]["cost"], 230);
+        assert_eq!(sessions[1]["needsReview"], 1);
+        let snapshot = read(ORGANIZATION_SNAPSHOT, "applied");
+        assert_eq!(snapshot[0]["after"], serde_json::json!(["Receipts"]));
+        assert_eq!(snapshot[1]["after"], serde_json::json!(["reference.txt"]));
+        assert_eq!(snapshot[2]["before"], serde_json::json!(["notes.txt"]));
+        assert!(snapshot[2]["after"].is_null());
+        assert_eq!(
+            snapshot[3]["before"],
+            serde_json::json!(["Old", "receipt.txt"])
+        );
+        assert_eq!(
+            snapshot[3]["after"],
+            serde_json::json!(["Receipts", "receipt.txt"])
+        );
+    }
+}

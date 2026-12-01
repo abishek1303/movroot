@@ -45,14 +45,15 @@ const overscan = 6;
 
 export function FolderExplorer({
   root,
+  label,
   searching,
   selection,
   inspected,
   onInspect,
-  compareFolders,
   header,
 }: {
   root: ExplorerFolder;
+  label?: string;
   searching: boolean;
   selection?: {
     selected: Set<FileId>;
@@ -61,8 +62,7 @@ export function FolderExplorer({
     update(ids: FileId[], checked: boolean): void;
   };
   inspected?: FileId;
-  onInspect(file: FileId): void;
-  compareFolders?: (a: ExplorerFolder, b: ExplorerFolder) => number;
+  onInspect?(file: FileId): void;
   header?: ReactNode;
 }) {
   const [expanded, setExpanded] = useState(() => new Set([root.id]));
@@ -85,8 +85,8 @@ export function FolderExplorer({
         !(searching ? !searchCollapsed.has(folder.id) : expanded.has(folder.id))
       )
         return;
-      const folders = [...folder.folders].sort(
-        compareFolders ?? ((a, b) => a.name.localeCompare(b.name)),
+      const folders = [...folder.folders].sort((a, b) =>
+        a.name.localeCompare(b.name),
       );
       for (const child of folders) walk(child, depth + 1, key);
       for (const leaf of folder.files)
@@ -99,7 +99,7 @@ export function FolderExplorer({
     }
     walk(root, 0);
     return result;
-  }, [root, expanded, searching, searchCollapsed, compareFolders]);
+  }, [root, expanded, searching, searchCollapsed]);
 
   useLayoutEffect(() => {
     const element = viewport.current;
@@ -162,7 +162,9 @@ export function FolderExplorer({
       >
         <div
           role="tree"
-          aria-label={selection ? "Current folders" : "Proposed folders"}
+          aria-label={
+            label ?? (selection ? "Current folders" : "Proposed folders")
+          }
           style={{ height: rows.length * rowHeight }}
         >
           {rows
@@ -186,7 +188,7 @@ export function FolderExplorer({
                   aria-level={depth + 1}
                   aria-expanded={folder ? isOpen(folder.id) : undefined}
                   aria-selected={
-                    leaf && !selection
+                    leaf && !selection && onInspect
                       ? inspected === leaf.file.fileId
                       : undefined
                   }
@@ -194,6 +196,9 @@ export function FolderExplorer({
                     selection ? (mixed ? "mixed" : checked) : undefined
                   }
                   aria-label={folder?.name ?? leaf?.name}
+                  data-inspected={
+                    leaf && inspected === leaf.file.fileId ? true : undefined
+                  }
                   data-explorer-key={key}
                   className="explorer-row browser-row"
                   tabIndex={index === tabIndex ? 0 : -1}
@@ -205,7 +210,7 @@ export function FolderExplorer({
                   onFocus={() => setFocused(key)}
                   onClick={() => {
                     if (folder) toggle(folder.id);
-                    else if (leaf) onInspect(leaf.file.fileId);
+                    else if (leaf) onInspect?.(leaf.file.fileId);
                   }}
                   onKeyDown={(event) => {
                     if (event.target !== event.currentTarget) return;
@@ -235,11 +240,11 @@ export function FolderExplorer({
                         if (selection && !selection.disabled && ids.length)
                           selection.update(ids, !checked);
                         else if (!selection && leaf)
-                          onInspect(leaf.file.fileId);
+                          onInspect?.(leaf.file.fileId);
                         break;
                       case "Enter":
                         if (folder) toggle(folder.id);
-                        else if (leaf) onInspect(leaf.file.fileId);
+                        else if (leaf) onInspect?.(leaf.file.fileId);
                         break;
                       default:
                         return;
