@@ -345,9 +345,7 @@ pub async fn read_organization_workspace(
         let ids = sources
             .iter()
             .zip(known)
-            .filter_map(|(source, entry)| {
-                entry.map(|(file, version)| (file, (version, source.file_id())))
-            })
+            .filter_map(|(source, entry)| entry.map(|(file, version)| (file, (version, source))))
             .collect::<std::collections::HashMap<_, _>>();
         let id = plan["id"]
             .as_str()
@@ -365,7 +363,13 @@ pub async fn read_organization_workspace(
         if let Some(rows) = plan["rows"].as_array_mut() {
             for row in rows {
                 let scope_match = row["file"].as_str().and_then(|id| ids.get(id));
-                row["listingFile"] = json!(scope_match.map(|(_, id)| id));
+                row["listingFile"] = json!(scope_match.map(|(_, source)| source.file_id()));
+                if let Some((_, source)) = scope_match {
+                    row["sourceName"] = json!(source.exact_name());
+                    row["sourceExtension"] = json!(source.extension());
+                    row["sourceParents"] = json!(source.relative_parents());
+                    row["effectiveName"] = json!(effective_organization_name(row, source));
+                }
                 row["applied"] = json!(row["file"].as_str().is_some_and(|id| applied.contains(id)));
                 if !scope_match.is_some_and(|(version, _)| row["version"] == version.as_str()) {
                     row["stale"] = json!(true);
@@ -480,6 +484,17 @@ pub async fn edit_organization_plan(
         .map_err(|_| "revisionConflict")
 }
 
+fn effective_organization_name(
+    row: &Value,
+    source: &crate::device::CatalogResource,
+) -> Option<String> {
+    match row["stem"].as_str().filter(|_| row["useStem"] == true) {
+        Some(stem) if source.extension().is_empty() => Some(stem.to_owned()),
+        Some(stem) => Some(format!("{stem}.{}", source.extension())),
+        None => source.exact_name(),
+    }
+}
+
 pub(super) async fn organization_approval_data(
     store: &Store,
     lease: &crate::device::mutation::Lease,
@@ -560,11 +575,7 @@ pub(super) async fn organization_approval_data(
         let file = row["file"].as_str().ok_or("invalidPlan")?;
         let outcome = async {
         let source = current.get(file).ok_or_else(|| changed.get(file).copied().unwrap_or("sourceMissing"))?;
-        let name = match row["stem"].as_str().filter(|_| row["useStem"] == true) {
-            Some(stem) if source.extension().is_empty() => stem.to_owned(),
-            Some(stem) => format!("{stem}.{}", source.extension()),
-            None => source.exact_name().ok_or("invalidName")?,
-        };
+        let name = effective_organization_name(row, source).ok_or("invalidName")?;
         let parts = folder_path(folders, row["folder"].as_str())?;
         let same_parent = parts
             .iter()

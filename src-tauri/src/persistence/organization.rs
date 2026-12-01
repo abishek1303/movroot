@@ -3,6 +3,9 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+const INCLUDED_SUGGESTION: &str = "i.disposition='place' AND i.decision='pending'
+    AND (i.explicit_operation=1 OR (CASE WHEN i.destination_edited=1 THEN i.edited_folder_id ELSE i.target_folder_id END) IS NOT NULL)";
+
 pub struct Member {
     pub alias: String,
     pub file: String,
@@ -225,16 +228,16 @@ impl Store {
                 let model=r.get::<_,Option<String>>(3)?.and_then(|v|serde_json::from_str::<Value>(&v).ok());
                 Ok(json!({"id":r.get::<_,String>(0)?,"parent":r.get::<_,Option<String>>(1)?,"name":r.get::<_,String>(2)?,"why":model.and_then(|v|v["why"].as_str().map(str::to_owned)),"kind":r.get::<_,String>(4)?}))
             })?.collect::<std::result::Result<Vec<_>,_>>()?;
-            let mut query=db.prepare("SELECT m.file_id,m.file_version_id,m.display_name,i.disposition,COALESCE(i.reason,m.hold_reason),i.target_folder_id,i.suggested_stem,
+            let mut query=db.prepare(&format!("SELECT m.file_id,m.file_version_id,m.display_name,i.disposition,COALESCE(i.reason,m.hold_reason),i.target_folder_id,i.suggested_stem,
                 i.edited_folder_id,i.destination_edited,i.edited_stem,i.use_stem,i.decision,
-                (v.superseded_at IS NOT NULL OR f.removed_at IS NOT NULL OR (m.result_id_at_capture IS NOT NULL AND m.analysis_result_id IS NULL)),i.explicit_operation
+                (v.superseded_at IS NOT NULL OR f.removed_at IS NOT NULL OR (m.result_id_at_capture IS NOT NULL AND m.analysis_result_id IS NULL)),i.explicit_operation, (i.decision='accepted' OR ({INCLUDED_SUGGESTION}))
                 FROM organization_items i JOIN organization_members m ON m.run_id=i.run_id AND m.ordinal=i.member_ordinal
-                JOIN file_versions v ON v.id=m.file_version_id JOIN files f ON f.id=m.file_id WHERE i.plan_id=?1 ORDER BY m.ordinal")?;
+                JOIN file_versions v ON v.id=m.file_version_id JOIN files f ON f.id=m.file_id WHERE i.plan_id=?1 ORDER BY m.ordinal"))?;
             let rows=query.query_map([&plan],|r| Ok(json!({
                 "file":r.get::<_,String>(0)?,"version":r.get::<_,String>(1)?,"name":r.get::<_,String>(2)?,"kind":r.get::<_,String>(3)?,
                 "reason":r.get::<_,Option<String>>(4)?,"folder":if r.get::<_,bool>(8)? {r.get::<_,Option<String>>(7)?} else {r.get::<_,Option<String>>(5)?},
                 "stem":r.get::<_,Option<String>>(9)?.or(r.get::<_,Option<String>>(6)?),"useStem":r.get::<_,bool>(10)?,
-                "decision":r.get::<_,String>(11)?,"stale":r.get::<_,bool>(12)?,"explicitOperation":r.get::<_,bool>(13)?
+                "decision":r.get::<_,String>(11)?,"stale":r.get::<_,bool>(12)?,"explicitOperation":r.get::<_,bool>(13)?,"included":r.get::<_,bool>(14)?
             })))?.collect::<std::result::Result<Vec<_>,_>>()?;
             Ok(Some(json!({"id":plan,"run":run,"revision":revision,"approved":approved.is_some(),"partial":completeness=="partial" || db.query_row("SELECT s.status!='complete' FROM organization_runs r JOIN discovery_runs s ON s.id=r.scan_id WHERE r.id=?1",[&run],|row|row.get::<_,bool>(0))?,"folders":folders,"rows":rows})))
         }).await
@@ -285,10 +288,10 @@ impl Store {
                 WHERE r.workspace_id=?3 ORDER BY p.rowid DESC LIMIT 1)",
                 params![plan,revision,workspace])?;
             if changed != 1 || !live() { return Err(Error::Unavailable); }
-            let mut reject = db.prepare_cached("UPDATE organization_items SET decision='rejected', edited_at=?3
-                WHERE plan_id=?1 AND decision='accepted' AND member_ordinal=(
+            let mut reject = db.prepare_cached(&format!("UPDATE organization_items AS i SET decision='rejected', edited_at=?3
+                WHERE plan_id=?1 AND (decision='accepted' OR ({INCLUDED_SUGGESTION})) AND member_ordinal=(
                 SELECT m.ordinal FROM organization_members m JOIN organization_plans p ON p.run_id=m.run_id
-                WHERE p.id=?1 AND m.file_id=?2)")?;
+                WHERE p.id=?1 AND m.file_id=?2)"))?;
             for file in excluded {
                 if reject.execute(params![plan,file.to_string(),now()])? != 1 { return Err(Error::Unavailable); }
             }
@@ -560,9 +563,8 @@ impl Store {
                 WHERE id=?1 AND edit_revision=?2 AND approved_at IS NULL AND rowid=(SELECT p.rowid FROM organization_plans p JOIN organization_runs r ON r.id=p.run_id
                     WHERE r.workspace_id=?3 ORDER BY p.rowid DESC LIMIT 1)",params![plan,revision,workspace])?;
             if changed!=1 || !claim(){return Err(Error::Unavailable);}
-            db.execute("UPDATE organization_items SET decision='accepted', edited_at=?2
-               WHERE plan_id=?1 AND disposition='place' AND decision='pending'
-                 AND (explicit_operation=1 OR (CASE WHEN destination_edited=1 THEN edited_folder_id ELSE target_folder_id END) IS NOT NULL)",
+            db.execute(&format!("UPDATE organization_items AS i SET decision='accepted', edited_at=?2
+               WHERE plan_id=?1 AND {INCLUDED_SUGGESTION}"),
                 params![plan,now()])?;
             Ok(())
         }).await

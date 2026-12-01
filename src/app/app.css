@@ -399,11 +399,7 @@ input {
   gap: var(--space-2);
   margin-block: var(--space-2);
 }
-.review-layout[data-inspecting="true"] {
-  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
-}
-.review-scroll,
-.review-inspector {
+.review-scroll {
   max-height: min(58vh, 32rem);
   overflow: auto;
 }
@@ -464,10 +460,6 @@ input {
   height: 0.7em;
   border-color: var(--accent);
 }
-.review-inspector {
-  border-inline-start: 1px solid var(--border);
-  padding-inline: var(--space-2);
-}
 .review-inspector dl {
   margin-block-start: 0;
 }
@@ -488,15 +480,6 @@ input {
 .app-shell [data-status="error"] {
   color: var(--status-error);
 }
-@media (max-width: 580px) {
-  .review-layout[data-inspecting="true"] {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .review-inspector {
-    border-inline-start: 0;
-  }
-}
-
 .discovery-motion,
 .analysis-motion {
   display: block;
@@ -1498,10 +1481,6 @@ input[type="checkbox"] {
 }
 .review-layout {
   display: block;
-}
-.review-inspector {
-  margin-top: 0.75rem;
-  border-inline-start: none;
 }
 .workflow-dock {
   position: relative;
@@ -3108,4 +3087,38 @@ details.workflow-notice > summary {
 
 .history-status[data-outcome="partial"] .analysis-row-status {
   color: var(--status-warning, #b46b13);
+}
+
+.proposal-summary {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-2);
+  margin-block: var(--space-2);
+}
+.proposal-summary > div {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--muted);
+}
+.proposal-summary svg {
+  width: 1rem;
+  height: 1rem;
+  color: var(--accent);
+}
+.proposal-summary strong {
+  color: var(--text);
+  font-size: 1.4rem;
+}
+.workflow-dialog.review-inspector {
+  margin: auto;
+  width: min(26rem, calc(100vw - 3rem));
+}
+.review-inspector img {
+  display: block;
+  max-width: 100%;
+  max-height: 10rem;
 }

@@ -544,6 +544,7 @@ export function DiscoveryScreen({
                   }
                   review={review}
                   onReview={setReview}
+                  onOrganizationDone={() => setOutcome(true)}
                   onBusy={(busy) => {
                     setAnalysisBusy(busy);
                     if (!busy) onHistoryChange();

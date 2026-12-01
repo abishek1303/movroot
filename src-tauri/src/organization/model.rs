@@ -254,7 +254,7 @@ pub fn assign_folder_ids(output: &mut Value, locked: &[Value]) -> Result<(), &'s
         rewrite(&mut folder["id"], &aliases);
         rewrite(&mut folder["parent"], &aliases);
     }
-    if let Some(choices) = output["choices"].as_array_mut() {
+    if let Some(choices) = output.get_mut("choices").and_then(Value::as_array_mut) {
         for row in choices {
             rewrite(&mut row["d"], &aliases);
         }
@@ -305,6 +305,20 @@ pub fn validate_choices(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn taxonomy_rewrites_folder_aliases_without_adding_choices() {
+        let mut taxonomy = json!({
+            "folders": [
+                {"id":"archive","parent":null,"name":"Archive","rule":"Records","why":"Group records","evidence":["f1"]},
+                {"id":"paid","parent":"archive","name":"Paid","rule":"Paid records","why":"Group paid records","evidence":["f1"]}
+            ]
+        });
+        assign_folder_ids(&mut taxonomy, &[]).unwrap();
+        assert_eq!(taxonomy["folders"][0]["id"], "g1");
+        assert_eq!(taxonomy["folders"][1]["parent"], "g1");
+        assert!(taxonomy.get("choices").is_none());
+    }
 
     #[test]
     fn rewrites_aliases_and_leaves_locked_references_intact() {

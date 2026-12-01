@@ -110,6 +110,7 @@ export function FileAnalysisPanel({
   deviceBusy,
   review,
   onReview,
+  onOrganizationDone,
   onBusy,
   resetSignal,
   motionEnabled,
@@ -146,6 +147,7 @@ export function FileAnalysisPanel({
   directories?: Discovery["directories"];
   deviceBusy: boolean;
   review: boolean;
+  onOrganizationDone: () => void;
   onReview: (review: boolean) => void;
   onBusy: (busy: boolean) => void;
   resetSignal: AbortSignal;
@@ -958,7 +960,6 @@ export function FileAnalysisPanel({
               : "primary analysis-primary-action"
           }
           aria-label="Organize analyzed files"
-          aria-describedby="organization-evidence"
           ref={reviewButton}
           onClick={() => {
             if (motionEnabled && analysisVisual.current) {
@@ -976,12 +977,6 @@ export function FileAnalysisPanel({
           <Layers aria-hidden="true" /> Organize{" "}
           <ArrowRight aria-hidden="true" />
         </button>
-      )}
-      {canReview && !discovering && (
-        <p id="organization-evidence">
-          Meta receives selected eligible summaries, permitted filename cues and
-          folder labels.
-        </p>
       )}
       {!stage && (
         <div className="analysis-preparation">
@@ -1182,6 +1177,7 @@ export function FileAnalysisPanel({
             progress={progress}
             intent={organizationIntent}
             onExecute={onExecute}
+            onDone={onOrganizationDone}
             footerHost={footerHost}
             motionEnabled={motionEnabled}
             onRescanPlan={onRescanPlan}

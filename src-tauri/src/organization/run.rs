@@ -969,6 +969,7 @@ mod tests {
         Keep,
         RenameHere,
         MoveToRoot,
+        Mixed,
     }
     struct Fake {
         invalid: bool,
@@ -1045,6 +1046,12 @@ mod tests {
                         "f":card["ref"],"k":if rename {"current"} else {"root"},
                         "d":null,"n":rename.then_some("quarterly-review"),"r":"clearName"
                     }]});
+                }
+                if self.decision == FixtureDecision::Mixed {
+                    value["choices"][0]["n"] = json!("launch-review");
+                    value["choices"][2] = json!({
+                        "f": refs.unwrap()[2]["ref"],"k":"review","d":null,"n":null,"r":"lowEvidence"
+                    });
                 }
                 if self.invalid {
                     let refs = refs
@@ -1143,6 +1150,11 @@ mod tests {
     #[test]
     fn moves_explicitly_to_root_without_renaming() {
         check_publication(1, false, FixtureDecision::MoveToRoot);
+    }
+
+    #[test]
+    fn bulk_acceptance_applies_only_included_changes() {
+        check_publication(4, false, FixtureDecision::Mixed);
     }
 
     fn check_publication(count: usize, invalid: bool, decision: FixtureDecision) {
@@ -1373,6 +1385,7 @@ mod tests {
                 assert_eq!(saved["rows"].as_array().unwrap().len(), cohort.len());
                 if decision == FixtureDecision::Keep {
                     assert_eq!(saved["rows"][0]["kind"], "keep");
+                    assert_eq!(saved["rows"][0]["included"], false);
                     let mut repeat = prepare(&store, &scope, cohort, false, &HashSet::new()).await.unwrap();
                     repeat.inherit(&store, &workspace, plan).await.unwrap();
                     assert_eq!(repeat.count(), 0);
@@ -1392,6 +1405,7 @@ mod tests {
                 if nested {
                     let row = &saved["rows"][0];
                     assert_eq!(row["kind"], "place");
+                    assert_eq!(row["included"], true);
                     let rename = decision == FixtureDecision::RenameHere;
                     assert_eq!(row["stem"], json!(rename.then_some("quarterly-review")));
                     assert_eq!(row["useStem"], rename);
@@ -1446,6 +1460,38 @@ mod tests {
                         }).await.unwrap(), "completed");
                         assert_eq!(std::fs::read(original).unwrap(), b"test bytes");
                         assert!(!target.exists());
+                    }
+                    return;
+                }
+                if decision == FixtureDecision::Mixed {
+                    let rows = saved["rows"].as_array().unwrap();
+                    assert_eq!(rows.iter().map(|row| row["included"].as_bool().unwrap()).collect::<Vec<_>>(), [true, false, true, false]);
+                    assert_eq!(rows[1]["kind"], "held");
+                    assert_eq!(rows[3]["kind"], "review");
+                    let excluded = Uuid::parse_str(rows[2]["file"].as_str().unwrap()).unwrap();
+                    store.repair_organization(workspace.clone(), plan, 0, vec![excluded], || true).await.unwrap();
+                    assert!(store.accept_organization_moves(workspace.clone(), plan, 0, || true).await.is_err());
+                    store.accept_organization_moves(workspace.clone(), plan, 1, || true).await.unwrap();
+                    let accepted = store.read_organization(workspace.clone(), Some(plan)).await.unwrap().unwrap();
+                    assert_eq!(accepted["revision"], 2);
+                    let accepted = accepted["rows"].as_array().unwrap();
+                    assert_eq!(accepted.iter().map(|row| row["decision"].as_str().unwrap()).collect::<Vec<_>>(), ["accepted", "pending", "rejected", "pending"]);
+                    #[cfg(target_os = "macos")]
+                    {
+                        use crate::execution::contracts::{Action, Binding, Request};
+                        let lease = Arc::new(device.mutation_lease(scope.scope, generation).unwrap());
+                        let apply = Uuid::new_v4();
+                        assert_eq!(crate::commands::execution::execute_fixture(&store, &lease, apply, Request {
+                            binding: Binding {scope_id: scope.scope, listing_generation: generation},
+                            request_id: Uuid::new_v4(),
+                            action: Action::Apply {plan_id: plan, edit_revision: 2},
+                        }).await.unwrap(), "completed");
+                        assert_eq!(std::fs::read(directory.join("Launch/launch-review.txt")).unwrap(), b"test bytes");
+                        assert!(!directory.join(rows[0]["name"].as_str().unwrap()).exists());
+                        for row in &rows[1..] {
+                            assert_eq!(std::fs::read(directory.join(row["name"].as_str().unwrap())).unwrap(), b"test bytes");
+                        }
+                        assert_eq!(std::fs::read_dir(directory.join("Launch")).unwrap().count(), 1);
                     }
                     return;
                 }
