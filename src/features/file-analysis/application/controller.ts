@@ -31,6 +31,7 @@ interface Submission {
   parentRunId?: string;
   retryIds?: FileId[];
   ids: FileId[];
+  wholeSource?: boolean;
   imageMode: ImageMode;
   budget: number;
   resetSignal: AbortSignal;
@@ -115,7 +116,11 @@ export function createAnalysisController(analysis: FileAnalysis) {
       }
     },
     async start(submission: Submission, observer: Observer) {
-      if (active || submission.resetSignal.aborted || !submission.ids.length)
+      if (
+        active ||
+        submission.resetSignal.aborted ||
+        (!submission.ids.length && !submission.wholeSource)
+      )
         return;
       const controller = new AbortController();
       const { signal } = controller;
@@ -144,6 +149,7 @@ export function createAnalysisController(analysis: FileAnalysis) {
           submission.budget,
           submission.parentRunId,
           submission.retryIds?.filter((id) => ids.includes(id)),
+          ...(submission.wholeSource ? [true] : []),
         );
         if (signal.aborted) await scheduler.cancel(binding);
         let cursor = 0;

@@ -238,12 +238,13 @@ pub(crate) async fn ask(
     scope: Option<Uuid>,
     question: &str,
     allowance: Option<i64>,
+    allow_unverified: bool,
 ) -> Result<Reply, Failure> {
     validate_query(question)?;
     let mut candidates = tokio::select! {
         biased;
         _ = &mut cancel => return Err(Failure::new("cancelled")),
-        result = gather(store,device,scope,question) => result?,
+        result = gather(store,device,scope,question,allow_unverified) => result?,
     };
     if candidates.is_empty() {
         return Ok(Reply {outcome:Outcome::NoMatches,
@@ -268,6 +269,19 @@ pub(crate) async fn ask(
             _ = &mut cancel => return Err(Failure::new("cancelled")),
             _ = lease.wait_for_pacing() => {},
         }
+        if !allow_unverified {
+            for candidate in &candidates {
+                let item = &candidate.item;
+                let current = store
+                    .search_file(item.id, item.version, item.result)
+                    .await
+                    .map_err(persistence)?
+                    .ok_or_else(|| Failure::new("resourceChanged"))?;
+                if verify_evidence(store, device, &current).await? != Access::Verified {
+                    return Err(Failure::new("resourceChanged"));
+                }
+            }
+        }
         if !store
             .mark_possible_send(attempt)
             .await
@@ -278,7 +292,7 @@ pub(crate) async fn ask(
         if !matches!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
             return Err(Failure::new("cancelled"));
         }
-        lease.dispatch()?;
+        lease.dispatch_search()?;
         dispatched = true;
         tokio::select! {
             biased;
@@ -336,14 +350,7 @@ pub(crate) async fn ask(
             .await
             .map_err(persistence)?
             .ok_or_else(|| Failure::new("resourceChanged"))?;
-        let device = device.clone();
-        let access = tauri::async_runtime::spawn_blocking(move || {
-            let access = device.search_access(&item);
-            (access, item)
-        })
-        .await
-        .map_err(|_| Failure::new("resourceChanged"))?;
-        let (access, item) = access;
+        let access = verify_evidence(store, device, &item).await?;
         if access == Access::Changed
             || (candidate.access == Access::Verified && access != Access::Verified)
         {
@@ -397,6 +404,7 @@ async fn gather(
     device: &DeviceState,
     scope: Option<Uuid>,
     question: &str,
+    allow_unverified: bool,
 ) -> Result<Vec<Candidate>, Failure> {
     let items = store
         .scoped_search_candidates(
@@ -406,22 +414,47 @@ async fn gather(
         )
         .await
         .map_err(persistence)?;
-    let device = device.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut candidates = Vec::new();
-        for item in items {
-            let access = device.search_access(&item);
-            if access != Access::Changed
-                && let Some(projection) = project(&item, access, candidates.len())
-            {
-                candidates.push(Candidate {
-                    item,
-                    access,
-                    projection,
-                });
-            }
+    let mut candidates = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for item in items {
+        let access = verify_evidence(store, device, &item).await?;
+        if (access == Access::Verified || (allow_unverified && access == Access::Indexed))
+            && let Some(projection) = project(&item, access, candidates.len())
+            && seen.insert((
+                item.root_key
+                    .get(..if cfg!(windows) { 9 } else { 17 })
+                    .unwrap_or(&item.root_key)
+                    .to_vec(),
+                item.object.clone(),
+            ))
+        {
+            candidates.push(Candidate {
+                item,
+                access,
+                projection,
+            });
         }
-        candidates
+    }
+    Ok(candidates)
+}
+
+async fn verify_evidence(
+    store: &Store,
+    device: &DeviceState,
+    item: &Evidence,
+) -> Result<Access, Failure> {
+    let path = store
+        .registered_file_path(item.workspace.to_string(), item.object.clone())
+        .await
+        .map_err(persistence)?;
+    let device = device.clone();
+    let item = item.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(path) = path {
+            device.registered_access(&item, std::path::Path::new(&path))
+        } else {
+            device.search_access(&item)
+        }
     })
     .await
     .map_err(|_| Failure::new("persistenceUnavailable"))
@@ -583,6 +616,7 @@ mod tests {
                     None,
                     "What do my observatory notes say?",
                     None,
+                    true,
                 )
                 .await;
                 if let Some(outcome) = expected {
@@ -643,7 +677,7 @@ mod tests {
                     .is_none()
             );
             let reservation = store
-                .reserve_search(10_000_000_000, None)
+                .reserve_search(10_000_000_000, Some(10_000_000_000))
                 .await
                 .unwrap()
                 .unwrap();
@@ -658,7 +692,8 @@ mod tests {
                 async { Ok("fixture key".into()) },
                 None,
                 "Find the apple",
-                None,
+                Some(10_000_000_000),
+                true,
             )
             .await;
             assert_eq!(result.err().unwrap().code, "budgetExceeded");
@@ -681,6 +716,7 @@ mod tests {
                 None,
                 "Find the apple",
                 None,
+                true,
             )
             .await;
             assert_eq!(result.err().unwrap().code, "cancelled");
@@ -699,6 +735,7 @@ mod tests {
                     None,
                     "Find the apple",
                     None,
+                    true,
                 ),
                 async {
                     started.notified().await;

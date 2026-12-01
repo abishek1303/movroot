@@ -167,12 +167,16 @@ impl Store {
                    )",
                 params![item, scheduled, retry], |row| Ok((row.get(0)?, row.get(1)?)),
             ).optional()?;
-            let Some((process, budget)) = run else {
+            let Some((process, configured_budget)) = run else {
                 return Ok(Reservation::Unavailable);
             };
+            let release_limit: i64 = transaction.query_row(
+                "SELECT spending_limit FROM release_preferences", [], |row| row.get(0))?;
+            let budget = [configured_budget, release_limit].into_iter()
+                .filter(|value| *value > 0).min().unwrap_or(i64::MAX);
             let accounted: i64 = transaction.query_row(
-                "SELECT COALESCE((SELECT amount FROM admission_estimates WHERE process_id = ?1), 0)",
-                [process], |row| row.get(0),
+                "SELECT COALESCE(SUM(amount),0) FROM admission_estimates WHERE ?2 OR process_id=?1",
+                params![process,release_limit > 0], |row| row.get(0),
             )?;
             let outstanding: i64 = transaction.query_row(
                 "SELECT amount FROM admission_outstanding",
@@ -223,10 +227,18 @@ impl Store {
         self.read(move |db| {
             use crate::inference::file;
             Ok(db.query_row("SELECT EXISTS (
-                SELECT 1 FROM file_versions v JOIN analysis_run_items i ON i.file_version_id = v.id
+                SELECT 1 FROM file_versions current JOIN files cf ON cf.id=current.file_id
+                JOIN workspaces cw ON cw.id=cf.workspace_id
+                JOIN files f ON f.object_key=cf.object_key
+                JOIN workspaces w ON w.id=f.workspace_id
+                JOIN file_versions v ON v.file_id=f.id
+                JOIN analysis_run_items i ON i.file_version_id = v.id
                 JOIN analysis_runs r ON r.id = i.run_id JOIN analysis_profiles p ON p.id = r.profile_id
                 JOIN inference_attempts a ON a.run_item_id = i.id
-                WHERE v.id = ?1 AND v.source_sha256 = ?2 AND i.representation = ?3
+                WHERE current.id = ?1 AND v.source_sha256 = ?2 AND i.representation = ?3
+                  AND v.preparation_suffix=current.preparation_suffix
+                  AND (w.id=cw.id OR (hex(substr(w.root_key,1,1))='01' AND substr(w.root_key,1,17)=substr(cw.root_key,1,17))
+                    OR (hex(substr(w.root_key,1,1))='02' AND substr(w.root_key,1,9)=substr(cw.root_key,1,9)))
                   AND p.provider_key = ?4 AND p.model_key = ?5 AND p.semantic_schema = ?6
                   AND p.pipeline_revision = ?7 AND a.transport_state NOT IN ('reserved', 'notSent')
                 )", params![version, digest.as_slice(), representation, file::PROVIDER, file::CONFIG.model,

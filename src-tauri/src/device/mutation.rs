@@ -204,8 +204,8 @@ impl Lease {
         to_proofs: &Parents,
         claim: F,
     ) -> Result<(), DeviceError> {
-        let from_parts = components(from)?;
-        let to_parts = components(to)?;
+        let from_parts = existing_components(from)?;
+        let to_parts = existing_components(to)?;
         let (from_name, from_dirs) = from_parts.split_last().ok_or(DeviceError::InvalidRequest)?;
         let (to_name, to_dirs) = to_parts.split_last().ok_or(DeviceError::InvalidRequest)?;
         if from_dirs == to_dirs
@@ -315,7 +315,7 @@ fn observe(
     proofs: &Parents,
     cancel: &AtomicBool,
 ) -> Result<Option<Observation>, DeviceError> {
-    let parts = components(path)?;
+    let parts = existing_components(path)?;
     let (leaf, parents) = parts.split_last().ok_or(DeviceError::InvalidRequest)?;
     let chain = walk(root, parents, Some(proofs))?;
     let Some(resource) = chain.parent().mutation_resource(leaf)? else {
@@ -333,7 +333,7 @@ fn observe(
 }
 
 fn absent(root: &Root, path: &str, proofs: &Parents) -> Result<bool, DeviceError> {
-    let parts = components(path)?;
+    let parts = existing_components(path)?;
     let (leaf, parents) = parts.split_last().ok_or(DeviceError::InvalidRequest)?;
     walk(root, parents, Some(proofs))?
         .parent()
@@ -414,6 +414,14 @@ pub(crate) fn stable_stamp(a: &[u8], b: &[u8]) -> bool {
 pub(crate) type Parents = Vec<Vec<u8>>;
 
 pub(crate) fn components(path: &str) -> Result<Vec<&str>, DeviceError> {
+    path_components(path, false)
+}
+
+pub(crate) fn existing_components(path: &str) -> Result<Vec<&str>, DeviceError> {
+    path_components(path, true)
+}
+
+fn path_components(path: &str, existing: bool) -> Result<Vec<&str>, DeviceError> {
     let parts: Vec<_> = path.split('/').collect();
     if parts.len() > 17
         || path.len() > 240
@@ -421,9 +429,13 @@ pub(crate) fn components(path: &str) -> Result<Vec<&str>, DeviceError> {
         || parts
             .last()
             .is_none_or(|name| !crate::organization::model::valid_component(name))
-        || parts[..parts.len() - 1]
-            .iter()
-            .any(|part| !crate::organization::model::destination_folder_name(part))
+        || parts[..parts.len() - 1].iter().any(|part| {
+            if existing {
+                !crate::organization::model::valid_component(part)
+            } else {
+                !crate::organization::model::destination_folder_name(part)
+            }
+        })
     {
         return Err(DeviceError::InvalidRequest);
     }
@@ -456,10 +468,17 @@ fn walk<'a>(
         proofs: Vec::with_capacity(parts.len()),
     };
     for (index, name) in parts.iter().enumerate() {
-        if !crate::organization::model::destination_folder_name(name) {
-            return Err(DeviceError::InvalidRequest);
-        }
-        let child = chain.parent().mutation_child(name)?;
+        let child = if expected.is_some() {
+            if !crate::organization::model::valid_component(name) {
+                return Err(DeviceError::InvalidRequest);
+            }
+            chain.parent().discovery_child(name)?
+        } else {
+            if !crate::organization::model::destination_folder_name(name) {
+                return Err(DeviceError::InvalidRequest);
+            }
+            chain.parent().mutation_child(name)?
+        };
         let identity = child.persistent_key()?;
         if expected.is_some_and(|proofs| proofs[index] != identity) {
             return Err(DeviceError::ResourceChanged);

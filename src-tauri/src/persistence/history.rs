@@ -209,7 +209,7 @@ impl Store {
                  JOIN analysis_profiles p ON p.id = r.profile_id
                  WHERE r.id = ?1 AND r.workspace_id = ?2 AND r.state <> 'running'
                    AND p.provider_key = ?3 AND p.model_key = ?4 AND p.semantic_schema = ?5 AND p.pipeline_revision = ?6
-                 ORDER BY i.ordinal LIMIT 10000",
+                 ORDER BY i.ordinal",
             )?;
             use crate::inference::file;
             let rows = query.query_map(params![parent.to_string(), workspace, file::PROVIDER,

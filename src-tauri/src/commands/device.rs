@@ -15,6 +15,8 @@ pub struct SelectRequest {
     workspace_id: Option<uuid::Uuid>,
     #[serde(default)]
     files: bool,
+    #[serde(default)]
+    library: bool,
 }
 
 #[tauri::command]
@@ -45,7 +47,13 @@ pub async fn select_device_scope(
     };
     let app = window.app_handle().clone();
     let modal = super::file_analysis::ReviewSlot::acquire()?;
-    let ticket = app.state::<DeviceState>().begin_picker()?;
+    let device = if request.library {
+        app.state::<super::library::LibraryDevice>().0.clone()
+    } else {
+        app.state::<DeviceState>().inner().clone()
+    };
+    let worker_device = device.clone();
+    let ticket = device.begin_picker()?;
     let worker_app = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
         let _modal = modal;
@@ -55,7 +63,7 @@ pub async fn select_device_scope(
             .file()
             .set_parent(&window)
             .set_can_create_directories(false);
-        let device = app.state::<DeviceState>();
+        let device = worker_device;
         let selected = if request.files {
             picker
                 .blocking_pick_files()
@@ -80,24 +88,37 @@ pub async fn select_device_scope(
             device.abandon_picker(ticket);
         }
         let selected = selected?;
-        if matches!(&selected, Selection::Selected { .. }) {
-            app.state::<crate::analysis::run::Registry>().revoke(None);
-        }
+
         Ok(selected)
     })
     .await;
     result.unwrap_or_else(|_| {
-        app.state::<DeviceState>().abandon_picker(ticket);
+        device.abandon_picker(ticket);
         Err(DeviceError::Unavailable)
     })
 }
 
 #[tauri::command]
-pub fn clear_device_scope(window: WebviewWindow, request: ClearRequest) -> Result<(), DeviceError> {
+pub async fn clear_device_scope(
+    window: WebviewWindow,
+    request: ClearRequest,
+) -> Result<(), DeviceError> {
     if window.label() != "main" {
         return Err(DeviceError::PermissionDenied);
     }
-    window.state::<DeviceState>().clear(&request.scope_id)?;
+    let device = super::library::scoped(&window, &request.scope_id);
+    if window.state::<DeviceState>().owns_scope(&request.scope_id)
+        && let Ok(workspace) = device.catalog_workspace(&request.scope_id)
+        && let Ok(store) = window
+            .state::<Result<crate::persistence::Store, crate::persistence::Error>>()
+            .inner()
+    {
+        store
+            .forget_workspace(workspace)
+            .await
+            .map_err(|_| DeviceError::Unavailable)?;
+    }
+    device.clear(&request.scope_id)?;
     if let Ok(scope) = uuid::Uuid::parse_str(&request.scope_id) {
         window
             .state::<crate::analysis::run::Registry>()
@@ -121,11 +142,17 @@ pub async fn discover_device_files(
     if window.label() != "main" {
         return Err(DeviceError::PermissionDenied);
     }
-    let Some(work) =
-        window
-            .state::<DeviceState>()
-            .start(&request.scope_id, request.request_id, None)?
-    else {
+    let library = window
+        .state::<super::library::LibraryDevice>()
+        .0
+        .owns_scope(&request.scope_id);
+    let device = super::library::scoped(&window, &request.scope_id);
+    let read = if library {
+        Some(window.state::<DeviceState>().mutation_read_lease()?)
+    } else {
+        None
+    };
+    let Some(work) = device.start(&request.scope_id, request.request_id, None)? else {
         return Ok(crate::device::Discovery::cancelled());
     };
     if let Ok(scope) = uuid::Uuid::parse_str(&request.scope_id) {
@@ -136,9 +163,24 @@ pub async fn discover_device_files(
     }
     tauri::async_runtime::spawn_blocking(move || {
         let store = window.state::<Result<crate::persistence::Store, crate::persistence::Error>>();
-        window
-            .state::<DeviceState>()
-            .discover_and_reconcile(work, Some(&store))
+        let _read = read;
+        if library {
+            device.reconcile_discovery(work, Some(&store), false)
+        } else {
+            let result = device.discover_and_reconcile(work, Some(&store))?;
+            if let Ok(id) = uuid::Uuid::parse_str(&request.scope_id)
+                && let Ok(source) = device.library_registration(id)
+                && source
+                    .items
+                    .first()
+                    .is_some_and(|(object, _, _)| object.is_empty())
+                && let Ok(store) = store.inner()
+            {
+                tauri::async_runtime::block_on(store.remember_workspace(source))
+                    .map_err(|_| DeviceError::Unavailable)?;
+            }
+            Ok(result)
+        }
     })
     .await
     .map_err(|_| DeviceError::Unavailable)?
@@ -152,9 +194,7 @@ pub fn cancel_device_operation(
     if window.label() != "main" {
         return Err(DeviceError::PermissionDenied);
     }
-    window
-        .state::<DeviceState>()
-        .cancel(&request.scope_id, request.request_id)
+    super::library::scoped(&window, &request.scope_id).cancel(&request.scope_id, request.request_id)
 }
 
 #[derive(Deserialize)]
@@ -220,7 +260,7 @@ pub fn read_device_listing_page(
     if window.label() != "main" {
         return Err(DeviceError::PermissionDenied);
     }
-    window.state::<DeviceState>().listing_page(
+    super::library::scoped(&window, &request.scope_id).listing_page(
         &request.scope_id,
         request.generation,
         request.offset,

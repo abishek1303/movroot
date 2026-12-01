@@ -38,6 +38,7 @@
       let cancel;
       let calls = 0;
       let analysisDelay = 120;
+      let credentialsConfigured = location.hash.includes("visual");
       const results = fileNames.map((name, index) => ({
         id: ids[index],
         version: generation,
@@ -89,14 +90,52 @@
           const { request } = args;
           events.push({ command, request });
           switch (command) {
+            case "register_library_scope":
+              return null;
+            case "list_library_sources":
+              return {
+                rows: [
+                  {
+                    id: first,
+                    workspace: first,
+                    label: "Entertainment",
+                    kind: "Folder",
+                    status: "Reconnect to sync",
+                    updated: null,
+                  },
+                ],
+                count: 1,
+              };
+            case "list_library_files":
+              return {
+                rows: (request.offset
+                  ? results.slice(1, 2)
+                  : results.slice(0, 1)
+                ).map((item) => ({
+                  id: item.id,
+                  name: item.name,
+                  source: item.workspaceLabel,
+                  workspace: item.workspace,
+                  version: item.version,
+                  result: item.result,
+                  updated: 1,
+                  status: "Indexed",
+                })),
+                count: 51,
+              };
             case "search_workspaces":
               return workspaces;
             case "muse_ember_key_status":
               return {
                 sessionId: session,
-                source: "secureStore",
+                source: credentialsConfigured ? "secureStore" : "missing",
                 remainingDispatches: 20,
               };
+            case "set_muse_ember_key":
+              if (request.key !== "LLM_123_fixture")
+                throw { code: "authentication" };
+              credentialsConfigured = true;
+              return null;
             case "ask_movroot":
               calls++;
               if (request.question === "cancel me")
@@ -345,12 +384,57 @@
         try {
           await wait(() => button("Choose folder"), "initial organizer");
           if (!location.hash.includes("visual")) {
+            await wait(
+              () => $("dialog[open] #onboarding-key"),
+              "missing-key onboarding",
+            );
+            const key = $("#onboarding-key");
+            assert(
+              key.type === "password",
+              "Onboarding exposed the entered key",
+            );
+            button("Show key").click();
+            await wait(() => key.type === "text", "reveal entered key");
+            key.value = "invalid_fixture";
+            button("Validate and save").click();
+            await wait(
+              () => $("dialog[open]")?.textContent.includes("Meta rejected"),
+              "rejected key message",
+            );
+            key.value = "LLM_123_fixture";
+            button("Validate and save").click();
+            await wait(
+              () => !$("#onboarding-key") && credentialsConfigured,
+              "onboarding save",
+            );
             button("Choose folder").click();
             await wait(
               () => $('[aria-label="notes.txt"] input'),
               "organizer file",
             );
             const checked = $('[aria-label="notes.txt"] input').checked;
+            nav("Library").click();
+            await wait(() => visible($(".library-table")), "library table");
+            await wait(
+              () => $(".library-table").textContent.includes(fileNames[0]),
+              "first Library page",
+            );
+            assert(
+              $(".library-controls button").getAttribute("aria-pressed") ===
+                "true",
+              "Library did not default to Files",
+            );
+            $('.library-table [aria-label="Next page"]').click();
+            await wait(
+              () => $(".library-table").textContent.includes(fileNames[1]),
+              "second Library page",
+            );
+            button("Sources").click();
+            await wait(
+              () =>
+                $(".library-table").textContent.includes("Reconnect to sync"),
+              "source status",
+            );
             nav("Search").click();
             await wait(
               () =>
@@ -571,7 +655,7 @@
           await wait(
             () =>
               $("dialog[open]")?.textContent.includes(
-                "current processing allowance",
+                "You can remove the source from Library",
               ),
             "pre-picker disclosure",
           );
@@ -657,7 +741,13 @@
               recorded("start_file_analysis_run").length === 2,
             "folder analysis started automatically",
           );
-          $("dialog[open] .search-ingestion-progress button").click();
+          Array.from(
+            document.querySelectorAll(
+              "dialog[open] .search-ingestion-progress button",
+            ),
+          )
+            .find((button) => button.textContent.trim() === "Cancel")
+            .click();
           await wait(
             () =>
               $(".search-notice")?.textContent.includes("Analysis cancelled"),

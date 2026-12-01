@@ -1,3 +1,11 @@
+import { LibraryScreen } from "../features/library/ui/LibraryScreen";
+import {
+  releaseSpendingLimit,
+  restoreActiveWorkspace,
+  workflowSelection,
+  tauriLibrary,
+} from "../infrastructure/persistence/tauri-library";
+import { KeyOnboarding } from "../features/inference/ui/KeyOnboarding";
 import { createSearchIngestion } from "../features/search/application/ingestion";
 import type { DeviceScope } from "../features/discovery/application/contracts";
 import { SearchScreen } from "../features/search/ui/SearchScreen";
@@ -20,7 +28,7 @@ import { useEffect, useRef, useState } from "react";
 import { createFileAnalysis } from "../features/file-analysis/application/run";
 import { tauriFileAnalysisRun } from "../infrastructure/inference/tauri-file-analysis-run";
 import { InferencePanel } from "../features/inference/ui/InferencePanel";
-import { createMuseEmber } from "../infrastructure/inference/muse-ember";
+import type { InferenceProvider } from "../features/inference/application/provider";
 import { createMuseConnection } from "../infrastructure/inference/tauri-muse-transport";
 import { DiscoveryScreen } from "../features/discovery/ui/DiscoveryScreen";
 import { HistoryScreen } from "../features/history/ui/HistoryScreen";
@@ -34,10 +42,14 @@ const fileAnalysis = createFileAnalysis(
   tauriFileAnalysisRun,
   tauriFileAnalysisPersistence,
 );
-const provider = createMuseEmber(muse.send);
+const developmentProvider = import.meta.env.DEV
+  ? import("../infrastructure/inference/muse-ember").then(
+      ({ createMuseEmber }) => createMuseEmber(muse.send),
+    )
+  : undefined;
 const search = createSearch(createTauriSearch(muse));
 const ingestSearch = createSearchIngestion(tauriDevice, fileAnalysis);
-const tabs = ["organize", "search", "history"] as const;
+const tabs = ["organize", "search", "library", "history"] as const;
 
 const imageSubmissionKey = "movroot.analysis.image-submission.v1";
 
@@ -52,10 +64,69 @@ function loadImageMode(): ImageMode {
 }
 
 export function App() {
+  const [provider, setProvider] = useState<InferenceProvider>();
+  useEffect(() => {
+    let current = true;
+    void developmentProvider
+      ?.then((value) => {
+        if (current) setProvider(value);
+      })
+      .catch(() => {});
+    return () => {
+      current = false;
+    };
+  }, []);
   const [imageMode] = useState(loadImageMode);
   const [budget, setBudget] = useState<number>(
-    fileAnalysisPolicy.defaultBudget,
+    import.meta.env.DEV ? fileAnalysisPolicy.defaultBudget : 0,
   );
+  const [budgetError, setBudgetError] = useState("");
+  const [limitDraft, setLimitDraft] = useState("");
+  useEffect(() => {
+    let current = true;
+    void releaseSpendingLimit()
+      .then((value) => {
+        if (current) {
+          setBudget(value);
+          setLimitDraft(value ? String(value / 1_000_000_000) : "");
+        }
+      })
+      .catch(() => {});
+    return () => {
+      current = false;
+    };
+  }, []);
+
+  async function saveLimit() {
+    const value = Number(limitDraft);
+    const nanos = Math.round(value * 1_000_000_000);
+    if (
+      !Number.isSafeInteger(nanos) ||
+      value < 0 ||
+      (value > 0 && nanos === 0)
+    ) {
+      setBudgetError("Enter a valid USD amount or leave the field blank.");
+      return;
+    }
+    try {
+      setBudget(await releaseSpendingLimit(nanos));
+      setBudgetError(
+        nanos ? "Spending limit saved." : "Spending limit removed.",
+      );
+    } catch {
+      setBudgetError("Could not save the spending limit.");
+    }
+  }
+
+  const sourceOperation = useRef(false);
+  function beginSourceOperation() {
+    if (sourceOperation.current) return undefined;
+    sourceOperation.current = true;
+    return () => {
+      sourceOperation.current = false;
+    };
+  }
+
   const filesystem = useExecution(tauriExecution);
   const picker = useRef<{
     open(parentRunId?: string, organization?: OrganizationIntent): void;
@@ -212,6 +283,7 @@ export function App() {
           </button>
         </div>
       </header>
+      <KeyOnboarding credentials={muse.credentials} />
       <main className="app-content">
         {settingsOpen && (
           <section
@@ -243,6 +315,33 @@ export function App() {
                 new URLSearchParams(window.location.search).has("diagnostics")
               }
             />
+            <form
+              className="appearance-fields"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void saveLimit();
+              }}
+            >
+              <h3>AI spending</h3>
+              <label className="appearance-label" htmlFor="spending-limit">
+                Optional spending limit (USD)
+              </label>
+              <input
+                id="spending-limit"
+                type="number"
+                min="0"
+                step="any"
+                placeholder="No limit"
+                value={limitDraft}
+                onChange={(event) => setLimitDraft(event.target.value)}
+              />
+              <button type="submit">Save limit</button>
+              <small>
+                Includes recorded usage estimates and outstanding requests
+                across launches.
+              </small>
+              {budgetError && <p role="status">{budgetError}</p>}
+            </form>
             <section className="appearance-fields" aria-label="Appearance">
               <h3>Appearance</h3>
               <span className="appearance-label">Theme</span>
@@ -308,7 +407,10 @@ export function App() {
             analysis={fileAnalysis}
             configuredImageMode={imageMode}
             budget={budget}
-            onBudgetChange={setBudget}
+            onBudgetChange={import.meta.env.DEV ? setBudget : undefined}
+            onRegisterSource={tauriLibrary.register}
+            restoreWorkspace={restoreActiveWorkspace}
+            workflowSelection={workflowSelection}
             organization={tauriOrganization}
             filesystem={filesystem}
             onHistoryChange={() =>
@@ -328,16 +430,68 @@ export function App() {
             onScope={setSearchScope}
             catalogRevision={historyRevision}
             allowance={budget}
-            onChooseFolder={async (files, run) =>
-              (await picker.current?.ingestSearch(files, run)) ?? "unavailable"
-            }
+            onChooseFolder={async (files, run) => {
+              const release = beginSourceOperation();
+              if (!release) return "unavailable";
+              try {
+                return (
+                  (await picker.current?.ingestSearch(files, run)) ??
+                  "unavailable"
+                );
+              } finally {
+                release();
+              }
+            }}
             ingest={(scope, files, signal, progress) =>
-              ingestSearch(scope, files, imageMode, budget, signal, progress)
+              ingestSearch(
+                scope,
+                files,
+                imageMode,
+                budget,
+                signal,
+                progress,
+                tauriLibrary.register,
+                !import.meta.env.DEV,
+              )
             }
             onRestoreFolder={async (workspace) =>
               (await picker.current?.openSearch(workspace)) ?? "unavailable"
             }
             onConfigure={() => setSettingsOpen(true)}
+          />
+        </div>
+        <div hidden={settingsOpen || tab !== "library"}>
+          <LibraryScreen
+            active={tab === "library" && !settingsOpen}
+            port={tauriLibrary}
+            beginOperation={beginSourceOperation}
+            revision={historyRevision}
+            onChange={() => setHistoryRevision((revision) => revision + 1)}
+            allowance={budget}
+            motion={motionEnabled}
+            pick={async (files, workspace) => {
+              const result = await tauriDevice.selectScope(
+                workspace,
+                files,
+                true,
+              );
+              if (!result.ok) throw new Error(result.error);
+              return result.value.status === "selected"
+                ? result.value.scope
+                : undefined;
+            }}
+            ingest={(scope, files, signal, progress, register) =>
+              ingestSearch(
+                scope,
+                files,
+                imageMode,
+                budget,
+                signal,
+                progress,
+                register ? tauriLibrary.register : undefined,
+                true,
+              )
+            }
           />
         </div>
         {tab === "history" && (

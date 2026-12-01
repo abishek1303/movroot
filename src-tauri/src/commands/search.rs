@@ -46,10 +46,7 @@ pub(crate) async fn ask_movroot(
     authorized(&window)?;
     let state = window.state::<State>();
     let (lease, cancel) = state.begin(request.session_id, request.request_id)?;
-    if request
-        .allowance
-        .is_some_and(|value| !crate::analysis::POLICY.budgets.contains(&value))
-    {
+    if request.allowance.is_some_and(|value| value < 0) {
         return Err(Failure::new("invalidRequest"));
     }
     let store = window.state::<Result<Store, Error>>();
@@ -79,6 +76,7 @@ pub(crate) async fn ask_movroot(
         request.workspace,
         request.question.trim(),
         request.allowance,
+        false,
     )
     .await
 }
@@ -101,23 +99,48 @@ pub(crate) async fn search_file_action(
         return Err(DeviceError::PermissionDenied);
     }
     let store = window.state::<Result<Store, Error>>();
+    let store = store
+        .inner()
+        .as_ref()
+        .map_err(|_| DeviceError::Unavailable)?;
     let item = store
-        .as_ref()
-        .as_ref()
-        .map_err(|_| DeviceError::Unavailable)?
         .search_file(request.id, request.version, request.result)
         .await
         .map_err(|_| DeviceError::Unavailable)?
         .ok_or(DeviceError::ResourceChanged)?;
+    perform_action(window.clone(), store, item, request.action).await
+}
+
+pub(crate) async fn perform_action(
+    window: WebviewWindow,
+    store: &Store,
+    item: crate::persistence::search::Evidence,
+    action: Action,
+) -> Result<Response, DeviceError> {
+    let _modal = super::file_analysis::ReviewSlot::acquire()?;
+    let _workspace_read = window.state::<DeviceState>().mutation_read_lease()?;
+    let path = store
+        .registered_file_path(item.workspace.to_string(), item.object.clone())
+        .await
+        .map_err(|_| DeviceError::Unavailable)?;
     let _read = crate::device::resources::READS
         .acquire()
         .await
         .map_err(|_| DeviceError::Unavailable)?;
     tauri::async_runtime::spawn_blocking(move || {
-        window
-            .state::<DeviceState>()
-            .search_action(&item, request.action)
-            .map(Response::new)
+        let device = window.state::<DeviceState>();
+        let auxiliary = window.state::<super::library::LibraryDevice>();
+        match path {
+            Some(path) => device.registered_action(&item, std::path::Path::new(&path), action),
+            None => device.search_action(&item, action).or_else(|error| {
+                if error == DeviceError::ScopeInactive {
+                    auxiliary.0.search_action(&item, action)
+                } else {
+                    Err(error)
+                }
+            }),
+        }
+        .map(Response::new)
     })
     .await
     .map_err(|_| DeviceError::Unavailable)?

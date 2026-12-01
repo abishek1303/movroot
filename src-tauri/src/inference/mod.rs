@@ -260,12 +260,21 @@ impl Lease<'_> {
         }
     }
 
+    #[cfg(any(dev, test))]
     pub fn dispatch(&self) -> Result<(), Failure> {
+        self.dispatch_inner(true)
+    }
+
+    pub(crate) fn dispatch_search(&self) -> Result<(), Failure> {
+        self.dispatch_inner(false)
+    }
+
+    fn dispatch_inner(&self, diagnostic: bool) -> Result<(), Failure> {
         let mut session = self.state.0.lock().unwrap();
         if session.id != Some(self.id) || session.cancellation.is_none() {
             return Err(Failure::new("cancelled"));
         }
-        if session.dispatches >= self.state.1 {
+        if diagnostic && session.dispatches >= self.state.1 {
             return Err(Failure::new("budgetExceeded"));
         }
         let recovery_delay = session.recovery.delay(Instant::now());
@@ -285,7 +294,9 @@ impl Lease<'_> {
         if !session.recovery.claim(Instant::now()) {
             return Err(Failure::new("rateLimited"));
         }
-        session.dispatches += 1;
+        if diagnostic {
+            session.dispatches += 1;
+        }
         session.last_start = Some(Instant::now());
         Ok(())
     }

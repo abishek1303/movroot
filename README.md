@@ -1,27 +1,23 @@
 # Movroot
 
-Movroot organizes files from a folder you choose. Choose Folder, select files, Analyze, then Organize. Choose Complete to accept all eligible suggested moves and renames. You can edit or exclude suggestions first. History shows recorded results and offers Undo when the original workspace and verified filesystem state still match.
+Movroot helps you understand, search, and organize files on your computer. It uses your own Meta Model API key.
 
-Analyze sends selected supported files to Meta Model API unless compatible results are already cached. Organize sends selected eligible summaries, permitted filename cues and folder labels. Use the AI charges control to choose an analysis allowance and review estimates and outstanding exposure. API keys are configured in Settings.
+## Install and connect
 
-Use the pinned toolchains and commands in [Architecture](ARCHITECTURE.md#development-and-verification). See the [completion checklist](docs/product-completion-checklist.md) for verification by platform and the separately tracked installed and live acceptance gates.
+- **macOS Apple Silicon** — Open the DMG, drag Movroot to Applications, then open it from Applications. Image integrity, mounting, and the app signature were verified on macOS 26.6.2 for version 0.2.0. Clean-user launch is unverified. The app is ad-hoc signed and unnotarized, so Gatekeeper may block a downloaded copy.
+- **Windows x64** — Windows installation and runtime support are unverified. The current-user installer configuration obtains WebView2 online if the runtime is missing.
+- In Movroot, select **Get an API key** to open the [Meta Model API dashboard](https://dev.meta.ai/). Create a project key with access to Muse Ember, paste it into Movroot, and select **Validate and save**. **Use offline** opens local features. To rotate or remove a key, open **Settings**.
 
-## Ask Movroot
+## Use Movroot
 
-Open **Search** and ask a question about the files you’ve analyzed. **All files**
-searches saved analysis across workspaces. Choose a workspace to narrow the
-question. Answers link to supporting files, with details, Open and Show in
-folder actions. Results from an inactive workspace use saved evidence and may
-require choosing the original folder again.
+1. **Organize** — Choose a folder, select files, and select **Analyze**. Open **Organize** to review or edit suggestions. Choose **Accept changes** and review the confirmation before Movroot applies edits. Open **History** to inspect a run or undo verified changes.
+2. **Search** — Ask a question in the footer. Choose all files or a specific workspace. Open the supporting files to check the answer. Add files or a folder from the scope menu to analyze that context.
+3. **Library** — Use **Files** to find analyzed files and **Sources** to rescan or remove sources. Adding a source authorizes analysis and sync while Movroot is open. In Organize, use **Keep this folder synced with Library** to enable ongoing analysis of that folder. Removing a source leaves physical files intact. Older workspaces may ask you to reconnect.
 
-Choose **Add folder** or **Add files** from the Search scope menu. Confirm the
-processing allowance disclosure, then make your selection in the native picker.
-Analysis starts automatically and Search shows progress in a dialog. It reuses
-saved analyses where possible. You can also submit a draft question after
-analysis within the same allowance. Individual files must come from one folder.
+## Data and charges
 
-The Search button submits your question and a bounded selection of eligible
-saved summaries to Meta Model API. The screen displays the estimated question
-cost when Meta reports usage. Sensitive and held analyses and explicitly
-excluded files are omitted. If an answer needs facts beyond the saved
-analysis, Movroot reports the missing evidence.
+Movroot stores keys in macOS Keychain or Windows Credential Manager. The catalog, analysis, and operation history are saved locally. File analysis sends supported content to Meta. Search sends your question and eligible summaries. Organization sends eligible summaries and permitted file or folder labels. Meta’s data and billing terms apply. Settings offers an optional limit covering recorded usage estimates and outstanding requests. Local sync updates the catalog. Moving and renaming files require your approval.
+
+## Development
+
+See [Architecture](ARCHITECTURE.md#development-and-verification) for build prerequisites and [Meta Model API integration](docs/meta-api.md) for provider details.

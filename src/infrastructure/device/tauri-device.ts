@@ -14,7 +14,17 @@ function normalizeError(value: unknown) {
   return error.success ? error.data : "transportError";
 }
 
-let activeScope: { scopeId: string; requestId: number } | undefined;
+const scopes = new Map<string, { scopeId: string; requestId: number }>();
+let foreground: string | undefined;
+let library: string | undefined;
+
+export function trackScope(scopeId: string, auxiliary: boolean) {
+  const previous = auxiliary ? library : foreground;
+  if (previous) scopes.delete(previous);
+  if (auxiliary) library = scopeId;
+  else foreground = scopeId;
+  scopes.set(scopeId, { scopeId, requestId: 0 });
+}
 
 export async function runScopedDeviceOperation<T>(
   scopeId: Parameters<DeviceAdapter["discover"]>[0],
@@ -22,7 +32,8 @@ export async function runScopedDeviceOperation<T>(
   execute: (request: { scopeId: string; requestId: number }) => Promise<T>,
 ) {
   if (signal.aborted) throw "cancelled";
-  if (activeScope?.scopeId !== scopeId) throw "scopeInactive";
+  const activeScope = scopes.get(scopeId);
+  if (!activeScope) throw "scopeInactive";
   const request = { scopeId, requestId: ++activeScope.requestId };
   const cancel = () => {
     void invoke("cancel_device_operation", { request }).catch(() => undefined);
@@ -36,15 +47,18 @@ export async function runScopedDeviceOperation<T>(
 }
 
 export const tauriDevice: DeviceAdapter = {
-  async selectScope(workspaceId, files) {
+  async selectScope(workspaceId, files, auxiliary) {
     try {
       const response = selectionSchema.safeParse(
         await invoke("select_device_scope", {
-          request: files ? { files: true } : workspaceId ? { workspaceId } : {},
+          request: {
+            ...(files ? { files: true } : workspaceId ? { workspaceId } : {}),
+            ...(auxiliary ? { library: true } : {}),
+          },
         }),
       );
       if (response.success && response.data.status === "selected") {
-        activeScope = { scopeId: response.data.scope.scopeId, requestId: 0 };
+        trackScope(response.data.scope.scopeId, Boolean(auxiliary));
       }
       return response.success
         ? { ok: true, value: response.data }
@@ -54,10 +68,10 @@ export const tauriDevice: DeviceAdapter = {
     }
   },
 
-  async discover(scopeId, signal) {
+  async discover(scopeId, signal, overviewOnly) {
     if (signal.aborted) return { ok: false, error: "cancelled" };
-    if (activeScope?.scopeId !== scopeId)
-      return { ok: false, error: "scopeInactive" };
+    const activeScope = scopes.get(scopeId);
+    if (!activeScope) return { ok: false, error: "scopeInactive" };
     const request = { scopeId, requestId: ++activeScope.requestId };
     const cancel = () => {
       void invoke("cancel_device_operation", { request }).catch(
@@ -70,6 +84,9 @@ export const tauriDevice: DeviceAdapter = {
         await invoke("discover_device_files", { request }),
       );
       const { generation, nextOffset, ...listing } = response;
+      if (overviewOnly && listing.fileCount !== undefined) {
+        return { ok: true, value: { ...listing, generation } };
+      }
       let next = nextOffset;
       while (next !== undefined) {
         if (signal.aborted) return { ok: false, error: "cancelled" };
@@ -85,10 +102,7 @@ export const tauriDevice: DeviceAdapter = {
         );
         if (
           page.files.length + (page.directories?.length ?? 0) === 0 ||
-          page.files.length + (page.directories?.length ?? 0) > 256 ||
-          (listing.directories?.length ?? 0) + (page.directories?.length ?? 0) >
-            40_001 ||
-          listing.files.length + page.files.length > 10_000
+          page.files.length + (page.directories?.length ?? 0) > 256
         )
           return { ok: false, error: "transportError" };
         listing.files.push(...page.files);
@@ -140,8 +154,8 @@ export const tauriDevice: DeviceAdapter = {
 
   async readFile(scopeId, fileId, maxBytes, signal) {
     if (signal.aborted) return { ok: false, error: "cancelled" };
-    if (activeScope?.scopeId !== scopeId)
-      return { ok: false, error: "scopeInactive" };
+    const activeScope = scopes.get(scopeId);
+    if (!activeScope) return { ok: false, error: "scopeInactive" };
     if (
       !fileIdSchema.safeParse(fileId).success ||
       !Number.isSafeInteger(maxBytes) ||
@@ -184,9 +198,9 @@ export const tauriDevice: DeviceAdapter = {
       });
       if (
         (response === null || response === undefined) &&
-        activeScope?.scopeId === scopeId
+        scopes.has(scopeId)
       ) {
-        activeScope = undefined;
+        scopes.delete(scopeId);
       }
       return response === null || response === undefined
         ? { ok: true, value: undefined }

@@ -29,6 +29,7 @@ import { Flip, gsap, useGSAP } from "../../../components/motion/engine";
 import {
   useCallback,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -105,9 +106,12 @@ export function FileAnalysisPanel({
   onConfigure,
   scope,
   files,
+  initialSelection,
+  onSelectionChange,
   directories,
   generation,
   parentRunId,
+  autoResume,
   deviceBusy,
   review,
   onReview,
@@ -121,6 +125,7 @@ export function FileAnalysisPanel({
   configuredImageMode,
   budget,
   onBudgetChange,
+  onRegisterSource,
   onPreview,
   preview,
   onPreviewError,
@@ -142,9 +147,12 @@ export function FileAnalysisPanel({
   onExecute?: (action: ExecutionAction) => Promise<void>;
   generation?: string;
   parentRunId?: string;
+  autoResume?: boolean;
   onConfigure: () => void;
   scope: ScopeId;
   files: Discovery["files"];
+  initialSelection?: FileId[];
+  onSelectionChange?: (selected: FileId[]) => void;
   directories?: Discovery["directories"];
   deviceBusy: boolean;
   review: boolean;
@@ -158,6 +166,7 @@ export function FileAnalysisPanel({
   configuredImageMode: ImageMode;
   budget: number;
   onBudgetChange?: (budget: number) => void;
+  onRegisterSource?: (scope: ScopeId) => Promise<void>;
   folder: string;
   onPreview: (id: FileId, name: string) => void;
   preview?: { url: string; fileId: FileId };
@@ -167,9 +176,10 @@ export function FileAnalysisPanel({
   const [selected, setSelection] = useState<Set<FileId>>(
     () =>
       new Set(
-        files.length <= fileAnalysisPolicy.selection
-          ? files.map(({ fileId }) => fileId)
-          : [],
+        initialSelection ??
+          (files.length <= fileAnalysisPolicy.selection
+            ? files.map(({ fileId }) => fileId)
+            : []),
       ),
   );
   const selection = useMemo(
@@ -370,6 +380,23 @@ export function FileAnalysisPanel({
   const [paidRetries, setPaidRetries] = useState(new Set<FileId>());
   const [retryPage, setRetryPage] = useState(0);
 
+  const [keepSynced, setKeepSynced] = useState(false);
+
+  async function analyzeSelection() {
+    if (keepSynced && onRegisterSource) {
+      try {
+        await onRegisterSource(scope);
+        onHistoryChange();
+      } catch {
+        setMessage(
+          "Could not enable synchronization for this folder. Try again or analyze without syncing.",
+        );
+        return;
+      }
+    }
+    await startAnalysis(pendingSelection, selection);
+  }
+
   async function startAnalysis(ids = selection, cohort = ids) {
     if (parentRunId && !continuation) return;
     if (continuation) {
@@ -463,16 +490,33 @@ export function FileAnalysisPanel({
     );
   }
 
+  const resumed = useRef<string | undefined>(undefined);
+  const resumeSafely = useEffectEvent((ids: FileId[]) => {
+    void startAnalysis(ids, ids);
+  });
+  useEffect(() => {
+    if (
+      !autoResume ||
+      !parentRunId ||
+      resumed.current === parentRunId ||
+      !continuation?.eligible.length ||
+      deviceBusy ||
+      review
+    )
+      return;
+    resumed.current = parentRunId;
+    resumeSafely(continuation.eligible);
+  }, [autoResume, parentRunId, continuation, deviceBusy, review]);
+
   function updateSelection(ids: FileId[], checked: boolean) {
     changedSelection.current = ids.length === 1 ? ids[0] : undefined;
-    setSelection((previous) => {
-      const next = new Set(previous);
-      for (const id of ids) {
-        if (checked) next.add(id);
-        else next.delete(id);
-      }
-      return next;
-    });
+    const next = new Set(selected);
+    for (const id of ids) {
+      if (checked) next.add(id);
+      else next.delete(id);
+    }
+    setSelection(next);
+    onSelectionChange?.([...next]);
   }
 
   const usage = analysis.usage();
@@ -983,10 +1027,20 @@ export function FileAnalysisPanel({
         <div className="analysis-preparation">
           {discovering && !configure && (
             <div className="analysis-cta">
+              {onRegisterSource && (
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={keepSynced}
+                    onChange={(event) => setKeepSynced(event.target.checked)}
+                  />
+                  Keep this folder synced with Library
+                </label>
+              )}
               <button
                 className="primary"
                 disabled={deviceBusy || !selection.length}
-                onClick={() => void startAnalysis(pendingSelection, selection)}
+                onClick={() => void analyzeSelection()}
               >
                 Analyze <span aria-hidden="true">→</span>
               </button>
@@ -1047,6 +1101,12 @@ export function FileAnalysisPanel({
               {withCaveats > 0 && <li>{withCaveats} with analysis caveats</li>}
             </ul>
           )}
+        {onRegisterSource && (
+          <p>
+            Syncing a folder sends supported new and changed files from the
+            entire folder to Ember while Movroot is open.
+          </p>
+        )}
         <p>
           {selection.length - pendingSelection.length} selected files with
           results ({selectedCached} restored) · {pendingSelection.length}{" "}

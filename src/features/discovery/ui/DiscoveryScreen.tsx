@@ -11,6 +11,7 @@ import type { FileAnalysis } from "../../file-analysis/application/run";
 import { FileAnalysisPanel } from "../../file-analysis/ui/FileAnalysisPanel";
 import {
   useEffect,
+  useEffectEvent,
   useImperativeHandle,
   useRef,
   useState,
@@ -25,6 +26,9 @@ export function DiscoveryScreen({
   configuredImageMode,
   budget,
   onBudgetChange,
+  onRegisterSource,
+  restoreWorkspace,
+  workflowSelection,
   organization,
   motionEnabled,
   onConfigure,
@@ -38,6 +42,23 @@ export function DiscoveryScreen({
   configuredImageMode: ImageMode;
   budget: number;
   onBudgetChange?: (budget: number) => void;
+  workflowSelection?: (
+    scope: DeviceScope["scopeId"],
+    generation: string,
+    selected?: FileId[],
+  ) => Promise<FileId[] | null>;
+  restoreWorkspace?: () => Promise<
+    | {
+        workspace: string;
+        analysis: string | null;
+        plan: string | null;
+        proposal: string | null;
+        resumeAnalysis: boolean;
+        scope?: DeviceScope;
+      }
+    | undefined
+  >;
+  onRegisterSource?: (scope: DeviceScope["scopeId"]) => Promise<void>;
   organization: OrganizationPort;
   motionEnabled: boolean;
   onConfigure: () => void;
@@ -75,7 +96,10 @@ export function DiscoveryScreen({
   const [listingVersion, setListingVersion] = useState(0);
   const [organizationIntent, setOrganizationIntent] =
     useState<OrganizationIntent>();
+  const [resumeAnalysis, setResumeAnalysis] = useState(false);
   const [parentRunId, setParentRunId] = useState<string>();
+  const [initialSelection, setInitialSelection] = useState<FileId[]>();
+  const selectionWrite = useRef(Promise.resolve());
   const [listing, setListing] = useState<Discovery>();
   const [discoveredCount, setDiscoveredCount] = useState<number>();
 
@@ -167,7 +191,18 @@ export function DiscoveryScreen({
         "Discovery failed. Any displayed files are from the previous scan.",
       );
     } else {
-      if (!preserveReview) setReview(false);
+      if (!preserveReview) {
+        const saved =
+          result.value.generation && workflowSelection
+            ? await workflowSelection(
+                target.scopeId,
+                result.value.generation,
+              ).catch(() => null)
+            : null;
+        if (request !== revision.current) return;
+        setInitialSelection(saved ?? undefined);
+        setReview(false);
+      }
       setListing(result.value);
       if (!preserveReview) {
         setListingVersion((value) => value + 1);
@@ -186,6 +221,55 @@ export function DiscoveryScreen({
       return result.value;
     }
   }
+
+  const restoreOnStartup = useEffectEvent(async (cancelled: () => boolean) => {
+    if (!restoreWorkspace) return;
+    try {
+      const saved = await restoreWorkspace();
+      if (!saved || cancelled()) return;
+      const intent =
+        saved.plan || saved.proposal
+          ? {
+              workspaceId: saved.workspace,
+              plan: saved.plan ?? undefined,
+              parent: saved.proposal ?? undefined,
+            }
+          : undefined;
+      setResumeAnalysis(saved.resumeAnalysis && !intent);
+      if (!saved.scope) {
+        setPendingHistory(intent ?? { workspaceId: saved.workspace });
+        setParentRunId(saved.analysis ?? undefined);
+        setStatus("Reconnect the last workspace to resume.");
+        return;
+      }
+      setScope(saved.scope);
+      const opened = await discover(saved.scope);
+      if (cancelled() || opened?.workspaceId !== saved.workspace) return;
+      setParentRunId(saved.analysis ?? undefined);
+      if (intent) {
+        setOrganizationIntent(intent);
+        setReview(true);
+      } else if (saved.analysis) {
+        setDiscoveredCount(undefined);
+        setStatus(
+          "Analysis restored. Review saved results or resume the remaining files.",
+        );
+      }
+    } catch {
+      // Initial page load may race native session readiness. The regular picker stays available.
+    }
+  });
+  useEffect(() => {
+    let cancelled = false;
+    const timer = window.setTimeout(
+      () => void restoreOnStartup(() => cancelled),
+      400,
+    );
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, []);
 
   useImperativeHandle(pickerRef, () => ({
     open(parentRunId, intent) {
@@ -304,21 +388,17 @@ export function DiscoveryScreen({
     const request = ++revision.current;
     setSelecting(true);
     setStatus("");
-    const result = await device.selectScope(searchWorkspace, ingestion?.files);
+    const result = await device.selectScope(
+      searchWorkspace,
+      ingestion?.files,
+      Boolean(ingestion),
+    );
     setSelecting(false);
     if (request !== revision.current) return;
     if (!result.ok) {
       setStatus("Could not authorize the selected folder.");
       return "unavailable";
     } else if (result.value.status === "selected") {
-      setOutcome(false);
-      discardPreview();
-      setListing(undefined);
-      setReview(false);
-      setScope(ingestion ? undefined : result.value.scope);
-      setParentRunId(parentRunId);
-      setOrganizationIntent(undefined);
-      setPendingHistory(intent?.workspaceId ? intent : undefined);
       if (ingestion) {
         setAnalysisBusy(true);
         try {
@@ -329,6 +409,15 @@ export function DiscoveryScreen({
         }
         return "selected";
       }
+      setOutcome(false);
+      discardPreview();
+      setListing(undefined);
+      setReview(false);
+      setScope(result.value.scope);
+      setParentRunId(parentRunId);
+      if (!parentRunId) setResumeAnalysis(false);
+      setOrganizationIntent(undefined);
+      setPendingHistory(intent?.workspaceId ? intent : undefined);
       const opened = await discover(result.value.scope);
       if (!opened) return "selected";
       if (intent?.workspaceId && opened.workspaceId !== intent.workspaceId) {
@@ -352,8 +441,15 @@ export function DiscoveryScreen({
         if (reversed) onHistoryChange();
         return;
       }
-      setOrganizationIntent(intent);
-      if (intent) setReview(true);
+      const reviewIntent =
+        intent?.plan ||
+        intent?.parent ||
+        intent?.inspectRun ||
+        intent?.closeStep
+          ? intent
+          : undefined;
+      setOrganizationIntent(reviewIntent);
+      if (reviewIntent) setReview(true);
       return "selected";
     } else {
       setStatus("Folder selection cancelled.");
@@ -502,7 +598,13 @@ export function DiscoveryScreen({
                 <button
                   type="button"
                   disabled={selecting || scanning}
-                  onClick={() => void selectFolder(undefined, pendingHistory)}
+                  onClick={() =>
+                    void selectFolder(
+                      parentRunId,
+                      pendingHistory,
+                      pendingHistory.workspaceId,
+                    )
+                  }
                 >
                   Choose original workspace
                 </button>
@@ -565,9 +667,24 @@ export function DiscoveryScreen({
                   onConfigure={onConfigure}
                   scope={scope.scopeId}
                   files={listing.files}
+                  initialSelection={initialSelection}
+                  onSelectionChange={(selected) => {
+                    const generation = listing.generation;
+                    if (!workflowSelection || !generation) return;
+                    selectionWrite.current = selectionWrite.current
+                      .then(async () => {
+                        await workflowSelection(
+                          scope.scopeId,
+                          generation,
+                          selected,
+                        );
+                      })
+                      .catch(() => {});
+                  }}
                   directories={listing.directories}
                   generation={listing.generation}
                   parentRunId={parentRunId}
+                  autoResume={resumeAnalysis}
                   deviceBusy={
                     selecting ||
                     reset ||
@@ -583,6 +700,7 @@ export function DiscoveryScreen({
                     if (!busy) onHistoryChange();
                   }}
                   onHistoryChange={onHistoryChange}
+                  onRegisterSource={onRegisterSource}
                   resetSignal={resetController.signal}
                   motionEnabled={motionEnabled}
                   onAnalysisStarted={() => setDiscoveredCount(undefined)}

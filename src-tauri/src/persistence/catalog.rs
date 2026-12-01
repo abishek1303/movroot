@@ -790,7 +790,7 @@ impl Store {
                  FROM files f JOIN workspaces w ON w.id=f.workspace_id WHERE w.root_key=?1 AND f.parent_key<>X''
                  AND NOT EXISTS(SELECT 1 FROM filesystem_steps s JOIN filesystem_runs r ON r.id=s.run_id
                     WHERE r.workspace_id=w.id AND s.file_id=f.id AND s.state IN ('intent','needsReview'))
-                 ORDER BY f.removed_at IS NOT NULL,f.id LIMIT 10001"
+                 ORDER BY f.removed_at IS NOT NULL,f.id"
             )?;
             let mut rows=query.query([key])?;
             let mut tracked=Vec::new();

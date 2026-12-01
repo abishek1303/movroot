@@ -10,8 +10,13 @@ export interface DeviceAdapter {
   selectScope(
     workspaceId?: string,
     files?: boolean,
+    library?: boolean,
   ): Promise<Result<ScopeSelection>>;
-  discover(scopeId: ScopeId, signal: AbortSignal): Promise<Result<Discovery>>;
+  discover(
+    scopeId: ScopeId,
+    signal: AbortSignal,
+    overviewOnly?: boolean,
+  ): Promise<Result<Discovery>>;
   readFile(
     scopeId: ScopeId,
     fileId: FileId,

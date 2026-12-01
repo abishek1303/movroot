@@ -37,8 +37,10 @@ export function createSearchIngestion(
     budget: number,
     signal: AbortSignal,
     onProgress: (progress: { total: number; completed: number }) => void,
+    register?: (scope: DeviceScope["scopeId"]) => Promise<void>,
+    overviewOnly = false,
   ): Promise<IngestionOutcome> => {
-    const found = await device.discover(scope.scopeId, signal);
+    const found = await device.discover(scope.scopeId, signal, overviewOnly);
     if (signal.aborted || (found.ok && found.value.status === "cancelled"))
       return { ready: 0, issue: "cancelled" };
     if (!found.ok || !found.value.generation || !found.value.workspaceId)
@@ -46,7 +48,15 @@ export function createSearchIngestion(
 
     const listing = found.value;
     const workspace = listing.workspaceId;
-    const total = listing.files.length;
+    if (register) {
+      try {
+        await register(scope.scopeId);
+      } catch {
+        return { workspace, ready: 0, issue: "unavailable" };
+      }
+    }
+    const wholeSource = overviewOnly && listing.fileCount !== undefined;
+    const total = listing.fileCount ?? listing.files.length;
     if (!total)
       return {
         workspace,
@@ -71,7 +81,8 @@ export function createSearchIngestion(
       {
         scope: scope.scopeId,
         generation: listing.generation,
-        ids: listing.files.map(({ fileId }) => fileId),
+        ids: wholeSource ? [] : listing.files.map(({ fileId }) => fileId),
+        wholeSource,
         imageMode,
         budget,
         resetSignal: signal,

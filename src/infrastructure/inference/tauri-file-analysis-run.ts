@@ -19,6 +19,7 @@ export const tauriFileAnalysisRun: AnalysisRunPort = {
     budgetNanos,
     parentRunId,
     retryIds,
+    wholeSource,
   ) {
     const sessionId = z.uuid().parse(await invoke("file_analysis_session"));
     const request = {
@@ -30,6 +31,7 @@ export const tauriFileAnalysisRun: AnalysisRunPort = {
       budgetNanos,
       parentRunId,
       retryIds,
+      wholeSource,
       startRequestId: ++nextStart,
     };
     const start = () => invoke("start_file_analysis_run", { request });

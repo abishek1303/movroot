@@ -62,6 +62,25 @@ export function createMuseConnection() {
       }
     },
 
+    async validate() {
+      if (!sessionId) return { ok: false, error: { code: "staleSession" } };
+      try {
+        await invoke("validate_muse_ember_key", { sessionId });
+        return { ok: true, value: undefined };
+      } catch (error) {
+        return { ok: false, error: normalize(error) };
+      }
+    },
+
+    async openDashboard() {
+      try {
+        await invoke("open_meta_key_dashboard");
+        return { ok: true, value: undefined };
+      } catch (error) {
+        return { ok: false, error: normalize(error) };
+      }
+    },
+
     async remove() {
       if (!sessionId) return { ok: false, error: { code: "staleSession" } };
       try {

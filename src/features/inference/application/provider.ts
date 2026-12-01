@@ -13,5 +13,7 @@ export interface CredentialStatus {
 export interface CredentialSettings {
   status(): Promise<Result<CredentialStatus>>;
   save(key: string): Promise<Result<void>>;
+  validate(): Promise<Result<void>>;
+  openDashboard(): Promise<Result<void>>;
   remove(): Promise<Result<void>>;
 }

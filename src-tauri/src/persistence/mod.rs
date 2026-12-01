@@ -1,6 +1,7 @@
 mod attempts;
 pub(crate) mod catalog;
 pub(crate) mod history;
+pub(crate) mod library;
 pub(crate) mod results;
 
 pub(crate) mod runs;
@@ -28,6 +29,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0009_filesystem_heads_apply_step.sql"),
     include_str!("migrations/0010_explicit_organization_intent.sql"),
     include_str!("migrations/0011_search.sql"),
+    include_str!("migrations/0012_production_policy.sql"),
+    include_str!("migrations/0013_library.sql"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,7 +196,7 @@ fn open(directory: &Path) -> Result<(File, Connection)> {
 fn migrate(connection: &mut Connection, migrations: &[&str]) -> Result<()> {
     loop {
         let version: i32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if matches!(version, 2 | 3 | 7 | 10) && migrations.len() > version as usize {
+        if matches!(version, 2 | 3 | 7 | 10 | 11) && migrations.len() > version as usize {
             let application: i32 =
                 connection.pragma_query_value(None, "application_id", |row| row.get(0))?;
             if application != APPLICATION_ID {

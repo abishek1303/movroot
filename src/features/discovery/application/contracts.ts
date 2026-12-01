@@ -34,42 +34,39 @@ export type Result<T> =
   { ok: true; value: T } | { ok: false; error: DeviceError };
 
 export const fileIdSchema = z.string().min(1).max(128).brand<"FileId">();
-const directories = z
-  .array(
-    z.strictObject({
-      id: z.uuid(),
-      parentId: z.uuid().nullable(),
-      name: z.string().min(1).max(510),
-      selectable: z.boolean(),
-    }),
-  )
-  .max(40_001);
+const directories = z.array(
+  z.strictObject({
+    id: z.uuid(),
+    parentId: z.uuid().nullable(),
+    name: z.string().min(1).max(510),
+    selectable: z.boolean(),
+  }),
+);
 export const discoverySchema = z.strictObject({
   status: z.enum(["complete", "partial", "truncated", "cancelled"]),
-  files: z
-    .array(
-      z.strictObject({
-        fileId: fileIdSchema,
-        displayName: z.string().min(1).max(510),
-        parentPath: z.array(z.string().min(1).max(96)).max(32).optional(),
-        parentId: z.uuid().optional(),
-        extension: z.string().min(1).max(32).optional(),
-        sizeBytes: z.number().int().nonnegative().optional(),
-      }),
-    )
-    .max(10_000),
+  files: z.array(
+    z.strictObject({
+      fileId: fileIdSchema,
+      displayName: z.string().min(1).max(510),
+      parentPath: z.array(z.string().min(1).max(96)).max(32).optional(),
+      parentId: z.uuid().optional(),
+      extension: z.string().min(1).max(32).optional(),
+      sizeBytes: z.number().int().nonnegative().optional(),
+    }),
+  ),
   directories: directories.optional(),
   generation: z.uuid().optional(),
   workspaceId: z.uuid().optional(),
   persistence: z.literal("unavailable").optional(),
-  examined: z.number().int().min(0).max(40_000),
-  unavailable: z.number().int().min(0).max(40_000),
+  fileCount: z.number().int().nonnegative().optional(),
+  examined: z.number().int().min(0),
+  unavailable: z.number().int().min(0),
 });
 
 export const listingPageSchema = z.strictObject({
   files: discoverySchema.shape.files.max(256),
   directories: directories.max(256).optional(),
-  nextOffset: z.number().int().min(256).max(50_001).optional(),
+  nextOffset: z.number().int().min(256).optional(),
 });
 export const discoveryStartSchema = discoverySchema.extend({
   ...listingPageSchema.shape,

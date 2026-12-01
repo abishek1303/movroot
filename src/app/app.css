@@ -575,16 +575,16 @@ input {
 .nav-indicator {
   position: absolute;
   inset: 3px auto 3px 3px;
-  width: calc((100% - 6px) / 3);
+  width: calc((100% - 6px) / 4);
   border-radius: var(--radius);
   background: var(--accent-surface);
   pointer-events: none;
 }
 .app-nav[data-tab="search"] .nav-indicator {
-  left: calc(3px + (100% - 6px) / 3);
+  left: calc(3px + (100% - 6px) / 4);
 }
 .app-nav[data-tab="history"] .nav-indicator {
-  left: calc(3px + (100% - 6px) * 2 / 3);
+  left: calc(3px + (100% - 6px) * 3 / 4);
 }
 .app-nav button {
   position: relative;
@@ -3658,4 +3658,76 @@ details.workflow-notice > summary {
 }
 .search-ingestion-progress button {
   margin-top: 0.3rem;
+}
+
+.library-screen {
+  display: grid;
+  align-content: start;
+  gap: 0.75rem;
+  padding: 1rem;
+}
+
+.library-heading,
+.library-controls,
+.library-search {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  flex-wrap: wrap;
+}
+
+.library-heading {
+  justify-content: space-between;
+}
+
+.library-heading h2 {
+  margin: 0;
+}
+
+.library-heading button svg,
+.library-search svg {
+  width: 1rem;
+  height: 1rem;
+  vertical-align: middle;
+}
+
+.library-search {
+  flex: 1;
+}
+
+.library-search input {
+  flex: 1;
+  min-width: 0;
+}
+
+.library-table {
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.library-table table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+}
+
+.library-table :is(th, td, p) {
+  padding: 0.5rem 0.65rem;
+}
+
+.library-table th {
+  background: var(--field);
+}
+
+.library-table td {
+  border-top: 1px solid var(--border);
+}
+
+.library-table nav {
+  padding: 0.5rem 0.65rem;
+}
+
+.app-nav[data-tab="library"] .nav-indicator {
+  left: calc(3px + (100% - 6px) * 2 / 4);
 }

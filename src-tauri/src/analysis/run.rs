@@ -201,7 +201,7 @@ impl Active {
         data.progress.record(row);
     }
 
-    fn finish(&self, reason: Option<&'static str>) {
+    pub(crate) fn finish(&self, reason: Option<&'static str>) {
         let mut data = self.data.lock().unwrap();
         data.phase = "terminal";
         data.reason = data.reason.or(reason);
@@ -346,6 +346,8 @@ struct Item {
 
 pub(crate) async fn coordinate(
     window: WebviewWindow,
+    device: DeviceState,
+    _background_read: Option<crate::device::mutation::ReadLease>,
     active: Arc<Active>,
     store: Store,
     sources: Vec<CatalogResource>,
@@ -355,7 +357,7 @@ pub(crate) async fn coordinate(
     retry_ids: std::collections::HashSet<Uuid>,
 ) {
     let context = Context {
-        device: window.state::<DeviceState>().inner().clone(),
+        device,
         inference: window.state::<State>().inner().clone(),
         provider: Arc::new(Meta(window.state::<reqwest::Client>().inner().clone())),
         resolve_key: super::resolve_file_key,
@@ -530,6 +532,18 @@ async fn coordinate_inner(
                             })
                             .await
                             .map_err(|_| "persistenceUnavailable")?;
+                        let cached = match cached {
+                            Some(cached) => Some(cached),
+                            None => store
+                                .compatible_prior_result(
+                                    version.clone(),
+                                    digest,
+                                    representation,
+                                    prepared.format,
+                                )
+                                .await
+                                .map_err(|_| "persistenceUnavailable")?,
+                        };
                         if let Some(cached) = cached.filter(|cached| {
                             cached.digest == digest
                                 && cached.format == prepared.format

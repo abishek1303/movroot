@@ -48,7 +48,7 @@ export const tauriFileAnalysisPersistence = {
   async candidates(scopeId, imageMode) {
     return z
       .array(fileIdSchema)
-      .max(10_000)
+
       .parse(
         await invoke("file_analysis_cache_candidates", {
           request: { scopeId, imageMode },

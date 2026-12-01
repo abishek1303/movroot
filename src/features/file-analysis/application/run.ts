@@ -107,6 +107,7 @@ export interface AnalysisRunPort {
     budget: number,
     parentRunId?: string,
     retryIds?: FileId[],
+    wholeSource?: boolean,
   ): Promise<Binding>;
   updates(binding: Binding, afterSequence: number): Promise<RunPacket>;
   validate(

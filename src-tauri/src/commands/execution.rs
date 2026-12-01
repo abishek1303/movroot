@@ -618,7 +618,7 @@ async fn execute_admitted(
         .map(|folder| (folder.path.clone(), folder))
         .collect();
     let mut failed_dirs = std::collections::HashSet::new();
-    let mut directory_ordinal = 10_000;
+    let mut directory_ordinal = ids.len();
     let mut work = ids.into_iter().zip(batch.moves);
     loop {
         let mut chunk = Vec::with_capacity(16);

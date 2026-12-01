@@ -157,71 +157,114 @@ impl DeviceState {
                 )
             })
             .ok_or(DeviceError::ScopeInactive)?;
-        let verified = checked(&root, item)?;
-        let parent = verified.parent.as_deref().unwrap_or(&root);
-        let start = Instant::now();
-        let name = leaf(item)?;
-        let extension = Path::new(&name)
-            .extension()
-            .and_then(|suffix| suffix.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if matches!(action, Action::Open)
-            && !matches!(
-                extension.as_str(),
-                "png" | "jpg" | "jpeg" | "txt" | "md" | "markdown" | "json" | "csv" | "pdf"
-            )
-        {
+        enact(item, action, &root, &cancel, &path, |target, action| {
+            let session = self.0.lock().unwrap();
+            if !session
+                .active
+                .as_ref()
+                .is_some_and(|grant| std::sync::Arc::ptr_eq(&grant.root, &root))
+            {
+                return Err(DeviceError::ScopeInactive);
+            }
+            open(target, action)
+        })
+    }
+
+    pub(crate) fn registered_access(&self, item: &Evidence, path: &Path) -> Access {
+        let Ok(_lease) = self.mutation_read_lease() else {
+            return Access::Changed;
+        };
+        match Root::open(path) {
+            Ok(root)
+                if root.persistent_key().is_ok_and(|key| key == item.root_key)
+                    && checked(&root, item).is_ok() =>
+            {
+                Access::Verified
+            }
+            _ => Access::Changed,
+        }
+    }
+
+    pub(crate) fn registered_action(
+        &self,
+        item: &Evidence,
+        path: &Path,
+        action: Action,
+    ) -> Result<Vec<u8>, DeviceError> {
+        let _lease = self.mutation_read_lease()?;
+        let root = Root::open(path)?;
+        if root.persistent_key()? != item.root_key {
+            return Err(DeviceError::ResourceChanged);
+        }
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        enact(item, action, &root, &cancel, path, handoff)
+    }
+}
+
+fn enact(
+    item: &Evidence,
+    action: Action,
+    root: &Root,
+    cancel: &std::sync::atomic::AtomicBool,
+    path: &Path,
+    open: impl FnOnce(&Path, Action) -> Result<(), DeviceError>,
+) -> Result<Vec<u8>, DeviceError> {
+    let verified = checked(root, item)?;
+    let parent = verified.parent.as_deref().unwrap_or(root);
+    let start = Instant::now();
+    let name = leaf(item)?;
+    let extension = Path::new(&name)
+        .extension()
+        .and_then(|suffix| suffix.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if matches!(action, Action::Open)
+        && !matches!(
+            extension.as_str(),
+            "png" | "jpg" | "jpeg" | "txt" | "md" | "markdown" | "json" | "csv" | "pdf"
+        )
+    {
+        return Err(DeviceError::UnsupportedResource);
+    }
+    if matches!(action, Action::Preview) {
+        if !matches!(extension.as_str(), "png" | "jpg" | "jpeg") {
             return Err(DeviceError::UnsupportedResource);
         }
-        if matches!(action, Action::Preview) {
-            if !matches!(extension.as_str(), "png" | "jpg" | "jpeg") {
-                return Err(DeviceError::UnsupportedResource);
-            }
-            use sha2::{Digest, Sha256};
-            let bytes = read::read(
-                parent,
-                &verified.resource,
-                super::MAX_READ_BYTES,
-                &cancel,
-                start,
-            )?;
-            if Sha256::digest(&bytes).as_slice() != item.digest {
-                return Err(DeviceError::ResourceChanged);
-            }
-            let thumbnail = super::preview::thumbnail(&bytes, &cancel, start)?;
-            return if cancel.load(std::sync::atomic::Ordering::Acquire) {
-                Err(DeviceError::Cancelled)
-            } else {
-                Ok(thumbnail)
-            };
-        }
-        if read::content_digest(parent, &verified.resource, &cancel, start)? != item.digest {
+        use sha2::{Digest, Sha256};
+        let bytes = read::read(
+            parent,
+            &verified.resource,
+            super::MAX_READ_BYTES,
+            cancel,
+            start,
+        )?;
+        if Sha256::digest(&bytes).as_slice() != item.digest {
             return Err(DeviceError::ResourceChanged);
         }
-        // The desktop shell needs a filesystem path. Rewalk the picker path and
-        // compare the pinned root, parent chain, object and stamp before handoff.
-        let by_path = Root::open(&path)?;
-        if by_path.persistent_key()? != item.root_key {
-            return Err(DeviceError::ResourceChanged);
-        }
-        checked(&by_path, item)?;
-        let target = item
-            .parents
-            .iter()
-            .fold(path, |path, part| path.join(part))
-            .join(name);
-        let session = self.0.lock().unwrap();
-        if !session
-            .active
-            .as_ref()
-            .is_some_and(|grant| std::sync::Arc::ptr_eq(&grant.root, &root))
-        {
-            return Err(DeviceError::ScopeInactive);
-        }
-        open(&target, action)?;
-        Ok(Vec::new())
+        let thumbnail = super::preview::thumbnail(&bytes, cancel, start)?;
+        return if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            Err(DeviceError::Cancelled)
+        } else {
+            Ok(thumbnail)
+        };
     }
+    if read::content_digest(parent, &verified.resource, cancel, start)? != item.digest {
+        return Err(DeviceError::ResourceChanged);
+    }
+    // The desktop shell needs a filesystem path. Rewalk the picker path and
+    // compare the pinned root, parent chain, object and stamp before handoff.
+    let by_path = Root::open(path)?;
+    if by_path.persistent_key()? != item.root_key {
+        return Err(DeviceError::ResourceChanged);
+    }
+    checked(&by_path, item)?;
+    let target = item
+        .parents
+        .iter()
+        .fold(path.to_path_buf(), |path, part| path.join(part))
+        .join(name);
+    open(&target, action)?;
+    Ok(Vec::new())
 }
 
 #[cfg(target_os = "macos")]

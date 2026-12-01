@@ -45,7 +45,7 @@ fn resolve_with(
             key: Some(key),
         });
     }
-    let key = secure_store()?;
+    let key = secure_store()?.filter(|key| valid_key(key));
     Ok(Resolved {
         source: if key.is_some() {
             Source::SecureStore
@@ -132,7 +132,7 @@ pub fn valid_key(key: &str) -> bool {
         && key.len() <= 1024
         && key
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/=".contains(&byte))
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/=|".contains(&byte))
 }
 
 #[cfg(test)]

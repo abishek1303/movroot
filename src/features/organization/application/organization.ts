@@ -7,7 +7,7 @@ export const organizationPlan = z.strictObject({
   revision: z.number().int().nonnegative(),
   approved: z.boolean(),
   current: z.boolean().optional(),
-  approvedActionCount: z.number().int().min(0).max(10_000).optional(),
+  approvedActionCount: z.number().int().min(0).optional(),
   applyRun: z.uuid().nullable().optional(),
   partial: z.boolean(),
   folders: z
@@ -21,37 +21,35 @@ export const organizationPlan = z.strictObject({
       }),
     )
     .max(128),
-  rows: z
-    .array(
-      z.strictObject({
-        file: z.uuid(),
-        version: z.uuid(),
-        listingFile: z.uuid().nullable(),
-        name: z.string(),
-        kind: z.enum([
-          "keep",
-          "place",
-          "review",
-          "held",
-          "reasoningIncomplete",
-          "inherited",
-        ]),
-        reason: z.string().nullable(),
-        folder: z.string().nullable(),
-        stem: z.string().nullable(),
-        useStem: z.boolean(),
-        explicitOperation: z.boolean().optional(),
-        decision: z.enum(["pending", "accepted", "rejected"]),
-        included: z.boolean(),
-        sourceName: z.string().nullable().optional(),
-        sourceExtension: z.string().optional(),
-        sourceParents: z.array(z.string()).optional(),
-        effectiveName: z.string().nullable().optional(),
-        stale: z.boolean(),
-        applied: z.boolean().optional(),
-      }),
-    )
-    .max(10_000),
+  rows: z.array(
+    z.strictObject({
+      file: z.uuid(),
+      version: z.uuid(),
+      listingFile: z.uuid().nullable(),
+      name: z.string(),
+      kind: z.enum([
+        "keep",
+        "place",
+        "review",
+        "held",
+        "reasoningIncomplete",
+        "inherited",
+      ]),
+      reason: z.string().nullable(),
+      folder: z.string().nullable(),
+      stem: z.string().nullable(),
+      useStem: z.boolean(),
+      explicitOperation: z.boolean().optional(),
+      decision: z.enum(["pending", "accepted", "rejected"]),
+      included: z.boolean(),
+      sourceName: z.string().nullable().optional(),
+      sourceExtension: z.string().optional(),
+      sourceParents: z.array(z.string()).optional(),
+      effectiveName: z.string().nullable().optional(),
+      stale: z.boolean(),
+      applied: z.boolean().optional(),
+    }),
+  ),
 });
 
 export type Plan = z.infer<typeof organizationPlan>;

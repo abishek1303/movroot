@@ -16,7 +16,7 @@ fn path(path: &str) -> String {
 fn leaf(json: &str) -> Result<String> {
     let parts: Vec<String> = serde_json::from_str(json).map_err(|_| Error::Unavailable)?;
     let joined = parts.join("/");
-    if crate::device::mutation::components(&joined)
+    if crate::device::mutation::existing_components(&joined)
         .map_err(|_| Error::Unavailable)?
         .len()
         != parts.len()
@@ -181,7 +181,7 @@ impl Store {
                             None=>operation.target_name,
                         };
                         if hex!=operation.source_sha256 || raw!=raw_name(&display)
-                           || crate::device::mutation::components(&from).is_err()
+                           || crate::device::mutation::existing_components(&from).is_err()
                            || suffix(&from)!=suffix(&to)
                            || archived.as_ref().map_or(parts.len()!=1,|entry|entry!=&path(&from))
                            || (parent_path(&from)==parent_path(&to) && crate::organization::model::name_key(name(&from))==crate::organization::model::name_key(name(&to))) {
@@ -528,7 +528,7 @@ impl Store {
                  WHERE w.root_key=?1 AND r.state='interrupted' AND s.kind='move'
                    AND s.state IN ('intent','needsReview') AND s.error_code IS NOT 'unexpectedMutation'
                    AND s.from_parents_json IS NOT NULL AND s.to_parents_json IS NOT NULL
-                 ORDER BY r.authorized_at,s.ordinal LIMIT 10000",
+                 ORDER BY r.authorized_at,s.ordinal",
             )?;
             let mut rows=statement.query([root])?;
             let mut pending=Vec::new();

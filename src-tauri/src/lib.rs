@@ -24,12 +24,17 @@ fn revoke_page(app: &tauri::AppHandle) {
     app.state::<analysis::run::Registry>().revoke(None);
     app.state::<inference::State>().page_loading();
     app.state::<device::DeviceState>().page_loading();
+    app.state::<commands::library::LibraryDevice>()
+        .0
+        .page_loading();
 }
 
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(device::DeviceState::default())
+        .manage(device::watch::LibraryWatch::default())
+        .manage(commands::library::LibraryDevice::default())
         .manage(commands::execution::Registry::default())
         .manage(analysis::run::Registry::default())
         .manage(commands::file_analysis::CacheGate::default())
@@ -37,6 +42,19 @@ pub fn run() {
         .manage(commands::organization::Registry::default())
         .invoke_handler(tauri::generate_handler![
             commands::device::select_device_scope,
+            commands::library::library_changes,
+            commands::library::refresh_library_watch,
+            commands::library::list_library_files,
+            commands::library::record_library_sync,
+            commands::library::restore_active_workspace,
+            commands::library::workspace_selection,
+            commands::library::library_file_details,
+            commands::library::library_file_action,
+            commands::library::list_library_sources,
+            commands::library::register_library_scope,
+            commands::library::reopen_library_source,
+            commands::library::remove_library_source,
+            commands::library::release_spending_limit,
             commands::search::search_workspaces,
             commands::search::ask_movroot,
             commands::search::search_file_action,
@@ -68,6 +86,8 @@ pub fn run() {
             commands::device::cancel_device_operation,
             commands::device::read_device_file,
             commands::inference::muse_ember_key_status,
+            commands::inference::open_meta_key_dashboard,
+            commands::inference::validate_muse_ember_key,
             commands::inference::set_muse_ember_key,
             commands::inference::remove_muse_ember_key,
             commands::inference::infer_muse_ember,
@@ -123,6 +143,10 @@ pub fn run() {
                         }
                         PageLoadEvent::Finished => {
                             state.page_ready();
+                            window
+                                .state::<commands::library::LibraryDevice>()
+                                .0
+                                .page_ready();
                             window.state::<inference::State>().page_ready();
                         }
                     }

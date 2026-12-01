@@ -50,6 +50,7 @@ pub(crate) struct Workspace {
     label: String,
 }
 
+#[derive(Clone)]
 pub(crate) struct Evidence {
     pub id: Uuid,
     pub workspace: Uuid,
@@ -189,12 +190,12 @@ fn rebuild(db: &rusqlite::Connection) -> Result<()> {
             json_extract(a.semantic_json,'$.topic'), json_extract(a.semantic_json,'$.likelyPurpose'),
             json_extract(a.semantic_json,'$.tags'), json_extract(a.semantic_json,'$.observations'),
             json_extract(a.semantic_json,'$.entities'))
-        {CURRENT} {ELIGIBLE}"), profile())?;
+        {CURRENT} {ELIGIBLE} AND {}", super::library::VISIBLE), profile())?;
     db.execute("UPDATE search_index_stamp SET dirty=0", [])?;
     Ok(())
 }
 
-fn profile() -> [&'static dyn rusqlite::ToSql; 4] {
+pub(super) fn profile() -> [&'static dyn rusqlite::ToSql; 4] {
     [
         &file::PROVIDER,
         &file::CONFIG.model,
@@ -221,7 +222,7 @@ impl Store {
         self.read(|db| {
             let mut query = db.prepare(&format!(
                 "SELECT DISTINCT w.id,w.label {CURRENT}
-                ORDER BY w.last_opened_at DESC,w.id LIMIT 1000"
+                ORDER BY w.last_opened_at DESC,w.id"
             ))?;
             Ok(query
                 .query_map(profile(), |row| {
@@ -286,7 +287,7 @@ impl Store {
                     .collect::<rusqlite::Result<_>>()?;
             }
             let mut detail =
-                db.prepare(&format!("SELECT {FIELDS} {CURRENT} {ELIGIBLE} AND f.id=?5"))?;
+                db.prepare(&format!("SELECT {FIELDS} {CURRENT} {ELIGIBLE} AND {visible} AND f.id=?5", visible=super::library::VISIBLE))?;
             let [provider, model, schema, pipeline] = profile();
             let mut items = Vec::with_capacity(ids.len());
             for id in ids {
@@ -308,12 +309,23 @@ impl Store {
         version: Uuid,
         result: Uuid,
     ) -> Result<Option<Evidence>> {
+        self.current_file(id, version, result, true).await
+    }
+
+    pub(crate) async fn current_file(
+        &self,
+        id: Uuid,
+        version: Uuid,
+        result: Uuid,
+        eligible: bool,
+    ) -> Result<Option<Evidence>> {
         self.read(move |db| {
             let [provider, model, schema, pipeline] = profile();
+            let policy = if eligible { ELIGIBLE } else { "" };
             Ok(db
                 .query_row(
                     &format!(
-                        "SELECT {FIELDS} {CURRENT} {ELIGIBLE} AND f.id=?5 AND v.id=?6 AND a.id=?7"
+                        "SELECT {FIELDS} {CURRENT} {policy} AND {visible} AND f.id=?5 AND v.id=?6 AND a.id=?7", visible=super::library::VISIBLE
                     ),
                     [
                         provider,
@@ -336,13 +348,16 @@ impl Store {
         reserve: i64,
         allowance: Option<i64>,
     ) -> Result<Option<Uuid>> {
-        let limit = allowance.unwrap_or(10_000_000_000).min(10_000_000_000);
         let process = self.process.to_string();
         let write_failed = self.write_failed.clone();
         self.write(move |db| {
             if write_failed.load(std::sync::atomic::Ordering::Acquire) { return Err(Error::Unavailable); }
-            let shared: i64 = db.query_row("SELECT coalesce((SELECT amount FROM admission_estimates WHERE process_id=?1),0)
-                +(SELECT amount FROM admission_outstanding)", [&process], |row| row.get(0))?;
+            let release_limit: i64 = db.query_row(
+                "SELECT spending_limit FROM release_preferences", [], |row| row.get(0))?;
+            let limit = [allowance.unwrap_or(0), release_limit].into_iter()
+                .filter(|value| *value > 0).min().unwrap_or(i64::MAX);
+            let shared: i64 = db.query_row("SELECT coalesce((SELECT sum(amount) FROM admission_estimates WHERE ?2 OR process_id=?1),0)
+                +(SELECT amount FROM admission_outstanding)", params![process,release_limit > 0], |row| row.get(0))?;
             if shared.checked_add(reserve).is_none_or(|amount| amount > limit) { return Ok(None); }
             let id = Uuid::new_v4();
             db.execute("INSERT INTO inference_attempts(id,search_process_id,attempt_no,transport_state,accounting_state,reserve_nanos,reserved_at,pricing_revision)

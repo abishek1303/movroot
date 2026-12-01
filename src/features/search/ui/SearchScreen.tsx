@@ -92,6 +92,7 @@ export function SearchScreen({
   const [busy, setBusy] = useState(false);
   const [workingFile, setWorkingFile] = useState<string>();
   const [choosing, setChoosing] = useState(false);
+  const [ingestionBackground, setIngestionBackground] = useState(false);
   const [ingestion, setIngestion] = useState<IngestionView>();
   const [recovery, setRecovery] = useState<{
     files: boolean;
@@ -290,6 +291,7 @@ export function SearchScreen({
   }
 
   async function beginIngestion(files: boolean, continueQuestion: boolean) {
+    setIngestionBackground(false);
     const draft = continueQuestion ? question.trim() : "";
     setIngestion(undefined);
     setRecovery(undefined);
@@ -717,7 +719,26 @@ export function SearchScreen({
           </div>
         </form>
       </footer>
-      {ingestion && (
+      {ingestionBackground && ingestion?.phase === "progress" && (
+        <div className="folder-toolbar">
+          <span role="status">
+            {ingestion.total === undefined
+              ? "Finding files…"
+              : `${ingestion.completed} of ${ingestion.total} files processed`}
+          </span>
+          <button type="button" onClick={() => setIngestionBackground(false)}>
+            Show analysis progress
+          </button>
+          <button
+            type="button"
+            disabled={ingestion.cancelling}
+            onClick={cancelIngestion}
+          >
+            Cancel analysis
+          </button>
+        </div>
+      )}
+      {ingestion && !ingestionBackground && (
         <IngestionDialog
           key={ingestion.phase}
           view={ingestion}
@@ -729,6 +750,11 @@ export function SearchScreen({
               void beginIngestion(ingestion.files, ask);
           }}
           onCancel={cancelIngestion}
+          onBackground={
+            ingestion.phase === "progress"
+              ? () => setIngestionBackground(true)
+              : undefined
+          }
         />
       )}
       <dialog

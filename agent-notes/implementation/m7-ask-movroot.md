@@ -1,5 +1,7 @@
 # M7 Ask Movroot implementation record
 
+> Historical development record. Follow the current repository policy in [AGENTS.md](../../AGENTS.md).
+
 Branch `feat/product-completion` started at `83c032f`.
 
 ## Checkpoints
@@ -41,8 +43,8 @@ npm 11.19.1 and Rust 1.100.0. Both lockfiles were preserved.
   query returned the bounded 48-candidate set in 247 ms. The fixture
   starts from a populated version 10 database and checks privacy filtering,
   synonym expansion, both scope modes and removal of superseded results.
-- Headless Chrome passed [the M7 fixture](../tests/m7-browser.html) at
-  1024 × 768 and [the M6.1 fixture](../tests/m61-browser.html) at 800 × 600.
+- Headless Chrome passed [the M7 fixture](../../tests/m7-browser.html) at
+  1024 × 768 and [the M6.1 fixture](../../tests/m61-browser.html) at 800 × 600.
   The populated Search layout was also captured and inspected at 1536 × 1024
   and 800 × 600. M7 exercises the actual React app and Tauri adapters with
   fake IPC for navigation, Settings, Search, explicit analysis, details,
@@ -60,11 +62,11 @@ quality, full packaged acceptance and Windows runtime remain separate gates.
 
 ## Synthetic evaluation corpus
 
-Use the contents of [fixtures/m7-demo](../fixtures/m7-demo) in an isolated test
+Use the contents of [fixtures/m7-demo](../../fixtures/m7-demo) in an isolated test
 workspace. Its tickets, venue and booking are fictional and the marks on the
 passes cannot be redeemed. For additional cases, copy the existing
-[apple image](../fixtures/ingestion-experiment/apple.jpg) as `frame-017.jpg`
-and the [synthetic receipt](../fixtures/ingestion-experiment/receipt.png) as
+[apple image](../../fixtures/ingestion-experiment/apple.jpg) as `frame-017.jpg`
+and the [synthetic receipt](../../fixtures/ingestion-experiment/receipt.png) as
 `record-0427.png` into the same workspace. For cross-workspace testing,
 analyze Exhibit and Logistics as separate folders and use All files.
 

@@ -1,6 +1,8 @@
 # Movroot product completion checklist
 
-Production changes for S1–S7 are integrated. Evidence is recorded by layer below. The corrected installed ARM64 candidate passed the physical ceiling round trip. Full offline, production vault, Windows and controlled live gates remain open. Follow the [product completion plan](product-completion-plan.md). Slice order is **S1 → S2 → S3 → S4 → S5 → S6 → S7**. Installed, live and distribution acceptance are tracked separately below.
+> Historical development record. Follow the current repository policy in [AGENTS.md](../../AGENTS.md).
+
+Production changes for S1–S7 are integrated. Evidence is recorded by layer below. The corrected installed ARM64 candidate passed the physical ceiling round trip. Full offline, production vault, Windows and controlled live gates remain open. Follow the [product completion plan](../plans/product-completion-plan.md). Slice order is **S1 → S2 → S3 → S4 → S5 → S6 → S7**. Installed, live and distribution acceptance are tracked separately below.
 
 ## Operating and resumption rules
 
@@ -10,7 +12,7 @@ Production changes for S1–S7 are integrated. Evidence is recorded by layer bel
 - Genuine blockers are a missing required execution environment, missing independent authorization, unavailable evidence required to resume a specific historical run, or a reproducible authority, data integrity, or accounting invariant failure that remains after targeted recovery. Record the specific failure, affected gates, and unblocked work. Continue independent safe work where possible. A skipped environment or a failed gate stays unchecked.
 - Use pinned toolchains and existing test/fixture infrastructure. Use fakes and synthetic filesystem data in implementation. When touched, record material architectural decisions and actual platform verification in `ARCHITECTURE.md`. Review `docs/meta-api.md` before changing Ember integration.
 - **Frontend check set:** `npm run typecheck`, `npm run lint`, `npm run format:check`, `npm test`, `npm run build`. Use `npm test -- <affected-test-file-or-pattern>` while iterating and the existing fake-IPC browser fixture when specified.
-- **Native check set:** `cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check`, `cargo test --locked --manifest-path src-tauri/Cargo.toml`, `npm run tauri -- build --no-bundle -- --locked`. Use the cargo command with the applicable existing module filter during iteration. Run `npm ci` when initializing a checkout. Use the [architecture verification instructions](../ARCHITECTURE.md#development-and-verification) for platform prerequisites.
+- **Native check set:** `cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check`, `cargo test --locked --manifest-path src-tauri/Cargo.toml`, `npm run tauri -- build --no-bundle -- --locked`. Use the cargo command with the applicable existing module filter during iteration. Run `npm ci` when initializing a checkout. Use the [architecture verification instructions](../../ARCHITECTURE.md#development-and-verification) for platform prerequisites.
 
 ## S1 Catalog rediscovery
 
@@ -70,14 +72,14 @@ Evidence: Native History preserves settled Apply paths even after mutable verifi
 
 - Base `f54341f` on `feat/product-completion`, with existing unrelated edits preserved. macOS 26.6.2 ARM64, bundled SQLite and APFS.
 - `npm run typecheck`, `npm run lint`, `npm test` (59 tests), `npm run format:check`, `cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check`, and `npm run tauri -- build --no-bundle -- --locked` passed.
-- `cargo test --offline --locked --manifest-path src-tauri/Cargo.toml -- --nocapture` passed 82 tests, including the isolated native ceiling fixture. The affected focused native tests were rerun after final adjustments to the cancellation fixture, masked-parent assertion and History query. Working output was captured at `/private/tmp/movroot-native-verified.log`.
+- `cargo test --offline --locked --manifest-path src-tauri/Cargo.toml -- --nocapture` passed 82 tests, including the isolated native ceiling fixture. The affected focused native tests were rerun after final adjustments to the cancellation fixture, masked-parent assertion and History query. The local verification log was retained as `movroot-native-verified.log` outside the repository.
 - Targeted `tests/m61-browser.html` fake-IPC verification passed with a fresh real-time headless Chrome profile at 800 × 600. It used a loopback-only Vite server and no provider transport.
 - `cargo check --offline --locked --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc` stopped before checking Movroot's Windows target code. The installed Rust target was available, but the C compiler could not find the MSVC runtime header `stdlib.h` when compiling the locked AWS-LC and SQLite dependencies. A Windows build environment with MSVC C++ Build Tools and the Windows SDK is needed for that check and the NTFS runtime tests.
 - No full packaged acceptance or live Ember traffic was performed. The unchecked installed workflow cases and Windows target checks are the boundaries of the current evidence.
 
 ## Integrated acceptance evidence
 
-The [consolidated acceptance report](m6-product-acceptance-report.md#integrated-product-acceptance) records the clean `7657c3c` candidate and its Rust taxonomy correction. The corrected macOS ARM64 candidate passed 83 native tests. The 59 frontend tests and 10,000-row browser fixture passed with the same frontend. Installed QA exercised recursive discovery, first generation, corrected sharded publication, draft reopen, warm excluded-neighbor membership, Settings, budget stop and Resume, Complete, immediate History and Undo. A hidden-source placement is still rejected as changed even when its bytes and identity are stable. The full 16-case replay, regeneration/continuation and cancellation variants, incremental edit/reject and external-change variants, installed exposure-label checks, terminal/recovery matrix and Windows remain unchecked.
+The [consolidated acceptance report](../acceptance/m6-product-acceptance-report.md#integrated-product-acceptance) records the clean `7657c3c` candidate and its Rust taxonomy correction. The corrected macOS ARM64 candidate passed 83 native tests. The 59 frontend tests and 10,000-row browser fixture passed with the same frontend. Installed QA exercised recursive discovery, first generation, corrected sharded publication, draft reopen, warm excluded-neighbor membership, Settings, budget stop and Resume, Complete, immediate History and Undo. A hidden-source placement is still rejected as changed even when its bytes and identity are stable. The full 16-case replay, regeneration/continuation and cancellation variants, incremental edit/reject and external-change variants, installed exposure-label checks, terminal/recovery matrix and Windows remain unchecked.
 
 - [x] Installed ARM64 QA verified all 10,000 moves, recursive rediscovery and 10,000 inverses with independent file manifests, journal timings and zero failed moves. Apply took 27.874 s, and Undo took 28.010 s. The pre-Apply and post-Undo manifests are byte-identical.
 - [x] Corrected production ARM64 disk image passed integrity, mount/copy/eject, signature and installed startup checks. The production executable omits QA markers, and the native release resolver test exercises vault-only resolution.
@@ -85,7 +87,7 @@ The [consolidated acceptance report](m6-product-acceptance-report.md#integrated-
 
 ## Separate final acceptance
 
-- [ ] Exact candidate installed offline macOS QA, production ARM64 installer and startup, vault and platform facts, UI workflow and real 10,000-file Apply → rediscover → Undo gate recorded under the [packaged acceptance plan](product-completion-plan.md#9-packaged-acceptance-and-submission).
+- [ ] Exact candidate installed offline macOS QA, production ARM64 installer and startup, vault and platform facts, UI workflow and real 10,000-file Apply → rediscover → Undo gate recorded under the [packaged acceptance plan](../plans/product-completion-plan.md#9-packaged-acceptance-and-submission).
 - [ ] Separately authorized live Ember A and B complete within enforced exposure on the exact candidate. C must pass before claiming live shared quality. Record sample provenance, spend and rubric results. Sharded live work requires separate scope and approval.
 - [ ] Windows full compile, NTFS and WebView2 installed path, current-user NSIS and clean launch verified before claiming Windows support. Gatekeeper/notarization and Intel or wider distribution checks apply to the advertised artifact scope.
 

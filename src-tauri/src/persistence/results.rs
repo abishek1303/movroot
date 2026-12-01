@@ -65,6 +65,43 @@ impl Store {
         }).await
     }
 
+    pub(crate) async fn compatible_prior_result(
+        &self,
+        version: String,
+        digest: [u8; 32],
+        representation: &'static str,
+        format: &'static str,
+    ) -> Result<Option<StoredResult>> {
+        self.read(move |db| {
+            let profile = &crate::inference::file::CONFIG;
+            let row = db.query_row(
+                "SELECT a.id,a.format,a.coverage_json,a.semantic_json
+                 FROM file_versions current JOIN files cf ON cf.id=current.file_id
+                 JOIN workspaces cw ON cw.id=cf.workspace_id
+                 JOIN files f ON f.object_key=cf.object_key
+                 JOIN workspaces w ON w.id=f.workspace_id
+                 JOIN file_versions prior ON prior.file_id=f.id
+                 JOIN analysis_results a ON a.file_version_id=prior.id AND a.state='published'
+                 JOIN analysis_profiles p ON p.id=a.profile_id
+                 WHERE current.id=?1 AND current.superseded_at IS NULL AND cf.removed_at IS NULL
+                 AND prior.id<>current.id AND prior.source_sha256=?2 AND prior.preparation_suffix=current.preparation_suffix
+                 AND a.representation=?3 AND a.format=?4
+                 AND p.provider_key=?5 AND p.model_key=?6 AND p.semantic_schema=?7 AND p.pipeline_revision=?8
+                 AND (w.id=cw.id OR (hex(substr(w.root_key,1,1))='01' AND substr(w.root_key,1,17)=substr(cw.root_key,1,17))
+                    OR (hex(substr(w.root_key,1,1))='02' AND substr(w.root_key,1,9)=substr(cw.root_key,1,9)))
+                 ORDER BY a.published_at DESC,a.id DESC LIMIT 1",
+                 params![version,digest.as_slice(),representation,format,
+                    crate::inference::file::PROVIDER,profile.model,profile.name,profile.pipeline_revision],
+                 |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)),
+            ).optional()?;
+            Ok(row.and_then(|(id,format,coverage,semantic)| Some(StoredResult {
+                receipt: Uuid::parse_str(&id).ok()?, published: true, format,
+                coverage: serde_json::from_str(&coverage).ok()?,
+                result: serde_json::from_str(&semantic).ok()?, digest, version,
+            })))
+        }).await
+    }
+
     pub(crate) async fn quarantine(&self, id: Uuid, version: String) -> Result<()> {
         self.write(move |transaction| {
             transaction.execute(
@@ -408,7 +445,7 @@ impl Store {
                       WHERE a.file_version_id = v.id AND a.representation IN ('standard', ?5)
                         AND p.provider_key = ?6 AND p.model_key = ?2 AND p.semantic_schema = ?3
                         AND p.pipeline_revision = ?4
-                   ) LIMIT 10000",
+                   )",
             )?;
             let rows = statement.query_map(params![workspace, model, schema, pipeline, representation, provider], |row| row.get(0))?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)

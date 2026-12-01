@@ -1,7 +1,6 @@
 import { CircleCheck } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { Failure, InferenceOutcome } from "../application/contracts";
-import { diagnosticInput } from "../application/diagnostic-input";
 import type {
   CredentialSettings,
   CredentialStatus,
@@ -21,6 +20,8 @@ const messages: Partial<Record<Failure["code"], string>> = {
   authentication: "Meta rejected the API key.",
   accessDenied: "This project does not have access to Muse Ember.",
   rateLimited: "Meta rate-limited the request.",
+  network: "Could not reach Meta. Check your connection and try again.",
+  providerUnavailable: "Meta is temporarily unavailable. Try again shortly.",
   timeout: "The request timed out. Meta may still have processed it.",
   cancelled: "Request cancelled locally. Meta may still have processed it.",
   outputExhausted: "The model reached its output budget.",
@@ -35,7 +36,7 @@ const messages: Partial<Record<Failure["code"], string>> = {
   staleSession: "Reopen Settings and try again.",
 };
 
-function explain(error: Failure): string {
+export function explainCredentialFailure(error: Failure): string {
   const message =
     messages[error.code] ?? "The provider operation could not be completed.";
   return error.retryAfterSeconds == null
@@ -69,18 +70,22 @@ export function InferencePanel({
   model,
   diagnostics = false,
 }: {
-  provider: InferenceProvider;
+  provider?: InferenceProvider;
   credentials: CredentialSettings;
   visible: boolean;
   model: string;
   diagnostics?: boolean;
 }) {
-  const [session] = useState(() => createInferenceSession(provider));
+  const session = useMemo(
+    () => (provider ? createInferenceSession(provider) : undefined),
+    [provider],
+  );
   const [editing, setEditing] = useState(false);
   const [showDraft, setShowDraft] = useState(false);
   const [confirmCheck, setConfirmCheck] = useState(false);
   const [status, setStatus] = useState<CredentialStatus>();
   const [busy, setBusy] = useState<"credential" | "inference" | undefined>();
+  const [validated, setValidated] = useState<boolean>();
   const [message, setMessage] = useState("");
   const [outcome, setOutcome] = useState<InferenceOutcome>();
   const [usage, setUsage] = useState(emptyUsage);
@@ -101,7 +106,7 @@ export function InferencePanel({
       ) {
         timer = window.setTimeout(() => void initialize(attemptsLeft - 1), 100);
       } else {
-        setMessage(explain(current.error));
+        setMessage(explainCredentialFailure(current.error));
       }
     }
     void initialize(10);
@@ -113,7 +118,7 @@ export function InferencePanel({
       setConfirmCheck(false);
     };
   }, [credentials, visible]);
-  useEffect(() => () => session.invalidate(), [session]);
+  useEffect(() => () => session?.invalidate(), [session]);
 
   function editKey() {
     setEditing(true);
@@ -132,7 +137,7 @@ export function InferencePanel({
   async function refresh() {
     const current = await credentials.status();
     if (current.ok) setStatus(current.value);
-    else setMessage(explain(current.error));
+    else setMessage(explainCredentialFailure(current.error));
     return current;
   }
 
@@ -153,11 +158,24 @@ export function InferencePanel({
           : await credentials.remove();
       if (result.ok) {
         setOutcome(undefined);
+        setValidated(action === "save" ? true : undefined);
         closeEditor();
       } else {
-        setMessage(explain(result.error));
+        setMessage(explainCredentialFailure(result.error));
       }
       await refresh();
+    } finally {
+      setBusy(undefined);
+    }
+  }
+
+  async function validateSaved() {
+    setBusy("credential");
+    setMessage("");
+    try {
+      const result = await credentials.validate();
+      setValidated(result.ok);
+      if (!result.ok) setMessage(explainCredentialFailure(result.error));
     } finally {
       setBusy(undefined);
     }
@@ -189,17 +207,20 @@ export function InferencePanel({
   }
 
   async function checkConnection() {
-    if (busy) return;
+    if (!import.meta.env.DEV || !session || busy) return;
     setConfirmCheck(false);
     setBusy("inference");
     setMessage("");
     setOutcome(undefined);
     try {
+      const { diagnosticInput } =
+        await import("../application/diagnostic-input");
       const result = await session.run(diagnosticInput("text"));
       if (result) {
         setUsage(result.usage);
         setOutcome(result.outcome);
-        if (!result.outcome.ok) setMessage(explain(result.outcome.error));
+        if (!result.outcome.ok)
+          setMessage(explainCredentialFailure(result.outcome.error));
       }
       await refresh();
     } finally {
@@ -339,13 +360,27 @@ export function InferencePanel({
           {diagnostics
             ? health
             : configured
-              ? "Configured"
+              ? validated === true
+                ? "Connected"
+                : validated === false
+                  ? "Last check failed"
+                  : "Configured"
               : status
                 ? "No API key configured"
                 : message
                   ? "Status unavailable"
                   : "Checking…"}
         </span>
+        {configured && !diagnostics && (
+          <button
+            className="provider-icon"
+            type="button"
+            disabled={Boolean(busy) || editing}
+            onClick={() => void validateSaved()}
+          >
+            <Icon name="refresh" /> Validate
+          </button>
+        )}
         {diagnostics && (
           <button
             className="provider-icon"
@@ -361,7 +396,7 @@ export function InferencePanel({
             }
             disabled={busy === "credential" || Boolean(visible && editing)}
             onClick={() =>
-              busy === "inference" ? session.cancel() : void requestCheck()
+              busy === "inference" ? session?.cancel() : void requestCheck()
             }
           >
             <Icon name={busy === "inference" ? "close" : "refresh"} />

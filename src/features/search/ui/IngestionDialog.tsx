@@ -18,6 +18,7 @@ export function IngestionDialog({
   motion,
   onProceed,
   onCancel,
+  onBackground,
 }: {
   view: IngestionView;
   allowance: number;
@@ -25,6 +26,7 @@ export function IngestionDialog({
   motion: boolean;
   onProceed: (ask: boolean) => void;
   onCancel: () => void;
+  onBackground?: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const artwork = useRef<SVGSVGElement>(null);
@@ -84,15 +86,20 @@ export function IngestionDialog({
             {view.files ? "Add files" : "Add folder"}
           </h2>
           <p>
-            Newly selected files are sent to Ember for analysis when needed.
-            Saved analyses are reused. Your current processing allowance is{" "}
-            <strong>
-              {(allowance / 1_000_000_000).toLocaleString(undefined, {
-                style: "currency",
-                currency: "USD",
-              })}
-            </strong>
-            .
+            Movroot sends supported new and changed files from this selection to
+            Ember while running. Saved analyses are reused. You can remove the
+            source from Library to stop syncing it.
+            {allowance > 0 && (
+              <>
+                {" "}
+                Your processing limit is{" "}
+                {(allowance / 1_000_000_000).toLocaleString(undefined, {
+                  style: "currency",
+                  currency: "USD",
+                })}
+                .
+              </>
+            )}
           </p>
           {hasQuestion && (
             <label className="ingestion-question-option">
@@ -205,6 +212,11 @@ export function IngestionDialog({
               ? "Finding files…"
               : `${view.completed} of ${view.total} files processed`}
           </p>
+          {onBackground && (
+            <button type="button" onClick={onBackground}>
+              Background
+            </button>
+          )}
           <button type="button" disabled={view.cancelling} onClick={onCancel}>
             {view.cancelling ? "Cancelling…" : "Cancel"}
           </button>

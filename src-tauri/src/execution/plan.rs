@@ -34,7 +34,6 @@ fn validate(plan: &ApprovedOrganizationPlanV1) -> Result<(), PlanError> {
         || plan.validation_schema != 1
         || plan.edit_revision < 0
         || plan.scan_id <= 0
-        || plan.operations.len() > 10_000
         || plan.folders.len() > 128
     {
         return Err(PlanError::ApprovalChanged);

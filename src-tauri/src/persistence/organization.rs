@@ -75,20 +75,18 @@ impl Store {
         self.write(move |db| {
             if write_failed.load(std::sync::atomic::Ordering::Acquire){return Err(Error::Unavailable);}
             let run = run.to_string();
-            let (budget, spent, shared): (i64,i64,i64) = db.query_row(
-                "SELECT r.budget_nanos,
-                    (SELECT coalesce(sum(CASE a.accounting_state WHEN 'reconciled' THEN a.estimated_nanos WHEN 'outstanding' THEN a.reserve_nanos ELSE 0 END),0)
-                     FROM inference_attempts a JOIN organization_steps s ON s.id=a.organization_step_id WHERE s.run_id=r.id),
-                    coalesce((SELECT amount FROM admission_estimates WHERE process_id=r.process_id),0)+(SELECT amount FROM admission_outstanding)
+            let limit: i64 = db.query_row("SELECT spending_limit FROM release_preferences", [], |row| row.get(0))?;
+            let shared: i64 = db.query_row(
+                "SELECT coalesce((SELECT sum(amount) FROM admission_estimates WHERE ?4 OR process_id=r.process_id),0)
+                    +(SELECT amount FROM admission_outstanding)
                  FROM organization_runs r WHERE r.id=?1 AND r.state='running' AND ?3>=0
                  AND ?3 < coalesce(json_extract(r.manifest_json,'$.stages.'||?2),0)",
-                 params![run,kind,ordinal], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-            if spent.checked_add(reserve).is_none_or(|v|v>budget) || shared.checked_add(reserve).is_none_or(|v|v>10_000_000_000) { let pending:i64=db.query_row("SELECT coalesce(sum(a.reserve_nanos),0) FROM inference_attempts a
+                 params![run,kind,ordinal,limit>0], |r| r.get(0))?;
+            if shared.checked_add(reserve).is_none_or(|v| limit > 0 && v > limit) { let pending:i64=db.query_row("SELECT coalesce(sum(a.reserve_nanos),0) FROM inference_attempts a
                   JOIN organization_steps s ON s.id=a.organization_step_id WHERE s.run_id=?1 AND s.state='claimed'
                  AND a.transport_state IN ('reserved','possibleSend') AND a.accounting_state='outstanding'",
                  [&run],|r|r.get(0))?;
-                if pending>0 && spent.saturating_sub(pending).checked_add(reserve).is_some_and(|v|v<=budget)
-                    && shared.saturating_sub(pending).checked_add(reserve).is_some_and(|v|v<=10_000_000_000){
+                if pending>0 && shared.saturating_sub(pending).checked_add(reserve).is_some_and(|v| limit == 0 || v <= limit){
                     return Ok(super::runs::Reservation::WaitForSettlement);
                 }
                 return Ok(super::runs::Reservation::BudgetExceeded); }

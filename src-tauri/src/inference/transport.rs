@@ -1,17 +1,23 @@
 use super::Failure;
+#[cfg(dev)]
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{Client, StatusCode, header};
 use serde::Serialize;
 use serde_json::Value;
-use std::{io::Cursor, sync::LazyLock, time::Duration};
+use std::time::Duration;
+#[cfg(dev)]
+use std::{io::Cursor, sync::LazyLock};
 
 const ENDPOINT: &str = "https://api.meta.ai/v1/responses";
+#[cfg(dev)]
 const MAX_REQUEST: usize = 128 * 1024;
 pub const MAX_RESPONSE: usize = 256 * 1024;
+#[cfg(dev)]
 const MAX_IMAGE: usize = 64 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
 
+#[cfg(dev)]
 static FIXTURES: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../../../fixtures/inference-diagnostic.json"))
         .expect("bundled diagnostic fixture JSON")
@@ -28,12 +34,14 @@ pub fn client() -> Result<Client, reqwest::Error> {
         .build()
 }
 
+#[cfg(dev)]
 fn only(value: &Value, keys: &[&str]) -> bool {
     value
         .as_object()
         .is_some_and(|map| map.keys().all(|key| keys.contains(&key.as_str())))
 }
 
+#[cfg(dev)]
 fn valid_image(url: &str) -> bool {
     let Some((prefix, encoded)) = url.split_once(',') else {
         return false;
@@ -57,6 +65,7 @@ fn valid_image(url: &str) -> bool {
         .is_ok_and(|(width, height)| (1..=512).contains(&width) && (1..=512).contains(&height))
 }
 
+#[cfg(dev)]
 pub fn validate(body: &str) -> Result<String, Failure> {
     if body.len() > MAX_REQUEST {
         return Err(Failure::new("requestLimit"));
@@ -164,6 +173,7 @@ fn retry_after(value: &str, now_seconds: u64) -> Option<u32> {
     Some(seconds)
 }
 
+#[cfg(dev)]
 pub async fn send(client: &Client, key: &str, body: String) -> Result<Reply, Failure> {
     send_inner(client, key, body, false, REQUEST_TIMEOUT).await
 }
@@ -193,6 +203,47 @@ pub(crate) fn http_failure(status: u16, hint: Option<u32>) -> Failure {
     failure.http_status = Some(status);
     failure.retry_after_seconds = hint;
     failure
+}
+
+pub(crate) async fn validate_key(client: &Client, key: &str) -> Result<(), Failure> {
+    let mut token = header::HeaderValue::from_str(&format!("Bearer {key}"))
+        .map_err(|_| Failure::new("invalidCredential"))?;
+    token.set_sensitive(true);
+    let mut response = client
+        .get("https://api.meta.ai/v1/models/muse-ember-1.0")
+        .header(header::AUTHORIZATION, token)
+        .header(header::ACCEPT, "application/json")
+        .send()
+        .await
+        .map_err(network_error)?;
+    let status = response.status().as_u16();
+    if status != 200 {
+        let hint = response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| {
+                let now = std::time::UNIX_EPOCH.elapsed().ok()?.as_secs();
+                retry_after(value, now)
+            });
+        return Err(if status == 404 {
+            Failure::new("accessDenied")
+        } else {
+            http_failure(status, hint)
+        });
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(network_error)? {
+        if body.len().saturating_add(chunk.len()) > MAX_RESPONSE {
+            return Err(Failure::new("responseLimit"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let model: Value = serde_json::from_slice(&body).map_err(|_| Failure::new("invalidJson"))?;
+    if model.get("id").and_then(Value::as_str) != Some("muse-ember-1.0") {
+        return Err(Failure::new("accessDenied"));
+    }
+    Ok(())
 }
 
 async fn send_inner(

@@ -4,9 +4,9 @@ import type { Result } from "../../inference/application/provider";
 import type { Result as DeviceResult } from "../../discovery/application/contracts";
 
 const id = z.uuid();
-export const workspacesSchema = z
-  .array(z.strictObject({ id, label: z.string().min(1).max(255) }))
-  .max(1000);
+export const workspacesSchema = z.array(
+  z.strictObject({ id, label: z.string().min(1).max(255) }),
+);
 
 const hitSchema = z.strictObject({
   id,
