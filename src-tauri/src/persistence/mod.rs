@@ -25,6 +25,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0006_relocated_result_refs.sql"),
     include_str!("migrations/0007_execution_dependencies.sql"),
     include_str!("migrations/0008_organization_taxonomy_stage.sql"),
+    include_str!("migrations/0009_filesystem_heads_apply_step.sql"),
+    include_str!("migrations/0010_explicit_organization_intent.sql"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

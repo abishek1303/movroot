@@ -34,6 +34,16 @@ export type Result<T> =
   { ok: true; value: T } | { ok: false; error: DeviceError };
 
 export const fileIdSchema = z.string().min(1).max(128).brand<"FileId">();
+const directories = z
+  .array(
+    z.strictObject({
+      id: z.uuid(),
+      parentId: z.uuid().nullable(),
+      name: z.string().min(1).max(510),
+      selectable: z.boolean(),
+    }),
+  )
+  .max(40_001);
 export const discoverySchema = z.strictObject({
   status: z.enum(["complete", "partial", "truncated", "cancelled"]),
   files: z
@@ -41,12 +51,14 @@ export const discoverySchema = z.strictObject({
       z.strictObject({
         fileId: fileIdSchema,
         displayName: z.string().min(1).max(510),
-        parentPath: z.array(z.string().min(1).max(96)).max(3).optional(),
+        parentPath: z.array(z.string().min(1).max(96)).max(32).optional(),
+        parentId: z.uuid().optional(),
         extension: z.string().min(1).max(32).optional(),
         sizeBytes: z.number().int().nonnegative().optional(),
       }),
     )
     .max(10_000),
+  directories: directories.optional(),
   generation: z.uuid().optional(),
   workspaceId: z.uuid().optional(),
   persistence: z.literal("unavailable").optional(),
@@ -56,7 +68,8 @@ export const discoverySchema = z.strictObject({
 
 export const listingPageSchema = z.strictObject({
   files: discoverySchema.shape.files.max(256),
-  nextOffset: z.number().int().min(256).max(10_000).optional(),
+  directories: directories.max(256).optional(),
+  nextOffset: z.number().int().min(256).max(50_001).optional(),
 });
 export const discoveryStartSchema = discoverySchema.extend({
   ...listingPageSchema.shape,

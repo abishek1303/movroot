@@ -121,3 +121,41 @@ test("assembles only consecutive pages of the live listing", async () => {
   });
   expect(mockInvoke).toHaveBeenCalledTimes(4);
 });
+
+test("assembles a directory-only page and validates file parent references", async () => {
+  const root = "d447126b-9f5c-4797-a3cb-b54a150c1cdb";
+  const empty = "a447126b-9f5c-4797-a3cb-b54a150c1cdb";
+  const generation = "4c20fcb9-bd8e-4dd5-bacc-ae5801567157";
+  mockInvoke
+    .mockResolvedValueOnce({
+      status: "selected",
+      scope: { scopeId, label: "Synthetic", capabilities: ["discover"] },
+    })
+    .mockResolvedValueOnce({
+      status: "complete",
+      generation,
+      examined: 256,
+      unavailable: 0,
+      nextOffset: 256,
+      files: Array.from({ length: 256 }, (_, index) => ({
+        fileId: `file-${index}`,
+        displayName: "Sample.txt",
+        parentId: root,
+      })),
+    })
+    .mockResolvedValueOnce({
+      files: [],
+      directories: [
+        { id: root, parentId: null, name: "Workspace", selectable: true },
+        { id: empty, parentId: root, name: "Empty", selectable: true },
+      ],
+    });
+  await tauriDevice.selectScope();
+  const result = await tauriDevice.discover(
+    scopeId,
+    new AbortController().signal,
+  );
+  expect(result.ok && result.value.directories?.map((dir) => dir.name)).toEqual(
+    ["Workspace", "Empty"],
+  );
+});

@@ -24,6 +24,7 @@ export function DiscoveryScreen({
   analysis,
   configuredImageMode,
   budget,
+  onBudgetChange,
   organization,
   motionEnabled,
   onConfigure,
@@ -36,6 +37,7 @@ export function DiscoveryScreen({
   analysis: FileAnalysis;
   configuredImageMode: ImageMode;
   budget: number;
+  onBudgetChange?: (budget: number) => void;
   organization: OrganizationPort;
   motionEnabled: boolean;
   onConfigure: () => void;
@@ -194,7 +196,14 @@ export function DiscoveryScreen({
       action,
     );
     if (changed && selectionRevision === revision.current) {
-      setOutcome(true);
+      onHistoryChange();
+      setOutcome(changed.phase === "completed");
+      if (changed.phase === "noChanges") setStatus("No changes needed.");
+      if (changed.phase === "partial") {
+        setStatus(
+          `${changed.counts.completed} applied · ${changed.counts.pending} pending · ${changed.counts.needsReview} need review`,
+        );
+      }
     }
   }
 
@@ -268,7 +277,8 @@ export function DiscoveryScreen({
           applyRunId: intent.undoRun,
         },
       );
-      setOutcome(reversed);
+      setOutcome(reversed?.phase === "completed");
+      if (reversed) onHistoryChange();
       return;
     }
     const request = ++revision.current;
@@ -307,7 +317,8 @@ export function DiscoveryScreen({
           },
           { kind: "undo", applyRunId: intent.undoRun },
         );
-        setOutcome(reversed);
+        setOutcome(reversed?.phase === "completed");
+        if (reversed) onHistoryChange();
         return;
       }
       setOrganizationIntent(intent);
@@ -495,12 +506,14 @@ export function DiscoveryScreen({
               !outcome &&
               (review ||
                 listing.files.length > 0 ||
+                (listing.directories?.length ?? 0) > 1 ||
                 organizationIntent?.undoRun) && (
                 <FileAnalysisPanel
                   key={listingVersion}
                   analysis={analysis}
                   configuredImageMode={configuredImageMode}
                   budget={budget}
+                  onBudgetChange={onBudgetChange}
                   organization={organization}
                   organizationIntent={organizationIntent}
                   onExecute={filesystem ? execute : undefined}
@@ -519,6 +532,7 @@ export function DiscoveryScreen({
                   onConfigure={onConfigure}
                   scope={scope.scopeId}
                   files={listing.files}
+                  directories={listing.directories}
                   generation={listing.generation}
                   parentRunId={parentRunId}
                   deviceBusy={

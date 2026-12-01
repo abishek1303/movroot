@@ -104,6 +104,7 @@ export function FileAnalysisPanel({
   onConfigure,
   scope,
   files,
+  directories,
   generation,
   parentRunId,
   deviceBusy,
@@ -117,6 +118,7 @@ export function FileAnalysisPanel({
   folder,
   configuredImageMode,
   budget,
+  onBudgetChange,
   onPreview,
   preview,
   onPreviewError,
@@ -141,6 +143,7 @@ export function FileAnalysisPanel({
   onConfigure: () => void;
   scope: ScopeId;
   files: Discovery["files"];
+  directories?: Discovery["directories"];
   deviceBusy: boolean;
   review: boolean;
   onReview: (review: boolean) => void;
@@ -151,6 +154,7 @@ export function FileAnalysisPanel({
   discovering: boolean;
   configuredImageMode: ImageMode;
   budget: number;
+  onBudgetChange?: (budget: number) => void;
   folder: string;
   onPreview: (id: FileId, name: string) => void;
   preview?: { url: string; fileId: FileId };
@@ -212,6 +216,9 @@ export function FileAnalysisPanel({
     undefined,
   );
   const [openedReview, setOpenedReview] = useState(false);
+  const [organizationRequest, requestOrganization] = useState<{
+    selected: FileId[];
+  }>();
   const reviewContent = useRef<HTMLDivElement>(null);
   const reviewButton = useRef<HTMLButtonElement>(null);
   const lastReview = useRef(false);
@@ -712,22 +719,56 @@ export function FileAnalysisPanel({
     matchingIds.length > 0 && matchingIds.every((id) => selected.has(id));
   if (discovering) {
     const allowed = continuation ? new Set(continuation.eligible) : undefined;
-    for (const file of files) {
-      if (allowed && !allowed.has(file.fileId)) continue;
-      let path = "";
-      for (const part of ["", ...(file.parentPath ?? [])]) {
-        if (part) path = path ? path + "/" + part : part;
-        const id = path ? "current:" + path : "";
-        const ids = descendants.get(id);
-        if (ids) ids.push(file.fileId);
-        else descendants.set(id, [file.fileId]);
+    if (directories?.length) {
+      const nodes = new Map<string, ExplorerFolder>();
+      const parents = new Map<string, string>();
+      for (const dir of directories) {
+        nodes.set(
+          dir.id,
+          dir.parentId
+            ? { id: dir.id, name: dir.name, folders: [], files: [] }
+            : root,
+        );
+        if (dir.parentId) parents.set(dir.id, dir.parentId);
       }
+      for (const [id, parent] of parents) {
+        const node = nodes.get(id);
+        if (node) nodes.get(parent)?.folders.push(node);
+      }
+      for (const file of files) {
+        if (allowed && !allowed.has(file.fileId)) continue;
+        let parent = file.parentId;
+        for (let depth = 0; parent && depth <= 32; depth++) {
+          const node = nodes.get(parent);
+          if (!node) break;
+          const ids = descendants.get(node.id) ?? [];
+          ids.push(file.fileId);
+          descendants.set(node.id, ids);
+          parent = parents.get(parent);
+        }
+      }
+      for (const file of visibleFiles) {
+        const node = file.parentId ? nodes.get(file.parentId) : root;
+        node?.files.push({ file, name: file.displayName });
+      }
+    } else {
+      for (const file of files) {
+        if (allowed && !allowed.has(file.fileId)) continue;
+        let path = "";
+        for (const part of ["", ...(file.parentPath ?? [])]) {
+          if (part) path = path ? path + "/" + part : part;
+          const id = path ? "current:" + path : "";
+          const ids = descendants.get(id);
+          if (ids) ids.push(file.fileId);
+          else descendants.set(id, [file.fileId]);
+        }
+      }
+      for (const file of visibleFiles)
+        folderPath(root, locations, file.parentPath ?? []).files.push({
+          file,
+          name: file.displayName,
+        });
     }
-    for (const file of visibleFiles)
-      folderPath(root, locations, file.parentPath ?? []).files.push({
-        file,
-        name: file.displayName,
-      });
   }
 
   const pageIndex = Math.min(
@@ -760,6 +801,18 @@ export function FileAnalysisPanel({
     const item = progress[id];
     return item?.state !== "finished" || !("result" in item.attempt);
   });
+  const resumableSelection = pendingSelection.filter((id) => {
+    const item = progress[id];
+    return !item || item.state === "skipped" || item.state === "queued";
+  });
+  const selectedCached = selection.filter((id) => {
+    const item = progress[id];
+    return (
+      item?.state === "finished" &&
+      "result" in item.attempt &&
+      item.attempt.dispatch === "local"
+    );
+  }).length;
   const configure = !stage && needsKey(failure);
   const budgetReached = !stage && failure === "budgetExceeded";
   const usageDetails = (
@@ -777,10 +830,10 @@ export function FileAnalysisPanel({
         {money(usage.estimated)}.
       </p>
       <p>
-        Provisional reserves {money(usage.reserved + usage.inFlight)} ·{" "}
-        {usage.unresolved} unreconciled sends · {usage.ambiguous} ambiguous
-        attempts. The threshold is a local control and provider charges can
-        differ.
+        Active reserves {money(usage.inFlight)} · Unknown exposure{" "}
+        {money(usage.reserved)} · {usage.unresolved} unreconciled sends ·{" "}
+        {usage.ambiguous} ambiguous attempts. The threshold is a local control
+        and provider charges can differ.
       </p>
     </details>
   );
@@ -905,6 +958,7 @@ export function FileAnalysisPanel({
               : "primary analysis-primary-action"
           }
           aria-label="Organize analyzed files"
+          aria-describedby="organization-evidence"
           ref={reviewButton}
           onClick={() => {
             if (motionEnabled && analysisVisual.current) {
@@ -914,6 +968,7 @@ export function FileAnalysisPanel({
                 flipState.current = undefined;
               }
             }
+            requestOrganization({ selected: [...selection] });
             setOpenedReview(true);
             onReview(true);
           }}
@@ -921,6 +976,12 @@ export function FileAnalysisPanel({
           <Layers aria-hidden="true" /> Organize{" "}
           <ArrowRight aria-hidden="true" />
         </button>
+      )}
+      {canReview && !discovering && (
+        <p id="organization-evidence">
+          Meta receives selected eligible summaries, permitted filename cues and
+          folder labels.
+        </p>
       )}
       {!stage && (
         <div className="analysis-preparation">
@@ -965,7 +1026,7 @@ export function FileAnalysisPanel({
         <p>
           {discovering
             ? "Supported files are processed by Meta Model API."
-            : "Saved summary excerpts are processed by Meta Model API when proposals are generated."}{" "}
+            : "Selected eligible summaries, permitted filename cues, and folder labels are sent to Meta Model API to generate proposals."}{" "}
           Charges may apply.
         </p>
         <p>
@@ -990,6 +1051,33 @@ export function FileAnalysisPanel({
               {withCaveats > 0 && <li>{withCaveats} with analysis caveats</li>}
             </ul>
           )}
+        <p>
+          {selection.length - pendingSelection.length} selected files with
+          results ({selectedCached} restored) · {pendingSelection.length}{" "}
+          selected without results
+        </p>
+        {pendingSelection.length > 0 && (
+          <p>
+            Estimated processing if all remaining selected files need analysis{" "}
+            {displayMoney(pendingSelection.length * 350_000)}.
+          </p>
+        )}
+        {onBudgetChange && (
+          <label>
+            Analysis allowance{" "}
+            <select
+              value={budget}
+              disabled={Boolean(stage)}
+              onChange={(event) => onBudgetChange(Number(event.target.value))}
+            >
+              {fileAnalysisPolicy.budgets.map((preset) => (
+                <option key={preset} value={preset}>
+                  {money(preset)}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
         {usageDetails}
         <button
           type="button"
@@ -1089,6 +1177,8 @@ export function FileAnalysisPanel({
           <ReviewPreview
             files={files}
             organization={organization}
+            request={organizationRequest}
+            onOrganizationBusy={onBusy}
             progress={progress}
             intent={organizationIntent}
             onExecute={onExecute}
@@ -1164,9 +1254,22 @@ export function FileAnalysisPanel({
           )}
         </div>
         {budgetReached && (
-          <p className="workflow-notice" data-severity="warning" role="status">
-            {message}
-          </p>
+          <div className="workflow-notice" data-severity="warning">
+            <p role="status">{message}</p>
+            <button
+              type="button"
+              onClick={() => chargesDialog.current?.showModal()}
+            >
+              Change allowance
+            </button>
+            <button
+              type="button"
+              disabled={deviceBusy || !resumableSelection.length}
+              onClick={() => void startAnalysis(resumableSelection, selection)}
+            >
+              Resume analysis
+            </button>
+          </div>
         )}
         <FilesystemBrowser
           title="Files"
@@ -1208,7 +1311,7 @@ export function FileAnalysisPanel({
           embedded={discovering}
         >
           {discovering ? (
-            visibleFiles.length ? (
+            visibleFiles.length || root.folders.length ? (
               <FolderExplorer
                 root={root}
                 searching={Boolean(searchTerm || filter)}

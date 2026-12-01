@@ -46,7 +46,7 @@ impl DeviceState {
                     && grant
                         .listing
                         .as_ref()
-                        .is_some_and(|(id, _)| *id == generation)
+                        .is_some_and(|(id, _, _)| *id == generation)
             })
             .ok_or(DeviceError::ScopeInactive)?;
         let workspace = grant.workspace.clone().ok_or(DeviceError::Unavailable)?;
@@ -91,10 +91,10 @@ impl DeviceState {
             .as_ref()
             .filter(|grant| grant.scope.scope_id == scope)
             .ok_or(DeviceError::ScopeInactive)?;
-        let (_, files) = grant
+        let (_, files, _) = grant
             .listing
             .as_ref()
-            .filter(|(id, _)| *id == generation)
+            .filter(|(id, _, _)| *id == generation)
             .ok_or(DeviceError::ScopeInactive)?;
         Ok(files.iter().map(|file| file.file_id).collect())
     }
@@ -119,7 +119,7 @@ impl DeviceState {
             || grant
                 .listing
                 .as_ref()
-                .is_none_or(|(id, _)| *id != generation)
+                .is_none_or(|(id, _, _)| *id != generation)
         {
             return Err(DeviceError::ScopeInactive);
         }

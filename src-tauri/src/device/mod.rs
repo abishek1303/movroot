@@ -104,7 +104,11 @@ struct Grant {
     scope: Scope,
     root: Arc<Root>,
     resources: HashMap<Uuid, Resource>,
-    listing: Option<(Uuid, Vec<discovery::FileMetadata>)>,
+    listing: Option<(
+        Uuid,
+        Vec<discovery::FileMetadata>,
+        Vec<discovery::DirectoryMetadata>,
+    )>,
     workspace: Option<String>,
     discovery_scan: Option<i64>,
     catalog_cancelled: Arc<AtomicBool>,
@@ -401,6 +405,8 @@ impl DeviceState {
             })
             .transpose();
         let recovery_ok = recovery_ok && tracked.is_ok();
+        #[cfg(test)]
+        let enumeration_start = std::time::Instant::now();
         let scanned = std::panic::catch_unwind(|| {
             discovery::scan(
                 &work.root,
@@ -426,14 +432,19 @@ impl DeviceState {
             return Ok(Discovery::cancelled());
         };
         let (mut result, resources) = scanned?;
+        #[cfg(test)]
+        let (enumeration_elapsed, writer_start) =
+            (enumeration_start.elapsed(), std::time::Instant::now());
         let mut workspace = None;
         if let Some(persistence) = persistence {
             let reconciled = match (persistence, work.root.persistent_key()) {
                 (Ok(store), Ok(key)) if recovery_ok => result
                     .catalog_scan(started_at, key, label, &resources)
                     .map(|scan| {
-                        workspace =
-                            tauri::async_runtime::block_on(store.reconcile_bound(scan)).ok();
+                        workspace = tauri::async_runtime::block_on(
+                            store.reconcile_bound(scan, work.operation.cancelled.clone()),
+                        )
+                        .ok();
                         workspace.is_some()
                     })
                     .unwrap_or(true),
@@ -453,17 +464,20 @@ impl DeviceState {
         else {
             return Ok(Discovery::cancelled());
         };
+        #[cfg(test)]
+        let (writer_elapsed, publication_start) =
+            (writer_start.elapsed(), std::time::Instant::now());
         let generation = Uuid::new_v4();
-        let mut files = std::mem::take(&mut result.files);
+        let files = std::mem::take(&mut result.files);
+        let directories = std::mem::take(&mut result.directories);
         result.generation = Some(generation);
-        if files.len() > discovery::PAGE_SIZE {
-            result.next_offset = Some(discovery::PAGE_SIZE);
-        }
-        result.files = files[..files.len().min(discovery::PAGE_SIZE)].to_vec();
-        files.shrink_to_fit();
+        let page = ListingPage::new(&files, &directories, 0);
+        result.next_offset = page.next_offset;
+        result.files = page.files;
+        result.directories = page.directories;
         grant.catalog_cancelled.store(true, Ordering::Release);
         grant.catalog_cancelled = Arc::new(AtomicBool::new(false));
-        grant.listing = Some((generation, files));
+        grant.listing = Some((generation, files, directories));
         let (workspace, scan) = workspace.unzip();
         result.workspace_id = workspace.clone();
         grant.workspace = workspace;
@@ -472,7 +486,34 @@ impl DeviceState {
             .into_iter()
             .map(|resource| (resource.id, resource))
             .collect();
+        #[cfg(test)]
+        if grant.resources.len() == discovery::MAX_FILES && persistence.is_some() {
+            eprintln!(
+                "10,000-file rediscovery phases: enumerate={enumeration_elapsed:?}, reconcile={writer_elapsed:?}, publish={:?}",
+                publication_start.elapsed()
+            );
+        }
         Ok(result)
+    }
+
+    pub(crate) fn organization_directories(
+        &self,
+        scope: Uuid,
+        listing: Uuid,
+    ) -> Result<Vec<(Vec<String>, mutation::Parents)>, DeviceError> {
+        let state = self.0.lock().unwrap();
+        let (_, _, directories) = state
+            .active
+            .as_ref()
+            .filter(|grant| grant.scope.scope_id == scope)
+            .and_then(|grant| grant.listing.as_ref())
+            .filter(|(generation, _, _)| *generation == listing)
+            .ok_or(DeviceError::ScopeInactive)?;
+        Ok(directories
+            .iter()
+            .filter(|node| !node.path.is_empty())
+            .map(|node| (node.path.clone(), node.proofs.clone()))
+            .collect())
     }
 
     pub(crate) fn organization_scan(
@@ -489,7 +530,7 @@ impl DeviceState {
                     && grant
                         .listing
                         .as_ref()
-                        .is_some_and(|(id, _)| *id == generation)
+                        .is_some_and(|(id, _, _)| *id == generation)
             })
             .and_then(|grant| grant.discovery_scan)
             .ok_or(DeviceError::ScopeInactive)
@@ -572,17 +613,20 @@ impl DeviceState {
     ) -> Result<ListingPage, DeviceError> {
         let scope = parse_scope(scope_id)?;
         let session = self.0.lock().unwrap();
-        let (_, files) = session
+        let (_, files, directories) = session
             .active
             .as_ref()
             .filter(|grant| grant.scope.scope_id == scope)
             .and_then(|grant| grant.listing.as_ref())
-            .filter(|(current, _)| *current == generation)
+            .filter(|(current, _, _)| *current == generation)
             .ok_or(DeviceError::ScopeInactive)?;
-        if offset == 0 || offset >= files.len() || offset % discovery::PAGE_SIZE != 0 {
+        if offset == 0
+            || offset >= files.len() + directories.len()
+            || offset % discovery::PAGE_SIZE != 0
+        {
             return Err(DeviceError::InvalidRequest);
         }
-        Ok(ListingPage::new(files, offset))
+        Ok(ListingPage::new(files, directories, offset))
     }
 
     pub fn run_read(
@@ -706,6 +750,63 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn recursive_listing_distinguishes_duplicate_names_and_keeps_empty_directories() {
+        let fixture = std::path::PathBuf::from("/private/tmp")
+            .join(format!("movroot-nested-{}", Uuid::new_v4()));
+        for dir in ["Outer/Nested", "Empty", ".git", ".Hidden"] {
+            std::fs::create_dir_all(fixture.join(dir)).unwrap();
+        }
+        for file in [
+            "same.txt",
+            "Outer/Nested/same.txt",
+            ".git/ignored.txt",
+            ".Hidden/note.txt",
+        ] {
+            std::fs::write(fixture.join(file), "fixture bytes").unwrap();
+        }
+        std::os::unix::fs::symlink(fixture.join("Outer"), fixture.join("Alias")).unwrap();
+        let state = DeviceState::default();
+        state.page_ready();
+        let ticket = state.begin_picker().unwrap();
+        let Selection::Selected { scope } =
+            state.finish_picker(ticket, Some(fixture.clone())).unwrap()
+        else {
+            panic!("expected scope");
+        };
+        let scope_id = scope.scope_id.to_string();
+        let listing = serde_json::to_value(state.discover(&scope_id, 1).unwrap()).unwrap();
+        let files = listing["files"].as_array().unwrap();
+        let dirs = listing["directories"].as_array().unwrap();
+        assert_eq!(files.len(), 3);
+        let duplicates = files
+            .iter()
+            .filter(|file| file["displayName"] == "same.txt")
+            .collect::<Vec<_>>();
+        assert_eq!(duplicates.len(), 2);
+        assert_ne!(duplicates[0]["parentId"], duplicates[1]["parentId"]);
+        assert!(
+            dirs.iter()
+                .any(|row| row["name"] == "Empty" && row["selectable"] == true)
+        );
+        assert!(
+            dirs.iter()
+                .any(|row| row["name"] == ".git" && row["selectable"] == false)
+        );
+        assert!(
+            files
+                .iter()
+                .any(|row| row["parentPath"] == serde_json::json!(["Outer", "Nested"]))
+        );
+        assert!(
+            files
+                .iter()
+                .any(|row| row["parentPath"] == serde_json::json!([".Hidden"]))
+        );
+        std::fs::remove_dir_all(fixture).unwrap();
+    }
+
     #[cfg(any(target_os = "macos", windows))]
     #[test]
     fn discovery_bounds_results_and_invalidates_the_previous_listing() {
@@ -733,11 +834,12 @@ mod tests {
         assert_eq!(row["displayName"], "é.txt");
         assert_eq!(row["sizeBytes"], 6);
         let previous = row["fileId"].as_str().unwrap();
+        let in_flight = state.start(&key, 3, None).unwrap().unwrap();
         state.cancel(&key, 3).unwrap();
-        assert_eq!(
-            serde_json::to_value(state.discover(&key, 3).unwrap()).unwrap()["status"],
-            "cancelled"
-        );
+        let cancelled = serde_json::to_value(state.run_discovery(in_flight).unwrap()).unwrap();
+        assert_eq!(cancelled["status"], "cancelled");
+        assert!(cancelled.get("generation").is_none());
+        assert!(cancelled["files"].as_array().unwrap().is_empty());
         assert!(matches!(
             state.discover(&key, 3),
             Err(DeviceError::InvalidRequest)
@@ -917,6 +1019,181 @@ mod execution_tests {
     #[test]
     fn unsettled_mkdir_leaves_existing_directory_unattributed() {
         execution_fixture(true, false, true);
+    }
+
+    #[test]
+    fn ceiling_apply_rediscover_and_inverse_preserve_independent_manifest() {
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+        use std::{fs, os::unix::fs::MetadataExt, time::Instant};
+
+        struct Fixture(std::path::PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let fixture = Fixture(
+            std::path::Path::new("/private/tmp")
+                .join(format!("movroot-ceiling-{}", Uuid::new_v4())),
+        );
+        let scope_path = fixture.0.join("workspace");
+        fs::create_dir_all(&scope_path).unwrap();
+        let content = b"synthetic ceiling test";
+        for index in 0..10_000 {
+            fs::write(scope_path.join(format!("source-{index:05}.txt")), content).unwrap();
+        }
+        let manifest = |folder: &std::path::Path| {
+            fs::read_dir(folder)
+                .unwrap()
+                .filter_map(|entry| {
+                    let entry = entry.unwrap();
+                    let stat = fs::symlink_metadata(entry.path()).unwrap();
+                    stat.is_file().then(|| {
+                        let hash =
+                            <[u8; 32]>::from(Sha256::digest(fs::read(entry.path()).unwrap()));
+                        (entry.file_name(), (stat.dev(), stat.ino(), hash))
+                    })
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let original = manifest(&scope_path);
+        assert_eq!(original.len(), 10_000);
+        let store = Store::start(&fixture.0.join("db")).unwrap();
+        let persistence = Ok(store.clone());
+        let device = DeviceState::default();
+        device.page_ready();
+        let Selection::Selected { scope } = device
+            .finish_picker(device.begin_picker().unwrap(), Some(scope_path.clone()))
+            .unwrap()
+        else {
+            panic!("expected fixture scope");
+        };
+        let listing = |request| {
+            device
+                .discover_and_reconcile(
+                    device
+                        .start(&scope.scope_id.to_string(), request, None)
+                        .unwrap()
+                        .unwrap(),
+                    Some(&persistence),
+                )
+                .unwrap()
+                .generation
+                .unwrap()
+        };
+        let binding = Binding {
+            scope_id: scope.scope_id,
+            listing_generation: listing(1),
+        };
+        let lease = Arc::new(
+            device
+                .mutation_lease(binding.scope_id, binding.listing_generation)
+                .unwrap(),
+        );
+        let plan_id = Uuid::new_v4();
+        let validation_id = Uuid::new_v4();
+        let folder_id = Uuid::new_v4();
+        let workspace = lease.workspace.clone();
+        let scan = device
+            .organization_scan(binding.scope_id, binding.listing_generation)
+            .unwrap();
+        let hash = <[u8; 32]>::from(Sha256::digest(content));
+        tauri::async_runtime::block_on(store.write(move |db| {
+            let mut query = db.prepare(
+                "SELECT f.id,v.id,f.display_name FROM files f JOIN file_versions v ON v.file_id=f.id
+                 WHERE f.workspace_id=?1 AND v.superseded_at IS NULL ORDER BY f.id"
+            )?;
+            let digest_hex: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+            let operations = query.query_map([&workspace], |row| Ok(json!({
+                "fileId":row.get::<_,String>(0)?,"versionId":row.get::<_,String>(1)?,
+                "sourceSha256":digest_hex,"destinationFolderId":folder_id,
+                "targetName":row.get::<_,String>(2)?,"expectTargetMissing":true
+            })))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(operations.len(), 10_000);
+            let approved: ApprovedOrganizationPlanV1 = serde_json::from_value(json!({
+                "version":2,"workspaceId":workspace,"scanId":scan,"planId":plan_id,"editRevision":0,
+                "validationSchema":1,"validationId":validation_id,
+                "folders":[{"folderId":folder_id,"parentId":null,"segment":"Organized","kind":"create","expectedDirectory":{"kind":"missing"}}],
+                "operations":operations
+            })).unwrap();
+            let (payload,digest) = approved.canonical().unwrap();
+            db.execute("UPDATE file_versions SET source_sha256=?1 WHERE file_id IN (SELECT id FROM files WHERE workspace_id=?2)",
+             params![hash.as_slice(),workspace])?;
+            db.execute("INSERT INTO organization_runs(id,workspace_id,scan_id,process_id,state,budget_nanos,manifest_json,started_at,finished_at)
+              VALUES ('proposal',?1,?2,'fixture','completed',1,'{}',1,1)",params![workspace,scan])?;
+            db.execute("INSERT INTO organization_plans(id,run_id,completeness,created_at) VALUES (?1,'proposal','complete',1)",[plan_id.to_string()])?;
+            db.execute("INSERT INTO organization_members(run_id,ordinal,alias,file_id,file_version_id,display_name,disposition)
+              SELECT 'proposal', ROW_NUMBER() OVER (ORDER BY f.id)-1, f.id, f.id, v.id, f.display_name,'eligible'
+              FROM files f JOIN file_versions v ON v.file_id=f.id WHERE f.workspace_id=?1",[&workspace])?;
+            db.execute("INSERT INTO organization_items(plan_id,run_id,member_ordinal,disposition,decision)
+              SELECT ?1,'proposal',ordinal,'place','accepted' FROM organization_members WHERE run_id='proposal'",[plan_id.to_string()])?;
+            db.execute("INSERT INTO organization_validations VALUES (?1,?2,0,1,1,?3,'clear',?4)",
+              params![validation_id.to_string(),plan_id.to_string(),digest.as_slice(),payload.to_string()])?;
+            db.execute("UPDATE organization_plans SET approved_at=1,approval_sha256=?2,approval_json=?3,validation_id=?4 WHERE id=?1",
+              params![plan_id.to_string(),digest.as_slice(),payload.to_string(),validation_id.to_string()])?;
+            Ok(())
+        })).unwrap();
+
+        let run = Uuid::new_v4();
+        let execute = |lease: &Arc<mutation::Lease>, id, binding, action| {
+            let started = Instant::now();
+            let outcome =
+                tauri::async_runtime::block_on(crate::commands::execution::execute_fixture(
+                    &store,
+                    lease,
+                    id,
+                    Request {
+                        binding,
+                        action,
+                        request_id: Uuid::new_v4(),
+                    },
+                ))
+                .unwrap();
+            assert_eq!(outcome, "completed");
+            started.elapsed()
+        };
+        let apply_time = execute(
+            &lease,
+            run,
+            binding,
+            Action::Apply {
+                plan_id,
+                edit_revision: 0,
+            },
+        );
+        drop(lease);
+        assert!(manifest(&scope_path).is_empty());
+        assert_eq!(original, manifest(&scope_path.join("Organized")));
+        let read_started = Instant::now();
+        let binding = Binding {
+            listing_generation: listing(2),
+            ..binding
+        };
+        let discovery_time = read_started.elapsed();
+        assert_eq!(
+            device
+                .listing_files(binding.scope_id, binding.listing_generation)
+                .unwrap()
+                .len(),
+            10_000
+        );
+        let lease = Arc::new(
+            device
+                .mutation_lease(binding.scope_id, binding.listing_generation)
+                .unwrap(),
+        );
+        let undo_time = execute(
+            &lease,
+            Uuid::new_v4(),
+            binding,
+            Action::Undo { apply_run_id: run },
+        );
+        assert_eq!(original, manifest(&scope_path));
+        assert!(manifest(&scope_path.join("Organized")).is_empty());
+        eprintln!(
+            "Physical 10,000 files: apply={apply_time:?}, rediscover={discovery_time:?}, undo={undo_time:?}"
+        );
     }
 
     fn execution_fixture(nested: bool, interrupt_undo: bool, interrupt_folder: bool) {

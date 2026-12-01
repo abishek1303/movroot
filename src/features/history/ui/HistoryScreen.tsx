@@ -34,16 +34,19 @@ import type {
 const when = (time: number) => new Date(time).toLocaleString();
 const money = (cost: number) => `$${(cost / 1_000_000_000).toFixed(6)}`;
 const label = (status: string) =>
-  status === "proposed"
-    ? "Proposal ready"
-    : status === "awaitingValidation"
-      ? "Awaiting validation"
-      : (status[0]?.toUpperCase() ?? "") + status.slice(1);
+  status === "noChanges"
+    ? "No changes needed"
+    : status === "proposed"
+      ? "Proposal ready"
+      : status === "awaitingValidation"
+        ? "Awaiting validation"
+        : (status[0]?.toUpperCase() ?? "") + status.slice(1);
 
 function HistoryStatus({ status }: { status: string }) {
   const kind: Status = [
     "complete",
     "completed",
+    "noChanges",
     "succeeded",
     "applied",
     "ready",
@@ -278,12 +281,13 @@ function RunDetails({
   }, [current, session.files]);
   const applied = session.applyAt !== null;
   const canShowAfter =
-    applied &&
-    (session.status === "completed" ||
-      session.status === "partial" ||
-      counts.moved > 0 ||
-      counts.created > 0 ||
-      (counts.unknown > 0 && Boolean(current?.rows)));
+    session.status === "noChanges" ||
+    (applied &&
+      (session.status === "completed" ||
+        session.status === "partial" ||
+        counts.moved > 0 ||
+        counts.created > 0 ||
+        (counts.unknown > 0 && Boolean(current?.rows))));
   const shownSide = canShowAfter ? side : "before";
   const projection = useMemo(() => {
     const root: ExplorerFolder = { id: "", name, folders: [], files: [] };
@@ -422,6 +426,11 @@ function RunDetails({
           {counts.unknown > 0
             ? ` · ${counts.unknown.toLocaleString()} need attention`
             : ""}
+        </p>
+      )}
+      {current?.rows?.some((row) => row.verification === "changed") && (
+        <p className="history-evidence-note" role="status">
+          Some recorded locations have changed since this run.
         </p>
       )}
       {canShowAfter && (

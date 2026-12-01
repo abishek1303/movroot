@@ -54,8 +54,9 @@ export const historyRows = {
   organizationSnapshot: z.strictObject({
     id: cursor,
     folder: z.boolean(),
-    before: z.array(z.string()).max(4).nullable(),
-    after: z.array(z.string()).max(4).nullable(),
+    before: z.array(z.string()).max(33).nullable(),
+    after: z.array(z.string()).max(33).nullable(),
+    verification: z.string().nullable().optional(),
   }),
   filesystemRuns: z.strictObject({
     id: z.uuid(),

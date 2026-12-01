@@ -71,7 +71,10 @@ export const tauriDevice: DeviceAdapter = {
       let next = nextOffset;
       while (next !== undefined) {
         if (signal.aborted) return { ok: false, error: "cancelled" };
-        if (!generation || next !== listing.files.length)
+        if (
+          !generation ||
+          next !== listing.files.length + (listing.directories?.length ?? 0)
+        )
           return { ok: false, error: "transportError" };
         const page = listingPageSchema.parse(
           await invoke("read_device_listing_page", {
@@ -79,14 +82,49 @@ export const tauriDevice: DeviceAdapter = {
           }),
         );
         if (
-          !page.files.length ||
+          page.files.length + (page.directories?.length ?? 0) === 0 ||
+          page.files.length + (page.directories?.length ?? 0) > 256 ||
+          (listing.directories?.length ?? 0) + (page.directories?.length ?? 0) >
+            40_001 ||
           listing.files.length + page.files.length > 10_000
         )
           return { ok: false, error: "transportError" };
         listing.files.push(...page.files);
+        if (page.directories?.length)
+          (listing.directories ??= []).push(...page.directories);
         next = page.nextOffset;
       }
       if (signal.aborted) return { ok: false, error: "cancelled" };
+      if (listing.directories?.length) {
+        const directoryById = new Map(
+          listing.directories.map((directory) => [directory.id, directory]),
+        );
+        const roots = listing.directories.filter(
+          (directory) => directory.parentId === null,
+        );
+        if (
+          directoryById.size !== listing.directories.length ||
+          roots.length !== 1
+        )
+          return { ok: false, error: "transportError" };
+        for (const directory of listing.directories) {
+          let parent = directory.parentId;
+          let depth = 0;
+          while (parent) {
+            const node = directoryById.get(parent);
+            if (!node?.selectable || ++depth > (directory.selectable ? 32 : 33))
+              return { ok: false, error: "transportError" };
+            parent = node.parentId;
+          }
+        }
+        if (
+          listing.files.some(
+            (file) =>
+              !file.parentId || !directoryById.get(file.parentId)?.selectable,
+          )
+        )
+          return { ok: false, error: "transportError" };
+      }
       return {
         ok: true,
         value: { ...listing, ...(generation && { generation }) },

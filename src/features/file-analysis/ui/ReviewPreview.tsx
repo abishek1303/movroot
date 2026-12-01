@@ -47,6 +47,8 @@ const messages: Record<string, string> = {
     "The checked destinations changed. Check the plan again before approving.",
   budgetExceeded:
     "The proposal reached its budget. Go back to Analyze and review the available results before trying again.",
+  retryDisclosureRequired:
+    "Some requests may already have been sent. Continuing can incur another charge.",
   continuationChanged:
     "The workspace or analyzed evidence changed. Generate a fresh proposal.",
   cancelled: "Organization generation stopped.",
@@ -56,6 +58,8 @@ const messages: Record<string, string> = {
 
 export function ReviewPreview({
   organization,
+  request,
+  onOrganizationBusy,
   intent,
   scope,
   files,
@@ -76,6 +80,8 @@ export function ReviewPreview({
   visible,
 }: {
   organization: OrganizationPort;
+  request?: { selected: FileId[] };
+  onOrganizationBusy: (busy: boolean) => void;
   intent?: OrganizationIntent;
   scope: OrganizationScope;
   files: File[];
@@ -109,6 +115,8 @@ export function ReviewPreview({
     externalBusy || (intent?.plan !== undefined && plan?.current === false);
   const [generating, setGenerating] = useState(false);
   const [message, setMessage] = useState("");
+  const [noNewChanges, setNoNewChanges] = useState(false);
+  const [retryPossible, allowRetry] = useState(false);
   const [query, setQuery] = useState("");
   const [issueQuery, setIssueQuery] = useState("");
   const [issuePage, setIssuePage] = useState(0);
@@ -138,15 +146,26 @@ export function ReviewPreview({
     },
   );
 
-  const generateInitial = useEffectEvent(() => {
-    if (
-      !busy &&
-      !processing &&
-      !intent?.plan &&
-      !intent?.undoRun &&
-      !intent?.inspectRun
-    )
-      void generate();
+  function isNoChange(saved: Plan) {
+    return (
+      !saved.partial &&
+      saved.rows.some(
+        (row) => row.kind === "keep" || row.kind === "inherited",
+      ) &&
+      saved.rows.every((row) =>
+        ["keep", "held", "inherited"].includes(row.kind),
+      )
+    );
+  }
+
+  const consumed = useRef<typeof request>(undefined);
+  const initial = useEffectEvent((saved: Plan | null) => {
+    if (request && consumed.current !== request && !intent) {
+      consumed.current = request;
+      if (!saved) void generate();
+      else if (saved.applyRun || isNoChange(saved))
+        void generate(false, false, saved.id);
+    }
   });
 
   useEffect(() => {
@@ -163,7 +182,7 @@ export function ReviewPreview({
             ? current
             : saved,
         );
-        if (!saved) generateInitial();
+        initial(saved);
       },
       () => {
         if (live) setMessage("Could not open saved proposals.");
@@ -172,7 +191,14 @@ export function ReviewPreview({
     return () => {
       live = false;
     };
-  }, [visible, organization, scopeId, listingGeneration, intent?.plan]);
+  }, [
+    visible,
+    organization,
+    scopeId,
+    listingGeneration,
+    intent?.plan,
+    request,
+  ]);
 
   function failure(error: unknown) {
     setMessage(
@@ -181,7 +207,11 @@ export function ReviewPreview({
     );
   }
 
-  async function generate() {
+  async function generate(retryPossible = false, fresh = false, base?: string) {
+    const parent = fresh ? undefined : continuation;
+    if (!parent && !request?.selected.length) return;
+    onOrganizationBusy(true);
+    setNoNewChanges(false);
     setMessage("");
     setProcessing(true);
     setGenerating(true);
@@ -189,16 +219,22 @@ export function ReviewPreview({
       const id = await organization.generate(
         scope,
         originalImages,
-        continuation,
+        parent,
+        base,
+        parent ? undefined : request?.selected,
+        retryPossible,
       );
       setPlan(await organization.read(scope, id));
-      if (continuation) setHasContinued(true);
+      if (base && id === base) setNoNewChanges(true);
+      if (parent) setHasContinued(true);
       setForm(undefined);
     } catch (error) {
+      allowRetry(String(error) === "retryDisclosureRequired");
       failure(error);
     } finally {
       setGenerating(false);
       setProcessing(false);
+      onOrganizationBusy(false);
       onHistoryChange();
     }
   }
@@ -275,7 +311,9 @@ export function ReviewPreview({
     ? []
     : (plan?.rows ?? []).filter(
         (row) =>
-          row.kind === "place" && row.decision === "pending" && row.folder,
+          row.kind === "place" &&
+          row.decision === "pending" &&
+          (row.folder || row.explicitOperation),
       );
   const includePending =
     pendingMoves.length > 0 && pendingMoves.every((row) => !row.stale);
@@ -322,7 +360,7 @@ export function ReviewPreview({
         (includePending &&
           row.kind === "place" &&
           row.decision === "pending" &&
-          Boolean(row.folder)));
+          Boolean(row.folder || row.explicitOperation)));
     const name =
       proposed && row.useStem && row.stem
         ? row.stem + (file.extension ? "." + file.extension : "")
@@ -516,6 +554,29 @@ export function ReviewPreview({
             </button>
           )}
         </div>
+      )}
+      {continuation && !generating && (
+        <button
+          type="button"
+          disabled={processing || externalBusy}
+          onClick={() => void generate(retryPossible)}
+        >
+          {retryPossible
+            ? "Continue with possible additional charges"
+            : "Continue"}
+        </button>
+      )}
+      {request?.selected.length && plan && !intent?.plan && !generating && (
+        <button
+          type="button"
+          disabled={busy || processing}
+          onClick={() => void generate(false, true)}
+        >
+          Regenerate proposal
+        </button>
+      )}
+      {plan && (noNewChanges || isNoChange(plan)) && (
+        <p role="status">No changes needed for the eligible files.</p>
       )}
       {plan?.partial && (
         <p className="workflow-notice" data-severity="warning" role="status">

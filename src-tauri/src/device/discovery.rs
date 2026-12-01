@@ -17,6 +17,10 @@ pub(super) enum Entry {
         size: Option<u64>,
         identity: super::Identity,
     },
+    Directory {
+        name: OsString,
+        opaque: bool,
+    },
     Skipped,
     Unavailable,
 }
@@ -29,9 +33,24 @@ pub struct FileMetadata {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     parent_path: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    parent_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     extension: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     size_bytes: Option<u64>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct DirectoryMetadata {
+    pub id: Uuid,
+    parent_id: Option<Uuid>,
+    name: String,
+    selectable: bool,
+    #[serde(skip)]
+    pub(super) path: Vec<String>,
+    #[serde(skip)]
+    pub(super) proofs: super::mutation::Parents,
 }
 
 #[derive(Serialize)]
@@ -48,6 +67,8 @@ pub enum ScanStatus {
 pub struct Discovery {
     status: ScanStatus,
     pub(super) files: Vec<FileMetadata>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) directories: Vec<DirectoryMetadata>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) generation: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -77,6 +98,7 @@ impl Discovery {
         Self {
             status: ScanStatus::Cancelled,
             files: Vec::new(),
+            directories: Vec::new(),
             generation: None,
             workspace_id: None,
             next_offset: None,
@@ -88,6 +110,41 @@ impl Discovery {
     }
 }
 
+fn opaque_name(name: &str) -> bool {
+    name == ".git"
+        || ["app", "bundle", "framework", "pkg"].iter().any(|suffix| {
+            std::path::Path::new(name)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case(suffix))
+        })
+}
+
+pub(super) fn discovery_parent(
+    root: &Root,
+    path: &[String],
+    proofs: &[Vec<u8>],
+) -> Result<Root, DeviceError> {
+    if path.len() != proofs.len() || path.len() > 32 {
+        return Err(DeviceError::ResourceChanged);
+    }
+    let mut parent: Option<Root> = None;
+    for (name, proof) in path.iter().zip(proofs) {
+        if name.len() > 96
+            || !crate::organization::model::valid_component(name)
+            || opaque_name(name)
+        {
+            return Err(DeviceError::InvalidRequest);
+        }
+        let child = parent.as_ref().unwrap_or(root).discovery_child(name)?;
+        if child.persistent_key()? != *proof {
+            return Err(DeviceError::ResourceChanged);
+        }
+        parent = Some(child);
+    }
+    parent.ok_or(DeviceError::UnknownFile)
+}
+
 pub(super) fn scan(
     root: &Root,
     cancelled: &AtomicBool,
@@ -97,6 +154,7 @@ pub(super) fn scan(
     let mut result = Discovery {
         status: ScanStatus::Complete,
         files: Vec::new(),
+        directories: Vec::new(),
         generation: None,
         workspace_id: None,
         next_offset: None,
@@ -107,63 +165,182 @@ pub(super) fn scan(
     };
     let mut entries = Vec::new();
 
-    if tracked.len() > MAX_FILES {
-        result.status = ScanStatus::Truncated;
-    }
-    for item in tracked.into_iter().take(MAX_FILES) {
+    let root_id = Uuid::new_v4();
+    result.directories.push(DirectoryMetadata {
+        id: root_id,
+        parent_id: None,
+        name: String::from("Workspace"),
+        selectable: true,
+        path: Vec::new(),
+        proofs: Vec::new(),
+    });
+    let mut pending = vec![(root_id, Vec::<String>::new(), Vec::new())];
+    let mut inspected = std::collections::HashMap::new();
+    while let Some((id, parents, proofs)) = pending.pop() {
         if cancelled.load(Ordering::Acquire) || started.elapsed() >= Duration::from_secs(10) {
-            result.status = ScanStatus::Truncated;
             break;
         }
-        result.examined += 1;
-        let parent = super::mutation::tracked_parent(root, &item.parents, &item.proofs);
-        let child = parent.and_then(|parent| parent.mutation_resource(&item.leaf));
-        match child {
-            Ok(Some(mut resource)) if super::catalog_keys(resource.identity).0 == item.object => {
-                resource.id = Uuid::new_v4();
-                resource.parents = item.parents;
-                resource.parent_proofs = item.proofs;
-                let metadata = describe(&resource);
-                entries.push((metadata, resource));
+        let pinned = if parents.is_empty() {
+            None
+        } else {
+            match discovery_parent(root, &parents, &proofs) {
+                Ok(parent) => Some(parent),
+                Err(_) => {
+                    result.unavailable += 1;
+                    continue;
+                }
             }
-            Ok(None) | Ok(Some(_)) => result.missing_tracked.push(item.object),
-            Err(_) => result.unavailable += 1,
+        };
+        let directory = pinned.as_ref().unwrap_or(root);
+        let mut seen_objects = std::collections::HashSet::new();
+        let mut finished = true;
+        let visited = directory.visit(
+            &mut || {
+                !cancelled.load(Ordering::Acquire) && started.elapsed() < Duration::from_secs(10)
+            },
+            &mut |entry| {
+                if result.examined == MAX_EXAMINED {
+                    result.status = ScanStatus::Truncated;
+                    finished = false;
+                    return false;
+                }
+                result.examined += 1;
+                match entry {
+                    Entry::File {
+                        name,
+                        size,
+                        identity,
+                    } => {
+                        if entries.len() == MAX_FILES {
+                            result.status = ScanStatus::Truncated;
+                            finished = false;
+                            return false;
+                        }
+                        seen_objects.insert(super::catalog_keys(identity).0);
+                        let resource = Resource {
+                            id: Uuid::new_v4(),
+                            name,
+                            identity,
+                            size,
+                            parents: parents.clone(),
+                            parent_proofs: proofs.clone(),
+                        };
+                        let mut metadata = describe(&resource);
+                        metadata.parent_id = Some(id);
+                        entries.push((metadata, resource));
+                    }
+                    Entry::Directory { name, opaque } => {
+                        let child_id = Uuid::new_v4();
+                        let label = super::display_label(&name, "Unnamed folder");
+                        let child = name
+                            .to_str()
+                            .filter(|name| {
+                                !opaque
+                                    && name.len() <= 96
+                                    && crate::organization::model::valid_component(name)
+                                    && parents.len() < 32
+                                    && !opaque_name(name)
+                            })
+                            .and_then(|name| {
+                                directory
+                                    .discovery_child(name)
+                                    .ok()
+                                    .and_then(|root| root.persistent_key().ok())
+                                    .map(|key| (name, key))
+                            });
+                        let selectable = child.is_some();
+                        let mut child_path = parents.clone();
+                        if let Some((name, _)) = &child {
+                            child_path.push((*name).to_owned());
+                        } else {
+                            child_path.clear();
+                        }
+                        let mut ancestry = proofs.clone();
+                        if let Some((_, key)) = &child {
+                            ancestry.push(key.clone());
+                        }
+                        result.directories.push(DirectoryMetadata {
+                            id: child_id,
+                            parent_id: Some(id),
+                            name: label,
+                            selectable,
+                            path: child_path,
+                            proofs: ancestry.clone(),
+                        });
+                        if let Some((name, _)) = child {
+                            let mut path = parents.clone();
+                            path.push(name.to_owned());
+                            pending.push((child_id, path, ancestry));
+                        } else {
+                            result.unavailable += 1;
+                        }
+                    }
+                    Entry::Unavailable => {
+                        finished = false;
+                        result.unavailable += 1;
+                    }
+                    Entry::Skipped => {}
+                }
+                true
+            },
+        );
+        if let Err(error) = visited {
+            if parents.is_empty() {
+                return Err(error);
+            }
+            result.unavailable += 1;
+        } else if finished
+            && !cancelled.load(Ordering::Acquire)
+            && started.elapsed() < Duration::from_secs(10)
+        {
+            inspected.insert(parents.clone(), (proofs.clone(), seen_objects));
+        }
+        if matches!(result.status, ScanStatus::Truncated) {
+            break;
         }
     }
-    root.visit(
-        &mut || !cancelled.load(Ordering::Acquire) && started.elapsed() < Duration::from_secs(10),
-        &mut |entry| {
-            if result.examined == MAX_EXAMINED {
-                result.status = ScanStatus::Truncated;
-                return false;
+    let observed = entries
+        .iter()
+        .map(|(_, resource)| super::catalog_keys(resource.identity).0)
+        .collect::<std::collections::HashSet<_>>();
+    // Tracked locations still require explicit evidence when their directory was
+    // not fully walked, such as a directory beyond the current scan boundary.
+    for item in tracked.into_iter().take(MAX_FILES) {
+        if observed.contains(&item.object) {
+            continue;
+        }
+        if cancelled.load(Ordering::Acquire)
+            || started.elapsed() >= Duration::from_secs(10)
+            || result.examined == MAX_EXAMINED
+        {
+            break;
+        }
+        let covered = matches!(result.status, ScanStatus::Complete)
+            && result.unavailable == 0
+            && inspected
+                .get(&item.parents)
+                .is_some_and(|(proofs, objects)| {
+                    proofs == &item.proofs && !objects.contains(&item.object)
+                });
+        if covered {
+            // Prove that the same directory is still linked under the scoped root.
+            if super::mutation::tracked_parent(root, &item.parents, &item.proofs).is_ok() {
+                result.missing_tracked.push(item.object);
             }
+        } else if !inspected.contains_key(&item.parents)
+            && item.parents.iter().all(|name| !opaque_name(name))
+            && let Ok(parent) = super::mutation::tracked_parent(root, &item.parents, &item.proofs)
+        {
             result.examined += 1;
-            match entry {
-                Entry::File {
-                    name,
-                    size,
-                    identity,
-                } => {
-                    if entries.len() == MAX_FILES {
-                        result.status = ScanStatus::Truncated;
-                        return false;
-                    }
-                    let resource = Resource {
-                        id: Uuid::new_v4(),
-                        name,
-                        identity,
-                        size,
-                        parents: Vec::new(),
-                        parent_proofs: Vec::new(),
-                    };
-                    entries.push((describe(&resource), resource));
+            match parent.mutation_resource(&item.leaf) {
+                Ok(None) => result.missing_tracked.push(item.object),
+                Ok(Some(resource)) if super::catalog_keys(resource.identity).0 != item.object => {
+                    result.missing_tracked.push(item.object)
                 }
-                Entry::Unavailable => result.unavailable += 1,
-                Entry::Skipped => {}
+                _ => {}
             }
-            true
-        },
-    )?;
+        }
+    }
 
     if cancelled.load(Ordering::Acquire) {
         return Ok((Discovery::cancelled(), Vec::new()));
@@ -186,6 +363,7 @@ pub(super) fn scan(
             }
         }
         if !duplicate.is_empty() {
+            result.missing_tracked.clear();
             entries.retain(|(_, resource)| {
                 !duplicate.contains(&super::catalog_keys(resource.identity).0)
             });
@@ -216,6 +394,7 @@ fn describe(resource: &Resource) -> FileMetadata {
         display_name,
         extension,
         parent_path: resource.parents.clone(),
+        parent_id: None,
         size_bytes: resource.size.filter(|size| *size <= 9_007_199_254_740_991),
     }
 }
@@ -292,17 +471,27 @@ impl Discovery {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListingPage {
-    files: Vec<FileMetadata>,
+    pub(super) files: Vec<FileMetadata>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) directories: Vec<DirectoryMetadata>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) next_offset: Option<usize>,
 }
 
 impl ListingPage {
-    pub(super) fn new(files: &[FileMetadata], offset: usize) -> Self {
-        let end = (offset + PAGE_SIZE).min(files.len());
+    pub(super) fn new(
+        files: &[FileMetadata],
+        directories: &[DirectoryMetadata],
+        offset: usize,
+    ) -> Self {
+        let count = files.len() + directories.len();
+        let end = (offset + PAGE_SIZE).min(count);
         Self {
-            files: files[offset..end].to_vec(),
-            next_offset: (end < files.len()).then_some(end),
+            files: files[offset.min(files.len())..end.min(files.len())].to_vec(),
+            directories: directories
+                [offset.saturating_sub(files.len())..end.saturating_sub(files.len())]
+                .to_vec(),
+            next_offset: (end < count).then_some(end),
         }
     }
 }

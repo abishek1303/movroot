@@ -97,7 +97,9 @@ pub struct Generate {
     parent: Option<Uuid>,
     base: Option<Uuid>,
     #[serde(default, deserialize_with = "crate::commands::analysis_run::selection")]
-    excluded: Vec<Uuid>,
+    selected: Vec<Uuid>,
+    #[serde(default)]
+    retry_possible: bool,
 }
 
 #[tauri::command]
@@ -110,7 +112,8 @@ pub async fn start_organization_run(
         original_images,
         parent,
         base,
-        excluded,
+        selected,
+        retry_possible,
     } = request;
     let _device_read = window
         .state::<DeviceState>()
@@ -133,7 +136,6 @@ pub async fn start_organization_run(
     }
     let _lease = Lease(&registry);
     let store = storage(&window)?;
-    let (_, sources) = snapshot(&scope)?;
     let workspace = scope
         .device
         .catalog_workspace(&scope.scope.to_string())
@@ -142,18 +144,54 @@ pub async fn start_organization_run(
         .device
         .organization_scan(scope.scope, scope.listing)
         .map_err(|_| "scopeInactive")?;
-    let exclude = excluded
-        .iter()
-        .copied()
-        .collect::<std::collections::HashSet<_>>();
-    if exclude.len() != excluded.len()
-        || exclude
+    let (sources, excluded) = if let Some(parent) = parent {
+        if !selected.is_empty() {
+            return Err("continuationChanged");
+        }
+        let (_, sources) = snapshot(&scope)?;
+        let ids = sources
             .iter()
-            .any(|id| !sources.iter().any(|s| s.file_id() == *id))
-    {
-        return Err("unknownFile");
-    }
-    let mut prepared = run::prepare(&store, &scope, sources, original_images, &exclude).await?;
+            .map(|source| (source.object.clone(), source.stamp.clone()))
+            .collect();
+        let current = store
+            .organization_files(workspace.clone(), ids)
+            .await
+            .map_err(|_| "persistenceUnavailable")?;
+        let members = store
+            .organization_parent_members(parent, workspace.clone())
+            .await
+            .map_err(|_| "continuationChanged")?;
+        let mut exclude = std::collections::HashSet::new();
+        let mut matched = Vec::new();
+        for (source, identity) in sources.into_iter().zip(current) {
+            let Some((file, version)) = identity else {
+                continue;
+            };
+            if let Some((expected, hold)) = members.get(&file) {
+                if expected != &version {
+                    return Err("continuationChanged");
+                }
+                if hold.as_deref() == Some("userExcluded") {
+                    exclude.insert(source.file_id());
+                }
+                matched.push(source);
+            }
+        }
+        if matched.len() != members.len() || matched.is_empty() {
+            return Err("continuationChanged");
+        }
+        (matched, exclude)
+    } else {
+        if selected.is_empty() {
+            return Err("analysisUnavailable");
+        }
+        let (_, sources) = scope
+            .device
+            .scoped_selection(scope.scope, scope.listing, &selected)
+            .map_err(|_| "unknownFile")?;
+        (sources, std::collections::HashSet::new())
+    };
+    let mut prepared = run::prepare(&store, &scope, sources, original_images, &excluded).await?;
     let base = match parent {
         Some(parent) => store
             .organization_parent_base(parent, workspace.clone())
@@ -167,6 +205,12 @@ pub async fn start_organization_run(
             return Ok(base);
         }
     }
+    prepared.add_context(
+        scope
+            .device
+            .organization_directories(scope.scope, scope.listing)
+            .map_err(|_| "scopeInactive")?,
+    );
     let graph = Graph::choose(&prepared);
     let (strategy, budget, requests) = graph.consent(prepared.count());
     let manifest = prepared.manifest(&graph, strategy, budget, requests);
@@ -188,6 +232,17 @@ pub async fn start_organization_run(
     } else {
         false
     };
+    if let Some(parent) = parent {
+        if !cache_only
+            && !retry_possible
+            && store
+                .organization_has_possible_sends(parent)
+                .await
+                .map_err(|_| "persistenceUnavailable")?
+        {
+            return Err("retryDisclosureRequired");
+        }
+    }
     let _paid = if cache_only {
         None
     } else {
@@ -619,7 +674,7 @@ pub(super) async fn organization_approval_data(
         .organization_plan_scan(plan)
         .await
         .map_err(|_| "persistenceUnavailable")?;
-    let payload = json!({"version":1,"workspaceId":workspace,"scanId":scan,"planId":plan,"editRevision":revision,"validationSchema":1,
+    let payload = json!({"version":2,"workspaceId":workspace,"scanId":scan,"planId":plan,"editRevision":revision,"validationSchema":1,
         "validationId":validation,"folders":nodes.into_values().collect::<Vec<_>>(),"operations":operations});
     let typed: crate::organization::plan::ApprovedOrganizationPlanV1 =
         serde_json::from_value(payload).map_err(|_| "invalidPlan")?;
@@ -687,7 +742,7 @@ fn folder_path<'a>(
 ) -> Result<Vec<FolderPart<'a>>, &'static str> {
     let mut path = Vec::new();
     while let Some(id) = parent {
-        if path.len() >= 3 {
+        if path.len() >= 16 {
             return Err("invalidPlan");
         }
         let node = folders
@@ -749,7 +804,7 @@ pub async fn add_organization_folder(
     }
     let folders = draft["folders"].as_array().ok_or("invalidPlan")?;
     let parts = folder_path(folders, folder.parent.as_deref())?;
-    if parts.len() >= 3 {
+    if parts.len() >= 16 {
         return Err("invalidName");
     }
     let mut path = parts.iter().map(|part| part.segment).collect::<Vec<_>>();

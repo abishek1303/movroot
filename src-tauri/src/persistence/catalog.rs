@@ -1,5 +1,9 @@
 use super::{Result, Store, now};
 use rusqlite::{OptionalExtension, params};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use uuid::Uuid;
 
 pub(crate) struct Observation {
@@ -29,16 +33,54 @@ pub(crate) struct Scan {
 impl Store {
     #[cfg(test)]
     pub(crate) async fn reconcile(&self, scan: Scan) -> Result<String> {
-        self.reconcile_bound(scan)
+        self.reconcile_bound(scan, Arc::new(AtomicBool::new(false)))
             .await
             .map(|(workspace, _)| workspace)
     }
 
-    pub(crate) async fn reconcile_bound(&self, scan: Scan) -> Result<(String, i64)> {
-        self.write(move |transaction| reconcile(transaction, scan))
-            .await
+    pub(crate) async fn reconcile_bound(
+        &self,
+        scan: Scan,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<(String, i64)> {
+        self.write(move |transaction| {
+            reconcile_live(transaction, scan, || !cancelled.load(Ordering::Acquire))
+        })
+        .await
     }
 }
+
+fn reconcile_live(
+    transaction: &rusqlite::Transaction<'_>,
+    scan: Scan,
+    live: impl Fn() -> bool,
+) -> Result<(String, i64)> {
+    if !live() {
+        return Err(super::Error::Unavailable);
+    }
+    let result = reconcile(transaction, scan)?;
+    if !live() {
+        return Err(super::Error::Unavailable);
+    }
+    Ok(result)
+}
+
+const CHANGED_HEADS_SQL: &str = "UPDATE filesystem_steps AS step SET verification='changed'
+         WHERE step.verification='verified' AND EXISTS (
+            SELECT 1 FROM filesystem_file_heads h JOIN files f ON f.id=h.file_id
+            JOIN file_versions v ON v.id=h.expected_version_id
+            JOIN scan_entries s ON s.object_key=f.object_key
+            WHERE h.apply_step_id=step.id AND f.workspace_id=?1
+              AND (v.stat_stamp<>s.stat_stamp OR f.name_key<>s.name_key OR f.parent_key<>s.parent_key))";
+
+const MISSING_HEADS_SQL: &str = "UPDATE filesystem_steps AS step SET verification='changed'
+         WHERE step.verification IN ('verified','uncertain') AND EXISTS (
+            SELECT 1 FROM filesystem_file_heads h JOIN files f ON f.id=h.file_id
+            WHERE h.apply_step_id=step.id AND f.workspace_id=?1 AND (
+              (?2 AND f.parent_key=X'') OR EXISTS (
+                SELECT 1 FROM missing_tracked_objects t WHERE t.object_key=f.object_key))
+              AND NOT EXISTS(SELECT 1 FROM scan_entries s WHERE s.object_key=f.object_key)
+         )";
 
 fn reconcile(transaction: &rusqlite::Transaction<'_>, scan: Scan) -> Result<(String, i64)> {
     let observed = now();
@@ -131,27 +173,8 @@ fn reconcile(transaction: &rusqlite::Transaction<'_>, scan: Scan) -> Result<(Str
             WHERE f.id=v.file_id AND f.workspace_id=?1 AND (f.name_key<>s.name_key OR f.parent_key<>s.parent_key))",
         params![workspace, observed],
     )?;
-    transaction.execute(
-        "UPDATE filesystem_steps AS step SET verification='changed'
-         WHERE step.verification='verified' AND EXISTS (
-            SELECT 1 FROM filesystem_file_heads h JOIN files f ON f.id=h.file_id
-            JOIN file_versions v ON v.id=h.expected_version_id
-            JOIN scan_entries s ON s.object_key=f.object_key
-            WHERE h.apply_step_id=step.id AND f.workspace_id=?1
-              AND (v.stat_stamp<>s.stat_stamp OR f.name_key<>s.name_key OR f.parent_key<>s.parent_key))",
-        [&workspace],
-    )?;
-    transaction.execute(
-        "UPDATE filesystem_steps AS step SET verification='changed'
-         WHERE step.verification IN ('verified','uncertain') AND EXISTS (
-            SELECT 1 FROM filesystem_file_heads h JOIN files f ON f.id=h.file_id
-            WHERE h.apply_step_id=step.id AND f.workspace_id=?1 AND (
-              (?2 AND f.parent_key=X'') OR EXISTS (
-                SELECT 1 FROM missing_tracked_objects t WHERE t.object_key=f.object_key))
-              AND NOT EXISTS(SELECT 1 FROM scan_entries s WHERE s.object_key=f.object_key)
-         )",
-        params![workspace, complete],
-    )?;
+    transaction.execute(CHANGED_HEADS_SQL, [&workspace])?;
+    transaction.execute(MISSING_HEADS_SQL, params![workspace, complete])?;
     // Free occupied names before upserts so swapping two names is atomic.
     transaction.execute(
         "UPDATE files SET removed_at = ?2
@@ -347,6 +370,160 @@ mod tests {
             status,
             files,
             missing_tracked: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn cancelled_reconciliation_keeps_workspace_unpublished() {
+        tauri::async_runtime::block_on(async {
+            let directory = Directory::new();
+            let store = Store::start(&directory.0).unwrap();
+            let cancelled = Arc::new(AtomicBool::new(true));
+            let result = store
+                .reconcile_bound(
+                    scan("complete", vec![entry(1, "cancelled.txt".into())]),
+                    cancelled,
+                )
+                .await;
+            assert!(result.is_err());
+            let scans = store
+                .read(|db| {
+                    Ok(
+                        db.query_row("SELECT count(*) FROM discovery_runs", [], |row| {
+                            row.get::<_, i64>(0)
+                        })?,
+                    )
+                })
+                .await
+                .unwrap();
+            assert_eq!(scans, 0);
+        });
+    }
+
+    #[test]
+    fn cancelled_after_reconciliation_rolls_back_the_scan() {
+        tauri::async_runtime::block_on(async {
+            let directory = Directory::new();
+            let store = Store::start(&directory.0).unwrap();
+            let result = store
+                .write(|transaction| {
+                    let first = std::cell::Cell::new(true);
+                    reconcile_live(
+                        transaction,
+                        scan("complete", vec![entry(1, "temp.txt".into())]),
+                        || first.replace(false),
+                    )
+                })
+                .await;
+            assert!(result.is_err());
+            assert_eq!(
+                store
+                    .read(|db| Ok(db
+                        .query_row("SELECT count(*) FROM workspaces", [], |row| row
+                            .get::<_, i64>(0))?))
+                    .await
+                    .unwrap(),
+                0
+            );
+        });
+    }
+
+    #[test]
+    fn indexed_invalidation_matches_reference_for_catalog_predicates() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE filesystem_steps(id INTEGER PRIMARY KEY,verification TEXT);
+             CREATE TABLE filesystem_file_heads(file_id PRIMARY KEY,apply_step_id,expected_version_id);
+             CREATE TABLE files(id PRIMARY KEY,workspace_id,object_key,name_key,parent_key);
+             CREATE TABLE file_versions(id PRIMARY KEY,stat_stamp);
+             CREATE TABLE scan_entries(object_key,stat_stamp,name_key,parent_key);
+             CREATE TABLE missing_tracked_objects(object_key PRIMARY KEY);
+             INSERT INTO filesystem_steps VALUES
+               (1,'verified'),(2,'verified'),(3,'verified'),(4,'uncertain'),
+               (5,'needsReview'),(6,'verified'),(7,'verified'),(8,'verified');
+             INSERT INTO filesystem_file_heads VALUES
+               (1,1,1),(2,2,2),(3,3,3),(4,4,4),(5,5,5),(6,7,6),(7,8,7);
+             INSERT INTO files VALUES
+               (1,'w',1,'keep',X''),(2,'w',2,'old',X''),(3,'w',3,'missing',X''),
+               (4,'w',4,'tracked',X'01'),(5,'w',5,'fenced',X''),
+               (6,'w',6,'new-head',X''),(7,'other',7,'other',X'');
+             INSERT INTO file_versions VALUES (1,1),(2,1),(3,1),(4,1),(5,1),(6,1),(7,1);
+             INSERT INTO scan_entries VALUES (1,1,'keep',X''),(2,2,'new',X'');
+             INSERT INTO missing_tracked_objects VALUES (4);"
+        ).unwrap();
+        let run = |complete| {
+            db.execute_batch("SAVEPOINT comparison").unwrap();
+            db.execute(CHANGED_HEADS_SQL, ["w"]).unwrap();
+            db.execute(MISSING_HEADS_SQL, params!["w", complete])
+                .unwrap();
+            let rows = db
+                .prepare("SELECT id FROM filesystem_steps WHERE verification='changed' ORDER BY id")
+                .unwrap()
+                .query_map([], |row| row.get::<_, i64>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            db.execute_batch("ROLLBACK TO comparison; RELEASE comparison")
+                .unwrap();
+            rows
+        };
+        let partial = run(false);
+        let complete = run(true);
+        assert_eq!(partial, [2, 4]);
+        assert_eq!(complete, [2, 3, 4, 7]);
+        db.execute_batch(super::super::MIGRATIONS[8]).unwrap();
+        assert_eq!(run(false), partial);
+        assert_eq!(run(true), complete);
+    }
+
+    #[test]
+    fn reverse_apply_step_index_is_used_after_upgrade() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        let migrations = super::super::MIGRATIONS;
+        super::super::migrate(&mut db, &migrations[..8]).unwrap();
+        db.execute_batch(
+            "CREATE TEMP TABLE scan_entries(object_key BLOB, stat_stamp BLOB, name_key BLOB, parent_key BLOB);
+             CREATE INDEX scan_entries_object ON scan_entries(object_key);
+             CREATE TEMP TABLE missing_tracked_objects(object_key BLOB PRIMARY KEY);",
+        ).unwrap();
+        let index_count = |db: &rusqlite::Connection| {
+            db.query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE name='filesystem_heads_apply_step'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(index_count(&db), 0);
+        super::super::migrate(&mut db, migrations).unwrap();
+        assert_eq!(index_count(&db), 1);
+        for (query, args) in [
+            (
+                super::CHANGED_HEADS_SQL,
+                vec![rusqlite::types::Value::from(String::from("fixture"))],
+            ),
+            (
+                super::MISSING_HEADS_SQL,
+                vec![
+                    rusqlite::types::Value::from(String::from("fixture")),
+                    1.into(),
+                ],
+            ),
+        ] {
+            let mut statement = db.prepare(&format!("EXPLAIN QUERY PLAN {query}")).unwrap();
+            let steps = statement
+                .query_map(rusqlite::params_from_iter(args), |row| {
+                    row.get::<_, String>(3)
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert!(
+                steps
+                    .iter()
+                    .any(|step| step.contains("filesystem_heads_apply_step")),
+                "{steps:?}"
+            );
         }
     }
 

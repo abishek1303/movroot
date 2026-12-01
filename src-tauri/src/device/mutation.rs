@@ -43,7 +43,9 @@ impl DeviceState {
             .as_ref()
             .filter(|g| {
                 g.scope.scope_id == scope
-                    && g.listing.as_ref().is_some_and(|(id, _)| *id == generation)
+                    && g.listing
+                        .as_ref()
+                        .is_some_and(|(id, _, _)| *id == generation)
             })
             .ok_or(DeviceError::ScopeInactive)?;
         let id = Uuid::new_v4();
@@ -81,7 +83,7 @@ impl Lease {
                     && grant
                         .listing
                         .as_ref()
-                        .is_some_and(|(id, _)| *id == self.generation)
+                        .is_some_and(|(id, _, _)| *id == self.generation)
             })
             .ok_or(DeviceError::ScopeInactive)?;
         Ok(grant
@@ -142,7 +144,7 @@ impl Lease {
                 g.scope.scope_id == self.scope
                     && g.listing
                         .as_ref()
-                        .is_some_and(|(id, _)| *id == self.generation)
+                        .is_some_and(|(id, _, _)| *id == self.generation)
             })
             .ok_or(DeviceError::ScopeInactive)?;
         grant.catalog_cancelled.store(true, Ordering::Release);
@@ -412,7 +414,7 @@ pub(crate) type Parents = Vec<Vec<u8>>;
 
 pub(crate) fn components(path: &str) -> Result<Vec<&str>, DeviceError> {
     let parts: Vec<_> = path.split('/').collect();
-    if parts.len() > 4
+    if parts.len() > 17
         || path.len() > 240
         || path.encode_utf16().count() > 240
         || parts
@@ -467,17 +469,12 @@ fn walk<'a>(
     Ok(chain)
 }
 
-pub(super) fn tracked_parent<'a>(
-    root: &'a Root,
+pub(super) fn tracked_parent(
+    root: &Root,
     path: &[String],
     proofs: &Parents,
 ) -> Result<Box<Root>, DeviceError> {
-    let names = path.iter().map(String::as_str).collect::<Vec<_>>();
-    walk(root, &names, Some(proofs))?
-        .pins
-        .pop()
-        .map(Box::new)
-        .ok_or(DeviceError::InvalidRequest)
+    super::discovery::discovery_parent(root, path, proofs).map(Box::new)
 }
 
 impl Lease {

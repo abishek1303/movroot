@@ -40,6 +40,7 @@ export const organizationPlan = z.strictObject({
         folder: z.string().nullable(),
         stem: z.string().nullable(),
         useStem: z.boolean(),
+        explicitOperation: z.boolean().optional(),
         decision: z.enum(["pending", "accepted", "rejected"]),
         stale: z.boolean(),
         applied: z.boolean().optional(),
@@ -66,7 +67,8 @@ export interface OrganizationPort {
     originalImages: boolean,
     parent?: string,
     base?: string,
-    excluded?: string[],
+    selected?: string[],
+    retryPossible?: boolean,
   ): Promise<string>;
   bindCurrentFolder?(
     scope: OrganizationScope,

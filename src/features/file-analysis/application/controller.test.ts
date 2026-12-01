@@ -161,7 +161,7 @@ test("Analyze submits a staged verdict before observing durable success", async 
         scope: scopeId,
         generation: binding.listingGeneration,
         ids: [fileId],
-        budget: 10_000_000,
+        budget: 250_000_000,
         imageMode: "prepared",
         resetSignal: new AbortController().signal,
       },
@@ -169,6 +169,15 @@ test("Analyze submits a staged verdict before observing durable success", async 
     );
     await vi.runAllTimersAsync();
     await running;
+    expect(scheduler.start).toHaveBeenCalledExactlyOnceWith(
+      scopeId,
+      binding.listingGeneration,
+      [fileId],
+      "prepared",
+      250_000_000,
+      undefined,
+      undefined,
+    );
     expect(scheduler.validate).toHaveBeenCalledExactlyOnceWith(binding, [
       { receipt, accepted: true },
     ]);

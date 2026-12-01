@@ -13,7 +13,7 @@ async function bound(scope: OrganizationScope) {
 }
 
 export const tauriOrganization: OrganizationPort = {
-  async generate(scope, originalImages, parent, base, excluded) {
+  async generate(scope, originalImages, parent, base, selected, retryPossible) {
     const binding = await bound(scope);
     let finished = false;
     const result = invoke("start_organization_run", {
@@ -22,7 +22,8 @@ export const tauriOrganization: OrganizationPort = {
         originalImages,
         parent: parent ?? null,
         base: base ?? null,
-        excluded: excluded ?? [],
+        selected: selected ?? [],
+        retryPossible: retryPossible ?? false,
       },
     })
       .then(

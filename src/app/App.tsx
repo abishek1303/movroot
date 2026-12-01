@@ -45,7 +45,9 @@ function loadImageMode(): ImageMode {
 
 export function App() {
   const [imageMode] = useState(loadImageMode);
-  const budget = fileAnalysisPolicy.defaultBudget;
+  const [budget, setBudget] = useState<number>(
+    fileAnalysisPolicy.defaultBudget,
+  );
   const filesystem = useExecution(tauriExecution);
   const picker = useRef<{
     open(parentRunId?: string, organization?: OrganizationIntent): void;
@@ -295,6 +297,7 @@ export function App() {
             analysis={fileAnalysis}
             configuredImageMode={imageMode}
             budget={budget}
+            onBudgetChange={setBudget}
             organization={tauriOrganization}
             filesystem={filesystem}
             onHistoryChange={() =>

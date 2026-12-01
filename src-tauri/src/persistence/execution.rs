@@ -772,6 +772,69 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(armed, 16);
+
+            // Seed the settled state directly to exercise the catalog writer at scale
+            // without performing 10,000 physical file moves in a unit test.
+            store
+                .write(|db| {
+                    db.execute_batch(
+                        "UPDATE filesystem_steps SET state='done', verification='verified',
+                        result_version_id=source_version_id, settled_at=2, evidence_origin='live';
+                     INSERT INTO filesystem_file_heads(file_id,apply_step_id,expected_version_id)
+                        SELECT file_id,id,source_version_id FROM filesystem_steps;
+                     UPDATE filesystem_runs SET state='completed', finished_at=2;",
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let scan = |status, missing: bool| super::super::catalog::Scan {
+                root_key: vec![0xaa],
+                label: "Fixture".into(),
+                started_at: 3,
+                examined: 10_000,
+                unavailable: 0,
+                status,
+                files: (1..=10_000)
+                    .filter(|&n| !missing || n != 1)
+                    .map(|n| {
+                        let name = format!("{n}.txt");
+                        super::super::catalog::Observation {
+                            object_key: n.to_string().into_bytes(),
+                            name_key: raw_name(&name),
+                            display_name: name,
+                            extension: Some("txt".into()),
+                            size: None,
+                            stamp: vec![1],
+                            preparation_suffix: "txt".into(),
+                            parents: vec![],
+                            parent_proofs: vec![],
+                            exact_leaf: None,
+                        }
+                    })
+                    .collect(),
+                missing_tracked: vec![],
+            };
+            let started = std::time::Instant::now();
+            store.reconcile(scan("complete", false)).await.unwrap();
+            eprintln!(
+                "10,000-head catalog reconciliation: {:?}",
+                started.elapsed()
+            );
+            let changed = || {
+                store.read(|db| {
+                    Ok(db.query_row(
+                        "SELECT count(*) FROM filesystem_steps WHERE verification='changed'",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )?)
+                })
+            };
+            assert_eq!(changed().await.unwrap(), 0);
+            store.reconcile(scan("partial", true)).await.unwrap();
+            assert_eq!(changed().await.unwrap(), 0);
+            store.reconcile(scan("complete", true)).await.unwrap();
+            assert_eq!(changed().await.unwrap(), 1);
         });
     }
 }

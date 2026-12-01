@@ -30,7 +30,7 @@ pub(crate) fn decode(
 }
 
 fn validate(plan: &ApprovedOrganizationPlanV1) -> Result<(), PlanError> {
-    if plan.version != 1
+    if !matches!(plan.version, 1 | 2)
         || plan.validation_schema != 1
         || plan.edit_revision < 0
         || plan.scan_id <= 0
@@ -83,10 +83,13 @@ fn validate(plan: &ApprovedOrganizationPlanV1) -> Result<(), PlanError> {
         let mut current = operation.destination_folder_id;
         let mut child: Option<&ApprovedFolder> = None;
         let mut depth = 0;
+        let mut created = 0;
         while let Some(id) = current {
             depth += 1;
             let folder = folders.get(&id).copied().ok_or(PlanError::InvalidGraph)?;
-            if depth > 3
+            created += usize::from(matches!(folder.kind, FolderKind::Create));
+            if depth > if plan.version == 1 { 3 } else { 16 }
+                || created > 3
                 || child.is_some_and(|child| {
                     matches!(child.kind, FolderKind::Existing)
                         && matches!(folder.kind, FolderKind::Create)
@@ -147,6 +150,31 @@ mod tests {
         );
         value["operations"][0]["targetName"] = json!("CON.txt");
         assert_eq!(decode_fixture(&value).unwrap_err(), PlanError::InvalidPath);
+    }
+
+    #[test]
+    fn version_two_keeps_legacy_depth_and_limits_new_suffixes() {
+        let mut value = payload();
+        let mut folders = Vec::new();
+        let mut parent = None;
+        for index in 0..6 {
+            let id = Uuid::from_u128(index + 1);
+            let existing = index < 4;
+            folders.push(json!({"folderId":id,"parentId":parent,"segment":format!("folder{index}"),
+              "kind":if existing {"existing"} else {"create"},
+              "expectedDirectory":if existing {json!({"kind":"existing","identity":[1]})} else {json!({"kind":"missing"})}}));
+            parent = Some(id);
+        }
+        value["folders"] = json!(folders);
+        value["operations"][0]["destinationFolderId"] = json!(parent);
+        assert_eq!(decode_fixture(&value).unwrap_err(), PlanError::InvalidGraph);
+        value["version"] = json!(2);
+        assert!(decode_fixture(&value).is_ok());
+        for index in 2..4 {
+            value["folders"][index]["kind"] = json!("create");
+            value["folders"][index]["expectedDirectory"] = json!({"kind":"missing"});
+        }
+        assert_eq!(decode_fixture(&value).unwrap_err(), PlanError::InvalidGraph);
     }
 
     #[test]

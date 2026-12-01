@@ -303,10 +303,12 @@ impl Root {
                     )
                 };
                 if name != [46] && name != [46, 46] {
-                    let entry = if record.FileAttributes
-                        & (REJECTED_ATTRIBUTES | fs::FILE_ATTRIBUTE_DIRECTORY)
-                        != 0
-                    {
+                    let entry = if record.FileAttributes & fs::FILE_ATTRIBUTE_DIRECTORY != 0 {
+                        Entry::Directory {
+                            name: std::ffi::OsString::from_wide(name),
+                            opaque: record.FileAttributes & REJECTED_ATTRIBUTES != 0,
+                        }
+                    } else if record.FileAttributes & REJECTED_ATTRIBUTES != 0 {
                         Entry::Skipped
                     } else {
                         Entry::File {
@@ -792,11 +794,16 @@ fn exact_leaf(handle: HANDLE, name: &str) -> Result<(), DeviceError> {
 }
 
 impl Root {
-    fn directory_child(&self, name: &str, disposition: u32) -> Result<Self, DeviceError> {
+    fn directory_child(
+        &self,
+        name: &str,
+        disposition: u32,
+        access: u32,
+    ) -> Result<Self, DeviceError> {
         let handle = open_component_with_disposition(
             &self._handle,
             OsStr::new(name),
-            fs::FILE_READ_ATTRIBUTES | fs::FILE_TRAVERSE,
+            fs::FILE_READ_ATTRIBUTES | fs::FILE_TRAVERSE | access,
             true,
             fs::FILE_SHARE_READ | fs::FILE_SHARE_WRITE,
             disposition,
@@ -813,11 +820,15 @@ impl Root {
         Ok(Self { _handle: handle })
     }
 
+    pub(super) fn discovery_child(&self, name: &str) -> Result<Self, DeviceError> {
+        self.directory_child(name, nt::FILE_OPEN, fs::FILE_LIST_DIRECTORY)
+    }
+
     pub(super) fn mutation_child(&self, name: &str) -> Result<Self, DeviceError> {
-        self.directory_child(name, nt::FILE_OPEN)
+        self.directory_child(name, nt::FILE_OPEN, 0)
     }
 
     pub(super) fn mutation_mkdir(&self, name: &str) -> Result<Self, DeviceError> {
-        self.directory_child(name, nt::FILE_CREATE)
+        self.directory_child(name, nt::FILE_CREATE, 0)
     }
 }
