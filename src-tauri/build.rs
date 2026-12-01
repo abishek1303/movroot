@@ -2,6 +2,9 @@ fn main() {
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
         tauri_build::AppManifest::new().commands(&[
             "select_device_scope",
+            "search_workspaces",
+            "ask_movroot",
+            "search_file_action",
             "start_organization_execution",
             "organization_execution_updates",
             "cancel_organization_execution",

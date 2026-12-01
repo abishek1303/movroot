@@ -7,7 +7,10 @@ import type {
 } from "./contracts";
 
 export interface DeviceAdapter {
-  selectScope(): Promise<Result<ScopeSelection>>;
+  selectScope(
+    workspaceId?: string,
+    files?: boolean,
+  ): Promise<Result<ScopeSelection>>;
   discover(scopeId: ScopeId, signal: AbortSignal): Promise<Result<Discovery>>;
   readFile(
     scopeId: ScopeId,

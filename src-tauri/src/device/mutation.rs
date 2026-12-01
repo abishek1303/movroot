@@ -43,6 +43,7 @@ impl DeviceState {
             .as_ref()
             .filter(|g| {
                 g.scope.scope_id == scope
+                    && g.picked_files.is_none()
                     && g.listing
                         .as_ref()
                         .is_some_and(|(id, _, _)| *id == generation)

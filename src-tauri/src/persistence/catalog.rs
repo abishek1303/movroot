@@ -682,7 +682,7 @@ mod history_tests {
             assert_eq!(page["rows"][0]["files"], 1);
             let matching = serde_json::to_value(
                 store
-                    .search_history(HistoryQuery::Workspaces, None, "FIXTURE".into())
+                    .search_history(HistoryQuery::Workspaces, None, "FIXTURE".into(), None)
                     .await
                     .unwrap(),
             )
@@ -690,7 +690,7 @@ mod history_tests {
             assert_eq!(matching["rows"][0]["name"], "Fixture");
             let literal = serde_json::to_value(
                 store
-                    .search_history(HistoryQuery::Workspaces, None, "%".into())
+                    .search_history(HistoryQuery::Workspaces, None, "%".into(), None)
                     .await
                     .unwrap(),
             )

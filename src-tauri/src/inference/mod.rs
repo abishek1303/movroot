@@ -2,6 +2,7 @@ pub mod credentials;
 pub mod file;
 mod governor;
 pub(crate) mod responses;
+pub(crate) mod search;
 pub mod transport;
 
 use serde::Serialize;

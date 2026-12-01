@@ -37,6 +37,9 @@ pub fn run() {
         .manage(commands::organization::Registry::default())
         .invoke_handler(tauri::generate_handler![
             commands::device::select_device_scope,
+            commands::search::search_workspaces,
+            commands::search::ask_movroot,
+            commands::search::search_file_action,
             commands::execution::start_organization_execution,
             commands::execution::organization_execution_updates,
             commands::execution::cancel_organization_execution,

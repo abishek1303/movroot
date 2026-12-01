@@ -381,3 +381,56 @@ Integrated acceptance found a schema mismatch in canonical folder-ID rewriting. 
 The Organize tree projects the selected draft onto the current scoped listing. The same native predicate determines which draft rows appear as included and which pending suggestions are accepted. Preview and native preflight also share effective filename construction. The footer accepts the displayed revision and starts the existing native Apply workflow. Any preflight issue keeps the proposal available for correction or exclusion. Files with keep, held or uncertain decisions stay in place by default. A complete proposal with no effective changes can finish without starting a filesystem run.
 
 Offline macOS verification passed 59 frontend tests, the 83-test native suite, and a new native regression for bulk acceptance with held, uncertain and excluded members. A focused headless Chromium test with a fake backend covered the proposed tree, exclusion, single-action revision handoff, validation failure and the no-change state. Type checking, lint, formatting, the frontend production build and the locked native release build without bundling passed.
+
+## M7 Ask Movroot
+
+Search uses portable TypeScript and Zod for the application contract, with
+narrow native IPC for catalog queries, inference and desktop file actions.
+Migration 0011 derives a rebuildable SQLite FTS5 index from current compatible
+published analyses, including the verified relocation references maintained by
+Apply and Undo. Committed catalog, result and organization-decision changes
+invalidate the derivative. Each resource contributes its newest compatible
+result. Scopes with up to 24 eligible results use the bounded complete set.
+Larger scopes use FTS5 BM25 over filename, location and semantic fields with
+stemming and a small synonym list. Native inference accepts at most 48
+candidates before the request byte cap and displays up to 12 matches.
+
+Native projection excludes sensitive and held results and the latest applicable
+explicit rejection. It applies the existing privacy checks to outgoing prose
+and filename cues. The request identifies evidence by temporary aliases and
+includes coverage and verification status. Rust binds every result alias to a
+candidate, checks the current result and file version again, and returns local
+names and locations. An inactive workspace is labeled as indexed. With a
+matching grant, the native reader rewalks identity-checked parents and compares
+the current object and stat stamp. Changed, missing or externally moved files
+require rediscovery. Verified Apply and Undo locations are searchable
+immediately from settlement records.
+
+Open, Show in folder and image preview take opaque file, version and result
+IDs. The original picker root identity must match, and the action compares
+the file digest before use. A matching-root restore check runs before replacing
+the active native grant. Desktop handoff requires a pathname, leaving an
+interval between the final path check and the operating system opening the
+file. Preview uses bounded native image generation. Search ingestion reuses
+the single workspace grant, recursive discovery and the analysis controller behind an in-place progress dialog. An individual
+file selection binds exact identities from one parent, reconciles a partial
+observation without sibling recovery or mutation authority, and limits
+search evidence and file actions for that active file grant to its selected
+objects. Published analyses remain in the parent workspace catalog.
+An authorized draft continuation uses the same allowance as ingestion and
+passes through native admission. Search and Settings navigation preserve the
+mounted Organize and Search views.
+
+Search uses the existing Responses transport, dispatch governor, native
+credentials, cancellation and shared durable attempt ledger. Migration 0011
+adds Search as an attempt owner. The existing admission totals and restart
+recovery include its reported costs and unresolved sends. The ledger keeps
+accounting state without storing the question, submitted evidence or answer.
+On macOS ARM64, 59 frontend tests, 89 Rust tests, both formatting checks,
+type checking, lint, the production frontend build and the locked native
+release build without bundling passed. Headless Chrome passed the M7 and
+M6.1 fake-IPC fixtures. The new Windows shell code type-checked in isolation.
+The full Windows cross-check stopped at missing MSVC and Windows SDK
+headers. Live Ember and packaged acceptance remain separate gates.
+See the [M7 implementation record](docs/m7-ask-movroot.md) for the
+synthetic corpus and verification details.

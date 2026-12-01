@@ -41,7 +41,8 @@ impl Store {
         query: HistoryQuery,
         before: Option<i64>,
     ) -> Result<HistoryPage> {
-        self.search_history(query, before, String::new()).await
+        self.search_history(query, before, String::new(), None)
+            .await
     }
 
     pub(crate) async fn search_history(
@@ -49,10 +50,11 @@ impl Store {
         query: HistoryQuery,
         before: Option<i64>,
         search: String,
+        page_size: Option<usize>,
     ) -> Result<HistoryPage> {
         self.read(move |db| {
-            // The renderer supplies filters and a cursor. Query text and page size stay native.
-            let page_size = if matches!(&query, HistoryQuery::OrganizationSnapshot { .. }) { 256 } else { PAGE_SIZE };
+            // SQL stays native. The command admits only supported session page sizes.
+            let page_size = if matches!(&query, HistoryQuery::OrganizationSnapshot { .. }) { 256 } else { page_size.unwrap_or(PAGE_SIZE) };
             let (sql, filter) = match query {
                 HistoryQuery::OrganizationSessions => (ORGANIZATION_SESSIONS, String::new()),
                 HistoryQuery::OrganizationSnapshot { run_id } => (ORGANIZATION_SNAPSHOT, run_id.to_string()),

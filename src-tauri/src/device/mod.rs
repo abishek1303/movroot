@@ -11,6 +11,7 @@ mod preparation;
 mod preview;
 mod read;
 pub(crate) mod resources;
+pub(crate) mod search;
 pub use read::ReadMode;
 pub const MAX_READ_BYTES: usize = read::MAX_BYTES;
 use discovery::Resource;
@@ -103,6 +104,8 @@ pub enum Selection {
 struct Grant {
     scope: Scope,
     root: Arc<Root>,
+    selected_path: std::path::PathBuf,
+    picked_files: Option<Arc<Vec<Resource>>>,
     resources: HashMap<Uuid, Resource>,
     listing: Option<(
         Uuid,
@@ -112,6 +115,7 @@ struct Grant {
     workspace: Option<String>,
     discovery_scan: Option<i64>,
     catalog_cancelled: Arc<AtomicBool>,
+    scope_cancelled: Arc<AtomicBool>,
     last_request: u32,
     cancelled_next: bool,
 }
@@ -119,6 +123,7 @@ struct Grant {
 impl Drop for Grant {
     fn drop(&mut self) {
         self.catalog_cancelled.store(true, Ordering::Release);
+        self.scope_cancelled.store(true, Ordering::Release);
     }
 }
 
@@ -134,6 +139,7 @@ pub struct Work {
     operation: Operation,
     root: Arc<Root>,
     resource: Option<Resource>,
+    picked_files: Option<Arc<Vec<Resource>>>,
 }
 
 fn parse_scope(id: &str) -> Result<Uuid, DeviceError> {
@@ -234,10 +240,50 @@ impl DeviceState {
         Ok(ticket)
     }
 
+    #[cfg(test)]
     pub fn finish_picker(
         &self,
         ticket: Uuid,
         path: Option<std::path::PathBuf>,
+    ) -> Result<Selection, DeviceError> {
+        self.finish_matching_picker(ticket, path, None)
+    }
+
+    pub(crate) fn finish_matching_picker(
+        &self,
+        ticket: Uuid,
+        path: Option<std::path::PathBuf>,
+        expected: Option<&[u8]>,
+    ) -> Result<Selection, DeviceError> {
+        self.finish_scope_picker(ticket, path, expected, None)
+    }
+
+    pub(crate) fn finish_files_picker(
+        &self,
+        ticket: Uuid,
+        paths: Option<Vec<std::path::PathBuf>>,
+    ) -> Result<Selection, DeviceError> {
+        let Some(paths) = paths else {
+            return self.finish_matching_picker(ticket, None, None);
+        };
+        let parent = paths
+            .first()
+            .and_then(|path| path.parent())
+            .ok_or(DeviceError::InvalidRequest)?;
+        if paths.len() > discovery::MAX_FILES
+            || paths.iter().any(|path| path.parent() != Some(parent))
+        {
+            return Err(DeviceError::InvalidRequest);
+        }
+        self.finish_scope_picker(ticket, Some(parent.to_owned()), None, Some(paths))
+    }
+
+    fn finish_scope_picker(
+        &self,
+        ticket: Uuid,
+        path: Option<std::path::PathBuf>,
+        expected: Option<&[u8]>,
+        files: Option<Vec<std::path::PathBuf>>,
     ) -> Result<Selection, DeviceError> {
         {
             let mut session = self.0.lock().unwrap();
@@ -251,16 +297,54 @@ impl DeviceState {
         }
         let opened = path.map(|path| {
             let root = Root::open(&path)?;
-            let label = display_label(
+            if let Some(expected) = expected
+                && root.persistent_key()? != expected
+            {
+                return Err(DeviceError::ScopeInactive);
+            }
+            let picked_files = files
+                .map(|paths| {
+                    let mut seen = std::collections::HashSet::new();
+                    paths
+                        .into_iter()
+                        .map(|file| {
+                            let name = file
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .ok_or(DeviceError::UnsupportedResource)?;
+                            let mut resource = root
+                                .mutation_resource(name)?
+                                .ok_or(DeviceError::UnknownFile)?;
+                            if !seen.insert(catalog_keys(resource.identity).0) {
+                                return Err(DeviceError::InvalidRequest);
+                            }
+                            resource.id = Uuid::new_v4();
+                            Ok(resource)
+                        })
+                        .collect::<Result<Vec<_>, DeviceError>>()
+                        .map(Arc::new)
+                })
+                .transpose()?;
+            let mut label = display_label(
                 path.file_name().ok_or(DeviceError::UnsupportedResource)?,
                 "Selected folder",
             );
+            if let Some(files) = &picked_files {
+                label = if files.len() == 1 {
+                    display_label(&files[0].name, "Selected file")
+                } else {
+                    format!("{} files in {label}", files.len())
+                        .chars()
+                        .take(255)
+                        .collect()
+                };
+            }
             let scope = Scope {
                 scope_id: Uuid::new_v4(),
                 label,
                 capabilities: ["discover", "read"],
             };
-            Ok::<_, DeviceError>((scope, root))
+            Ok::<_, DeviceError>((scope, root, path, picked_files))
         });
         let mut session = self.0.lock().unwrap();
         if session.picker != Some(ticket) {
@@ -271,16 +355,19 @@ impl DeviceState {
             return Err(DeviceError::Cancelled);
         }
         match opened.transpose()? {
-            Some((scope, root)) => {
+            Some((scope, root, selected_path, picked_files)) => {
                 Self::cancel_active(&session);
                 session.active = Some(Grant {
                     scope: scope.clone(),
                     root: Arc::new(root),
+                    selected_path,
+                    picked_files,
                     resources: HashMap::new(),
                     listing: None,
                     workspace: None,
                     discovery_scan: None,
                     catalog_cancelled: Arc::new(AtomicBool::new(false)),
+                    scope_cancelled: Arc::new(AtomicBool::new(false)),
                     last_request: 0,
                     cancelled_next: false,
                 });
@@ -365,6 +452,7 @@ impl DeviceState {
             })
             .transpose()?;
         let root = Arc::clone(&grant.root);
+        let picked_files = grant.picked_files.clone();
         let operation = Operation {
             discovering: file.is_none(),
             scope,
@@ -376,6 +464,7 @@ impl DeviceState {
             operation,
             root,
             resource,
+            picked_files,
         }))
     }
 
@@ -390,12 +479,15 @@ impl DeviceState {
         persistence: Option<&Result<crate::persistence::Store, crate::persistence::Error>>,
     ) -> Result<Discovery, DeviceError> {
         let started_at = crate::persistence::now();
-        let recovery_ok = persistence
-            .and_then(|store| store.as_ref().ok())
-            .is_none_or(|store| {
-                mutation::recover(&work.root, store, &work.operation.cancelled, || true).is_ok()
-            });
+        let full_scope = work.picked_files.is_none();
+        let recovery_ok = !full_scope
+            || persistence
+                .and_then(|store| store.as_ref().ok())
+                .is_none_or(|store| {
+                    mutation::recover(&work.root, store, &work.operation.cancelled, || true).is_ok()
+                });
         let tracked = persistence
+            .filter(|_| full_scope)
             .and_then(|store| store.as_ref().ok())
             .map(|store| {
                 work.root
@@ -408,6 +500,13 @@ impl DeviceState {
         #[cfg(test)]
         let enumeration_start = std::time::Instant::now();
         let scanned = std::panic::catch_unwind(|| {
+            if let Some(files) = &work.picked_files {
+                return Ok(discovery::scan_picked(
+                    &work.root,
+                    files,
+                    &work.operation.cancelled,
+                ));
+            }
             discovery::scan(
                 &work.root,
                 &work.operation.cancelled,
@@ -422,7 +521,16 @@ impl DeviceState {
                 .as_ref()
                 .filter(|grant| grant.scope.scope_id == work.operation.scope)
                 .filter(|_| !work.operation.cancelled.load(Ordering::Acquire))
-                .map(|grant| grant.scope.label.clone());
+                .map(|grant| {
+                    if full_scope {
+                        grant.scope.label.clone()
+                    } else {
+                        display_label(
+                            grant.selected_path.file_name().unwrap_or_default(),
+                            "Selected folder",
+                        )
+                    }
+                });
             if label.is_none() || scanned.is_err() {
                 session.operation = None;
             }

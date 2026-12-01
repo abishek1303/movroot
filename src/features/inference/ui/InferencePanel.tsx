@@ -1,3 +1,4 @@
+import { CircleCheck } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { Failure, InferenceOutcome } from "../application/contracts";
 import { diagnosticInput } from "../application/diagnostic-input";
@@ -228,53 +229,6 @@ export function InferencePanel({
         <h3>Meta Model API</h3>
         {diagnostics && <span>{model}</span>}
       </div>
-      <div className="key-health">
-        <span
-          className="key-health-label"
-          role="status"
-          data-health={
-            busy === "inference"
-              ? "pending"
-              : effectiveOutcome?.ok
-                ? "healthy"
-                : effectiveOutcome
-                  ? "failed"
-                  : "unknown"
-          }
-        >
-          <span className="key-health-dot" aria-hidden="true" />
-          {diagnostics
-            ? health
-            : configured
-              ? "Configured"
-              : status
-                ? "No API key configured"
-                : message
-                  ? "Status unavailable"
-                  : "Checking…"}
-        </span>
-        {diagnostics && (
-          <button
-            className="provider-icon"
-            aria-label={
-              busy === "inference"
-                ? "Cancel connection check"
-                : "Refresh connection health"
-            }
-            title={
-              busy === "inference"
-                ? "Cancel connection check"
-                : "Check the connection to Meta"
-            }
-            disabled={busy === "credential" || Boolean(visible && editing)}
-            onClick={() =>
-              busy === "inference" ? session.cancel() : void requestCheck()
-            }
-          >
-            <Icon name={busy === "inference" ? "close" : "refresh"} />
-          </button>
-        )}
-      </div>
       {visible && editing && canEdit ? (
         <form
           className="credential-form"
@@ -339,13 +293,14 @@ export function InferencePanel({
           />
           {canEdit && (
             <button
-              className="provider-icon"
+              className="provider-icon key-edit-action"
               aria-label={configured ? "Edit key" : "Add key"}
               title={configured ? "Edit key" : "Add key"}
               disabled={Boolean(busy)}
               onClick={editKey}
             >
               <Icon name={configured ? "edit" : "add"} />
+              {configured ? "Edit" : "Add"}
             </button>
           )}
           {status?.source === "secureStore" && (
@@ -361,6 +316,58 @@ export function InferencePanel({
           )}
         </div>
       )}
+      <div className="key-health">
+        <span
+          className="key-health-label"
+          data-configured={configured && !diagnostics}
+          role="status"
+          data-health={
+            busy === "inference"
+              ? "pending"
+              : effectiveOutcome?.ok
+                ? "healthy"
+                : effectiveOutcome
+                  ? "failed"
+                  : "unknown"
+          }
+        >
+          {configured && !diagnostics ? (
+            <CircleCheck className="key-configured-icon" aria-hidden="true" />
+          ) : (
+            <span className="key-health-dot" aria-hidden="true" />
+          )}
+          {diagnostics
+            ? health
+            : configured
+              ? "Configured"
+              : status
+                ? "No API key configured"
+                : message
+                  ? "Status unavailable"
+                  : "Checking…"}
+        </span>
+        {diagnostics && (
+          <button
+            className="provider-icon"
+            aria-label={
+              busy === "inference"
+                ? "Cancel connection check"
+                : "Refresh connection health"
+            }
+            title={
+              busy === "inference"
+                ? "Cancel connection check"
+                : "Check the connection to Meta"
+            }
+            disabled={busy === "credential" || Boolean(visible && editing)}
+            onClick={() =>
+              busy === "inference" ? session.cancel() : void requestCheck()
+            }
+          >
+            <Icon name={busy === "inference" ? "close" : "refresh"} />
+          </button>
+        )}
+      </div>
       {confirmCheck && visible && !editing && (
         <div className="key-check-confirm">
           <p>

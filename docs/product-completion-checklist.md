@@ -88,3 +88,14 @@ The [consolidated acceptance report](m6-product-acceptance-report.md#integrated-
 - [ ] Exact candidate installed offline macOS QA, production ARM64 installer and startup, vault and platform facts, UI workflow and real 10,000-file Apply → rediscover → Undo gate recorded under the [packaged acceptance plan](product-completion-plan.md#9-packaged-acceptance-and-submission).
 - [ ] Separately authorized live Ember A and B complete within enforced exposure on the exact candidate. C must pass before claiming live shared quality. Record sample provenance, spend and rubric results. Sharded live work requires separate scope and approval.
 - [ ] Windows full compile, NTFS and WebView2 installed path, current-user NSIS and clean launch verified before claiming Windows support. Gatekeeper/notarization and Intel or wider distribution checks apply to the advertised artifact scope.
+
+## M7 targeted offline regression evidence
+
+Search exercised the normal navigation and Settings state retention, explicit
+folder analysis with the existing allowance, cost feedback and budget refusal,
+and cancellation through the shared inference request binding. Opening Search,
+History or Settings issued no inference. The macOS collective-acceptance fixture
+additionally verified that Search omitted held and rejected members.
+The existing native rename-only and move-to-root fixtures now check verified
+Search locations immediately after Apply and Undo. These checks supplement the
+broader installed workflow gates above. See the [M7 implementation record](m7-ask-movroot.md).

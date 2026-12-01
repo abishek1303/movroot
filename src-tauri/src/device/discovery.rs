@@ -382,6 +382,31 @@ pub(super) fn scan(
     Ok((result, resources))
 }
 
+pub(super) fn scan_picked(
+    root: &Root,
+    files: &[Resource],
+    cancel: &AtomicBool,
+) -> (Discovery, Vec<Resource>) {
+    // A file grant may update selected observations, but cannot attest absence
+    // or perform workspace recovery for any sibling.
+    let mut result = Discovery::cancelled();
+    result.status = ScanStatus::Partial;
+    let mut resources = Vec::new();
+    for file in files {
+        if cancel.load(Ordering::Acquire) {
+            return (Discovery::cancelled(), Vec::new());
+        }
+        result.examined += 1;
+        if root.open_file(file).is_ok() {
+            result.files.push(describe(file));
+            resources.push(file.clone());
+        } else {
+            result.unavailable += 1;
+        }
+    }
+    (result, resources)
+}
+
 fn describe(resource: &Resource) -> FileMetadata {
     let display_name = super::display_label(&resource.name, "Unnamed file");
     let extension = std::path::Path::new(&display_name)

@@ -169,6 +169,7 @@ export interface HistoryRepository {
     query: Q,
     before?: number,
     search?: string,
+    pageSize?: HistoryPageSize,
   ): Promise<HistoryPage<Q["kind"]>>;
 }
 
@@ -180,3 +181,6 @@ export type OrganizationIntent = {
   inspectRun?: string;
   closeStep?: number;
 };
+
+export const historyPageSizes = [10, 25, 50] as const;
+export type HistoryPageSize = (typeof historyPageSizes)[number];

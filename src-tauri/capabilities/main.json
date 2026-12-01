@@ -4,6 +4,9 @@
   "windows": ["main"],
   "permissions": [
     "allow-select-device-scope",
+    "allow-search-workspaces",
+    "allow-ask-movroot",
+    "allow-search-file-action",
     "allow-start-organization-execution",
     "allow-organization-execution-updates",
     "allow-cancel-organization-execution",

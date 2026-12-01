@@ -3,7 +3,7 @@ use serde_json::{Map, Value};
 
 /// Parses a response with unambiguous object keys. Serde's default Value
 /// deserializer accepts repeated keys, which can hide conflicting fields.
-pub(super) fn strict_value(text: &str) -> Result<Value, serde_json::Error> {
+pub(crate) fn strict_value(text: &str) -> Result<Value, serde_json::Error> {
     let mut parser = serde_json::Deserializer::from_str(text);
     let value = Json::deserialize(&mut parser)?;
     parser.end()?;

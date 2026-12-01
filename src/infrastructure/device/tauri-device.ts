@@ -36,10 +36,12 @@ export async function runScopedDeviceOperation<T>(
 }
 
 export const tauriDevice: DeviceAdapter = {
-  async selectScope() {
+  async selectScope(workspaceId, files) {
     try {
       const response = selectionSchema.safeParse(
-        await invoke("select_device_scope", { request: {} }),
+        await invoke("select_device_scope", {
+          request: files ? { files: true } : workspaceId ? { workspaceId } : {},
+        }),
       );
       if (response.success && response.data.status === "selected") {
         activeScope = { scopeId: response.data.scope.scopeId, requestId: 0 };

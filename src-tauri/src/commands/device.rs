@@ -10,8 +10,12 @@ pub struct ClearRequest {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SelectRequest {}
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SelectRequest {
+    workspace_id: Option<uuid::Uuid>,
+    #[serde(default)]
+    files: bool,
+}
 
 #[tauri::command]
 pub async fn select_device_scope(
@@ -21,7 +25,24 @@ pub async fn select_device_scope(
     if window.label() != "main" {
         return Err(DeviceError::PermissionDenied);
     }
-    let SelectRequest {} = request;
+    if request.files && request.workspace_id.is_some() {
+        return Err(DeviceError::InvalidRequest);
+    }
+    let expected = if let Some(id) = request.workspace_id {
+        let store = window.state::<Result<crate::persistence::Store, crate::persistence::Error>>();
+        Some(
+            store
+                .as_ref()
+                .as_ref()
+                .map_err(|_| DeviceError::Unavailable)?
+                .search_root(id)
+                .await
+                .map_err(|_| DeviceError::Unavailable)?
+                .ok_or(DeviceError::ScopeInactive)?,
+        )
+    } else {
+        None
+    };
     let app = window.app_handle().clone();
     let modal = super::file_analysis::ReviewSlot::acquire()?;
     let ticket = app.state::<DeviceState>().begin_picker()?;
@@ -29,14 +50,36 @@ pub async fn select_device_scope(
     let result = tauri::async_runtime::spawn_blocking(move || {
         let _modal = modal;
         let app = worker_app;
-        let path = app
+        let picker = app
             .dialog()
             .file()
             .set_parent(&window)
-            .set_can_create_directories(false)
-            .blocking_pick_folder()
-            .and_then(|path| path.into_path().ok());
-        let selected = app.state::<DeviceState>().finish_picker(ticket, path)?;
+            .set_can_create_directories(false);
+        let device = app.state::<DeviceState>();
+        let selected = if request.files {
+            picker
+                .blocking_pick_files()
+                .map(|paths| {
+                    paths
+                        .into_iter()
+                        .map(|path| {
+                            path.into_path()
+                                .map_err(|_| DeviceError::UnsupportedResource)
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .transpose()
+                .and_then(|paths| device.finish_files_picker(ticket, paths))
+        } else {
+            let path = picker
+                .blocking_pick_folder()
+                .and_then(|path| path.into_path().ok());
+            device.finish_matching_picker(ticket, path, expected.as_deref())
+        };
+        if selected.is_err() {
+            device.abandon_picker(ticket);
+        }
+        let selected = selected?;
         if matches!(&selected, Selection::Selected { .. }) {
             app.state::<crate::analysis::run::Registry>().revoke(None);
         }

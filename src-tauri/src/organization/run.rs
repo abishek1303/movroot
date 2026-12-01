@@ -47,7 +47,7 @@ pub struct Prepared {
     inherited: Vec<Value>,
 }
 
-fn private(text: &str) -> bool {
+pub(crate) fn private(text: &str) -> bool {
     let s = text.to_ascii_lowercase();
     s.contains('@')
         || [
@@ -344,7 +344,7 @@ impl Graph {
     }
 }
 
-type TransportFuture<'a> = std::pin::Pin<
+pub(crate) type TransportFuture<'a> = std::pin::Pin<
     Box<
         dyn std::future::Future<Output = Result<transport::Reply, crate::inference::Failure>>
             + Send
@@ -1441,6 +1441,11 @@ mod tests {
                         assert_eq!(std::fs::read(&target).unwrap(), b"test bytes");
                         assert!(!directory.join("quarterly-review.txt").exists());
                         drop(lease);
+                        let workspace_id = Uuid::parse_str(&workspace).unwrap();
+                        let after_apply = store.search_candidates(Some(workspace_id), "launch notes").await.unwrap();
+                        assert_eq!(after_apply.len(), 1);
+                        assert_eq!(after_apply[0].name, if rename { "quarterly-review.txt" } else { "private-name.txt" });
+                        assert_eq!(device.search_access(&after_apply[0]), crate::device::search::Access::Verified);
                         let generation = tauri::async_runtime::spawn_blocking({
                             let device = device.clone();
                             let store = store.clone();
@@ -1460,6 +1465,14 @@ mod tests {
                         }).await.unwrap(), "completed");
                         assert_eq!(std::fs::read(original).unwrap(), b"test bytes");
                         assert!(!target.exists());
+                        drop(lease);
+                        let after_undo = store.search_candidates(Some(workspace_id), "launch notes").await.unwrap();
+                        assert_eq!(after_undo.len(), 1);
+                        assert_eq!(after_undo[0].id, after_apply[0].id);
+                        assert_ne!(after_undo[0].version, after_apply[0].version);
+                        assert_eq!(after_undo[0].result, after_apply[0].result);
+                        assert_eq!(after_undo[0].name, "private-name.txt");
+                        assert_eq!(device.search_access(&after_undo[0]), crate::device::search::Access::Verified);
                     }
                     return;
                 }
@@ -1476,6 +1489,10 @@ mod tests {
                     assert_eq!(accepted["revision"], 2);
                     let accepted = accepted["rows"].as_array().unwrap();
                     assert_eq!(accepted.iter().map(|row| row["decision"].as_str().unwrap()).collect::<Vec<_>>(), ["accepted", "pending", "rejected", "pending"]);
+                    let searchable = store.search_candidates(Some(Uuid::parse_str(&workspace).unwrap()), "launch").await.unwrap();
+                    assert_eq!(searchable.len(), 2);
+                    let held = Uuid::parse_str(rows[1]["file"].as_str().unwrap()).unwrap();
+                    assert!(!searchable.iter().any(|file| file.id == held || file.id == excluded));
                     #[cfg(target_os = "macos")]
                     {
                         use crate::execution::contracts::{Action, Binding, Request};

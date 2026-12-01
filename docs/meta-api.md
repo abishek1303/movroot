@@ -155,3 +155,28 @@ Organization uses the same native HTTP client and `muse-ember-1.0` credential le
 Organization shares 500 ms provider pacing, cooldown, the durable ledger, and the possible-send marker. Individual organization requests have a 150-second timeout and share the existing 256 KiB response cap. A valid structured candidate is staged and must pass a matching renderer validation receipt before publication. A malformed or exhausted stage still settles usable usage. Unknown usage retains the possible-send reserve. The fake provider used in native tests does not run in production.
 
 Direct and Taxonomy use unique response-local strings for new folders. Parent and placement references must match one of those aliases or a supplied locked folder ID. Native validation checks the graph and choices before assigning deterministic internal IDs in response order. Locked IDs remain unchanged, and checkpointed results contain canonical IDs. Rejected provider payloads are not retained. Continuation still requires a matching request digest, so checkpoints produced with the previous Direct or Taxonomy prompt may not match new requests.
+
+## M7 Ask Movroot requests
+
+The native Search command sends one stateless `muse-ember-1.0` Responses
+request for ranking and answering when it finds an eligible evidence set. The
+stable instructions and strict `movroot_search_v1` JSON Schema precede the
+variable user input. Search uses low reasoning effort, at most 1,536 output
+tokens and a 64 KiB serialized request cap. The evidence carries short
+request-local references, semantic details, coverage and verification status.
+It excludes workspace paths, original content and evidence that fails native
+privacy checks.
+
+The response carries an outcome, plain-text answer and ordered references
+with short explanations. Native validation rejects unknown and repeated
+references, incompatible response envelopes and malformed output. Zod applies
+a second boundary check before presentation. Unverified saved evidence can
+support a qualified answer with an indexed result label. Search dispatches use
+the existing durable reserve, possible-send and usage settlement policy.
+Cancellation after possible dispatch can leave unknown exposure. Empty local
+retrieval skips inference.
+
+Offline fixtures exercise the provider contract and accounting. Live quality,
+estimated versus billed usage and inference latency remain evaluation items.
+See [Muse Ember](https://dev.meta.ai/docs/muse-ember) and
+[Responses schemas](https://dev.meta.ai/docs/api-reference/responses/schemas).

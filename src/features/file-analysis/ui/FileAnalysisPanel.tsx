@@ -1,3 +1,4 @@
+import { FileDetailsContent } from "./FileDetailsContent";
 import {
   FolderExplorer,
   folderPath,
@@ -826,8 +827,8 @@ export function FileAnalysisPanel({
         </span>
       </summary>
       <p>
-        File analysis session · {usage.input} input / {usage.output} output
-        tokens · {usage.cached} cached · {usage.reasoning} reasoning ·{" "}
+        AI session · {usage.input} input / {usage.output} output tokens ·{" "}
+        {usage.cached} cached · {usage.reasoning} reasoning ·{" "}
         {usage.upperEstimate ? "includes upper estimates" : "estimated"}{" "}
         {money(usage.estimated)}.
       </p>
@@ -1128,30 +1129,15 @@ export function FileAnalysisPanel({
               )
             )}
             {detailResult && (
-              <>
-                <p className="file-details-summary">{detailResult.summary}</p>
-                <p className="file-details-category">
-                  {categories.get(selectedFile.fileId) ??
-                    detailResult.semanticType}
-                </p>
-                {detailResult.tags.length > 0 && (
-                  <ul className="file-details-tags" aria-label="Tags">
-                    {detailResult.tags.map((tag, index) => (
-                      <li key={index}>{tag}</li>
-                    ))}
-                  </ul>
-                )}
-                {detailResult.observations.length > 0 && (
-                  <section className="file-details-observations">
-                    <h3>Observations</h3>
-                    <ul>
-                      {detailResult.observations.map((observation, index) => (
-                        <li key={index}>{observation}</li>
-                      ))}
-                    </ul>
-                  </section>
-                )}
-              </>
+              <FileDetailsContent
+                summary={detailResult.summary}
+                category={
+                  categories.get(selectedFile.fileId) ??
+                  detailResult.semanticType
+                }
+                tags={detailResult.tags}
+                observations={detailResult.observations}
+              />
             )}
             {inspectedAttempt?.state === "finished" &&
               "error" in inspectedAttempt.attempt && (

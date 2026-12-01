@@ -1,3 +1,4 @@
+import { historyPageSizes, type HistoryPageSize } from "../application/history";
 import {
   FolderExplorer,
   folderPath,
@@ -81,9 +82,23 @@ function Paged<Q extends HistoryQuery>({
   render: (row: HistoryRow<Q["kind"]>) => ReactNode;
 }) {
   const [search, setSearch] = useState("");
+  const [pageSize, setPageSize] = useState<HistoryPageSize>(25);
+  const list = useRef<HTMLDivElement>(null);
+
+  function goToPage(cursors: number[]) {
+    if (list.current) list.current.scrollTop = 0;
+    setTrail(cursors);
+  }
+  const isOverview = query.kind === "organizationSessions";
+  const requestedPageSize = isOverview ? pageSize : undefined;
   const queryKey = JSON.stringify(query);
   const refreshKey = useContext(HistoryRefresh);
-  const resultKey = JSON.stringify([queryKey, search, refreshKey]);
+  const resultKey = JSON.stringify([
+    queryKey,
+    search,
+    refreshKey,
+    requestedPageSize,
+  ]);
   const [trail, setTrail] = useState<number[]>([]);
   const [retry, setRetry] = useState(0);
   const before = trail.at(-1);
@@ -95,18 +110,28 @@ function Paged<Q extends HistoryQuery>({
   }>();
   useEffect(() => {
     let active = true;
-    void repository.read(JSON.parse(queryKey) as Q, before, search.trim()).then(
-      (page) => {
-        if (active) setResult({ before, retry, key: resultKey, page });
-      },
-      () => {
-        if (active) setResult({ before, retry, key: resultKey });
-      },
-    );
+    void repository
+      .read(JSON.parse(queryKey) as Q, before, search.trim(), requestedPageSize)
+      .then(
+        (page) => {
+          if (active) setResult({ before, retry, key: resultKey, page });
+        },
+        () => {
+          if (active) setResult({ before, retry, key: resultKey });
+        },
+      );
     return () => {
       active = false;
     };
-  }, [before, queryKey, repository, resultKey, retry, search]);
+  }, [
+    before,
+    queryKey,
+    repository,
+    resultKey,
+    retry,
+    search,
+    requestedPageSize,
+  ]);
   const current =
     result?.key === resultKey &&
     result.before === before &&
@@ -119,45 +144,72 @@ function Paged<Q extends HistoryQuery>({
       query={search}
       onSearch={(value) => {
         setSearch(value);
-        setTrail([]);
+        goToPage([]);
       }}
       searchLimit={128}
-      embedded
+      scrollRef={list}
       footer={
-        (trail.length > 0 || current?.page?.next) && (
-          <PageControls
-            label="History pages"
-            indicator={`Page ${trail.length + 1}`}
-            onPrevious={
-              trail.length ? () => setTrail(trail.slice(0, -1)) : undefined
-            }
-            onNext={
-              current?.page?.next
-                ? () => {
-                    const next = current.page?.next;
-                    if (next) setTrail([...trail, next]);
-                  }
-                : undefined
-            }
-          />
-        )
+        <PageControls
+          pageSizeControl={
+            isOverview ? (
+              <label className="history-page-size">
+                Runs per page
+                <select
+                  value={pageSize}
+                  onChange={(event) => {
+                    const size = historyPageSizes.find(
+                      (value) => String(value) === event.target.value,
+                    );
+                    if (size !== undefined) {
+                      setPageSize(size);
+                      goToPage([]);
+                    }
+                  }}
+                >
+                  {historyPageSizes.map((size) => (
+                    <option key={size} value={size}>
+                      {size}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : undefined
+          }
+          label="History pages"
+          indicator={`Page ${trail.length + 1}`}
+          range={
+            current?.page?.rows.length
+              ? `${(trail.length * pageSize + 1).toLocaleString()}–${(trail.length * pageSize + current.page.rows.length).toLocaleString()} ${isOverview ? "runs" : "steps"}`
+              : undefined
+          }
+          onPrevious={
+            trail.length ? () => goToPage(trail.slice(0, -1)) : undefined
+          }
+          onNext={
+            current?.page?.next
+              ? () => {
+                  const next = current.page?.next;
+                  if (next) goToPage([...trail, next]);
+                }
+              : undefined
+          }
+        />
       }
     >
       {!current ? (
         <p role="status">Loading history…</p>
       ) : !current.page ? (
-        <p role="status">
-          Could not load history.{" "}
+        <div className="history-load-error">
+          <p role="status">Could not load history.</p>
           <button
             type="button"
-            className="workflow-icon-button"
-            title="Retry loading history"
             aria-label="Retry loading history"
-            onClick={() => setRetry(retry + 1)}
+            onClick={() => setRetry((attempt) => attempt + 1)}
           >
             <RefreshCw aria-hidden="true" />
+            Retry
           </button>
-        </p>
+        </div>
       ) : current.page.rows.length ? (
         <ul className="history-list" data-collection={query.kind}>
           {current.page.rows.map((row) => (
@@ -602,7 +654,7 @@ export function HistoryScreen({
   return (
     <HistoryRefresh.Provider value={refreshKey}>
       <section className="history" aria-label="History">
-        <div hidden={Boolean(selected)}>
+        <div className="history-overview" hidden={Boolean(selected)}>
           <h2>History</h2>
           <Paged
             repository={repository}

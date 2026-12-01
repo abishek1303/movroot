@@ -1,3 +1,8 @@
+import { createSearchIngestion } from "../features/search/application/ingestion";
+import type { DeviceScope } from "../features/discovery/application/contracts";
+import { SearchScreen } from "../features/search/ui/SearchScreen";
+import { createSearch } from "../features/search/application/search";
+import { createTauriSearch } from "../infrastructure/inference/tauri-search";
 import { ArrowLeft } from "lucide-react";
 import type { ImageMode } from "../features/file-analysis/application/contracts";
 import { fileAnalysisPolicy } from "../features/file-analysis/application/run";
@@ -30,6 +35,9 @@ const fileAnalysis = createFileAnalysis(
   tauriFileAnalysisPersistence,
 );
 const provider = createMuseEmber(muse.send);
+const search = createSearch(createTauriSearch(muse));
+const ingestSearch = createSearchIngestion(tauriDevice, fileAnalysis);
+const tabs = ["organize", "search", "history"] as const;
 
 const imageSubmissionKey = "movroot.analysis.image-submission.v1";
 
@@ -51,9 +59,17 @@ export function App() {
   const filesystem = useExecution(tauriExecution);
   const picker = useRef<{
     open(parentRunId?: string, organization?: OrganizationIntent): void;
+    openSearch(
+      workspace?: string,
+    ): Promise<"selected" | "cancelled" | "unavailable">;
+    ingestSearch(
+      files: boolean,
+      run: (scope: DeviceScope) => Promise<void>,
+    ): Promise<"selected" | "cancelled" | "unavailable">;
   }>(null);
   const [historyRevision, setHistoryRevision] = useState(0);
-  const [tab, setTab] = useState<"organize" | "history">("organize");
+  const [tab, setTab] = useState<(typeof tabs)[number]>("organize");
+  const [searchScope, setSearchScope] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [appearance, setAppearance] = useState(() =>
     loadAppearance({ getItem: (key) => window.localStorage.getItem(key) }),
@@ -90,7 +106,7 @@ export function App() {
       if (motionEnabled && previous !== tab) {
         gsap.fromTo(
           ".nav-indicator",
-          { xPercent: tab === "history" ? -100 : 100 },
+          { xPercent: 100 * (tabs.indexOf(previous) - tabs.indexOf(tab)) },
           {
             xPercent: 0,
             duration: 0.22,
@@ -166,24 +182,16 @@ export function App() {
         </h1>
         <nav className="app-nav" aria-label="Workspace" data-tab={tab}>
           <span className="nav-indicator" aria-hidden="true" />
-          <button
-            type="button"
-            aria-current={
-              !settingsOpen && tab === "organize" ? "page" : undefined
-            }
-            onClick={() => switchTab("organize")}
-          >
-            Organize
-          </button>
-          <button
-            type="button"
-            aria-current={
-              !settingsOpen && tab === "history" ? "page" : undefined
-            }
-            onClick={() => switchTab("history")}
-          >
-            History
-          </button>
+          {tabs.map((value) => (
+            <button
+              key={value}
+              type="button"
+              aria-current={!settingsOpen && tab === value ? "page" : undefined}
+              onClick={() => switchTab(value)}
+            >
+              {value[0].toUpperCase() + value.slice(1)}
+            </button>
+          ))}
         </nav>
         <div className="header-controls">
           <button
@@ -271,18 +279,21 @@ export function App() {
                   </button>
                 ))}
               </div>
-              <span className="appearance-label">Motion</span>
-              <AppearanceSegments
-                label="Motion"
-                value={appearance.motion}
-                motion={motionEnabled}
-                onChange={(motion) =>
-                  changeAppearance({ ...appearance, motion })
+              <label className="appearance-label" htmlFor="reduce-motion">
+                Reduce motion
+              </label>
+              <input
+                id="reduce-motion"
+                className="settings-switch"
+                type="checkbox"
+                role="switch"
+                checked={appearance.motion === "reduced"}
+                onChange={(event) =>
+                  changeAppearance({
+                    ...appearance,
+                    motion: event.target.checked ? "reduced" : "system",
+                  })
                 }
-                options={[
-                  { value: "system", label: "System motion", icon: "motion" },
-                  { value: "reduced", label: "Reduce motion", icon: "reduced" },
-                ]}
               />
               {storageError && (
                 <p role="status">Appearance changes could not be saved.</p>
@@ -305,7 +316,28 @@ export function App() {
             }
             onBackToHistory={() => setTab("history")}
             onConfigure={() => setSettingsOpen(true)}
-            motionEnabled={tab === "organize" && motionEnabled}
+            motionEnabled={tab === "organize" && !settingsOpen && motionEnabled}
+          />
+        </div>
+        <div className="search-view" hidden={settingsOpen || tab !== "search"}>
+          <SearchScreen
+            active={tab === "search" && !settingsOpen}
+            motionEnabled={motionEnabled}
+            search={search}
+            workspace={searchScope}
+            onScope={setSearchScope}
+            catalogRevision={historyRevision}
+            allowance={budget}
+            onChooseFolder={async (files, run) =>
+              (await picker.current?.ingestSearch(files, run)) ?? "unavailable"
+            }
+            ingest={(scope, files, signal, progress) =>
+              ingestSearch(scope, files, imageMode, budget, signal, progress)
+            }
+            onRestoreFolder={async (workspace) =>
+              (await picker.current?.openSearch(workspace)) ?? "unavailable"
+            }
+            onConfigure={() => setSettingsOpen(true)}
           />
         </div>
         {tab === "history" && (

@@ -46,6 +46,13 @@ export function DiscoveryScreen({
   filesystem?: ReturnType<typeof useExecution>;
   pickerRef?: Ref<{
     open(parentRunId?: string, organization?: OrganizationIntent): void;
+    openSearch(
+      workspace?: string,
+    ): Promise<"selected" | "cancelled" | "unavailable">;
+    ingestSearch(
+      files: boolean,
+      run: (scope: DeviceScope) => Promise<void>,
+    ): Promise<"selected" | "cancelled" | "unavailable">;
   }>;
 }) {
   const [footerHost, setFooterHost] = useState<HTMLElement | null>(null);
@@ -184,6 +191,17 @@ export function DiscoveryScreen({
     open(parentRunId, intent) {
       void selectFolder(parentRunId, intent);
     },
+    async openSearch(workspace) {
+      return (
+        (await selectFolder(undefined, undefined, workspace)) ?? "unavailable"
+      );
+    },
+    async ingestSearch(files, run) {
+      return (
+        (await selectFolder(undefined, undefined, undefined, { files, run })) ??
+        "unavailable"
+      );
+    },
   }));
 
   async function execute(action: ExecutionAction) {
@@ -248,7 +266,9 @@ export function DiscoveryScreen({
   async function selectFolder(
     parentRunId?: string,
     intent?: OrganizationIntent,
-  ) {
+    searchWorkspace?: string,
+    ingestion?: { files: boolean; run: (scope: DeviceScope) => Promise<void> },
+  ): Promise<"selected" | "cancelled" | "unavailable" | undefined> {
     if (
       selecting ||
       scan.current ||
@@ -284,22 +304,33 @@ export function DiscoveryScreen({
     const request = ++revision.current;
     setSelecting(true);
     setStatus("");
-    const result = await device.selectScope();
+    const result = await device.selectScope(searchWorkspace, ingestion?.files);
     setSelecting(false);
     if (request !== revision.current) return;
     if (!result.ok) {
       setStatus("Could not authorize the selected folder.");
+      return "unavailable";
     } else if (result.value.status === "selected") {
       setOutcome(false);
       discardPreview();
       setListing(undefined);
       setReview(false);
-      setScope(result.value.scope);
+      setScope(ingestion ? undefined : result.value.scope);
       setParentRunId(parentRunId);
       setOrganizationIntent(undefined);
       setPendingHistory(intent?.workspaceId ? intent : undefined);
+      if (ingestion) {
+        setAnalysisBusy(true);
+        try {
+          await ingestion.run(result.value.scope);
+        } finally {
+          setAnalysisBusy(false);
+          onHistoryChange();
+        }
+        return "selected";
+      }
       const opened = await discover(result.value.scope);
-      if (!opened) return;
+      if (!opened) return "selected";
       if (intent?.workspaceId && opened.workspaceId !== intent.workspaceId) {
         setStatus(
           opened.workspaceId
@@ -323,8 +354,10 @@ export function DiscoveryScreen({
       }
       setOrganizationIntent(intent);
       if (intent) setReview(true);
+      return "selected";
     } else {
       setStatus("Folder selection cancelled.");
+      return "cancelled";
     }
   }
 

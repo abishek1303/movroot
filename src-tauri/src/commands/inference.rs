@@ -15,7 +15,7 @@ fn authorize(window: &WebviewWindow) -> Result<(), Failure> {
     }
 }
 
-async fn credential<T: Send + 'static>(
+pub(super) async fn credential<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, Failure> + Send + 'static,
 ) -> Result<T, Failure> {
     tauri::async_runtime::spawn_blocking(work)
