@@ -384,11 +384,13 @@ impl Execution<'_> {
         destinations: &[Value],
     ) -> Result<Value, &'static str> {
         let first = self
-            .stage_attempt(stage, index, &input, members, destinations, false)
+            .stage_attempt(stage, index, &input, members, destinations, None)
             .await;
-        if matches!(stage, Stage::Direct) && first == Err("proposalFolderEvidence") {
+        if matches!(stage, Stage::Direct)
+            && let Err(code @ ("proposalFolderEvidence" | "proposalFolderDescription")) = first
+        {
             return self
-                .stage_attempt(stage, index, &input, members, destinations, true)
+                .stage_attempt(stage, index, &input, members, destinations, Some(code))
                 .await;
         }
         first
@@ -401,13 +403,15 @@ impl Execution<'_> {
         input: &Value,
         members: &[Value],
         destinations: &[Value],
-        corrective: bool,
+        corrective: Option<&'static str>,
     ) -> Result<Value, &'static str> {
         let (body, reserve) = stage
-            .request_attempt(input, members.len(), corrective)
+            .request_attempt(input, members.len(), corrective.is_some())
             .ok_or("requestLimit")?;
         let hash = Sha256::digest(body.as_bytes()).into();
-        if !corrective && let Some(parent) = self.parent {
+        if corrective.is_none()
+            && let Some(parent) = self.parent
+        {
             if let Some((receipt, output)) = self
                 .store
                 .reuse_organization_step(self.run, parent, stage, index as i64, hash)
@@ -454,11 +458,8 @@ impl Execution<'_> {
                     drop(lane);
                     tokio::select! {_=settled=>{},_=tokio::time::sleep(Duration::from_millis(125))=>{}}
                 }
-                crate::persistence::runs::Reservation::Unavailable if corrective => {
-                    return Err("proposalFolderEvidence");
-                }
                 crate::persistence::runs::Reservation::Unavailable => {
-                    return Err("persistenceUnavailable");
+                    return Err(corrective.unwrap_or("persistenceUnavailable"));
                 }
                 crate::persistence::runs::Reservation::BudgetExceeded => {
                     return Err("budgetExceeded");
@@ -1089,6 +1090,7 @@ mod tests {
         MoveToRoot,
         Mixed,
         RepairFolderEvidence { unknown_ref: bool },
+        RepairFolderDescription,
     }
     struct Fake {
         invalid: bool,
@@ -1175,7 +1177,9 @@ mod tests {
                 if let FixtureDecision::RepairFolderEvidence { unknown_ref } = self.decision {
                     let instructions = request["instructions"].as_str().unwrap();
                     assert!(instructions.contains("one to three exact reference strings"));
-                    if !instructions.contains("The previous reply had invalid folder evidence.") {
+                    if !instructions.contains(
+                        "The previous reply violated the folder evidence or description limits.",
+                    ) {
                         value["folders"][0]["evidence"] = if unknown_ref {
                             json!(["f999"])
                         } else {
@@ -1183,6 +1187,15 @@ mod tests {
                         };
                     }
                     assert!(!body.contains("f999"));
+                }
+                if self.decision == FixtureDecision::RepairFolderDescription {
+                    let instructions = request["instructions"].as_str().unwrap();
+                    assert!(instructions.contains("144 UTF-8 bytes combined"));
+                    if !instructions.contains(
+                        "The previous reply violated the folder evidence or description limits.",
+                    ) {
+                        value["folders"][0]["why"] = json!("é".repeat(80));
+                    }
                 }
                 if self.invalid {
                     let refs = refs
@@ -1279,6 +1292,11 @@ mod tests {
                 FixtureDecision::RepairFolderEvidence { unknown_ref },
             );
         }
+    }
+
+    #[test]
+    fn direct_proposal_repairs_overlong_folder_descriptions() {
+        check_publication(4, false, FixtureDecision::RepairFolderDescription);
     }
 
     #[test]
@@ -1533,7 +1551,12 @@ mod tests {
                     assert!(!scope.gate.verdict(candidate.receipt, true));
                 }
                 let mut plan = task.await.unwrap().unwrap();
-                if matches!(decision, FixtureDecision::RepairFolderEvidence { .. }) {
+                let corrected = match decision {
+                    FixtureDecision::RepairFolderEvidence { .. } => Some("proposalFolderEvidence"),
+                    FixtureDecision::RepairFolderDescription => Some("proposalFolderDescription"),
+                    _ => None,
+                };
+                if let Some(code) = corrected {
                     let attempts = store.read(move |db| {
                         let mut stmt = db.prepare(
                             "SELECT a.attempt_no, a.failure_code FROM inference_attempts a
@@ -1545,7 +1568,7 @@ mod tests {
                             Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
                         })?.collect::<rusqlite::Result<Vec<_>>>()?)
                     }).await.unwrap();
-                    assert_eq!(attempts, [(1, Some("proposalFolderEvidence".into())), (2, None)]);
+                    assert_eq!(attempts, [(1, Some(code.into())), (2, None)]);
                 }
                 let mut saved = store
                     .read_organization(workspace.clone(), Some(plan))

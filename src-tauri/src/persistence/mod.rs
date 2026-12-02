@@ -657,7 +657,7 @@ pub(crate) mod tests {
                 Ok(())
             }).await.unwrap();
             let Reservation::Reserved(attempt) = store
-                .reserve_organization(parent, Stage::Assign, 0, 60, [0; 32], false)
+                .reserve_organization(parent, Stage::Assign, 0, 60, [0; 32], None)
                 .await
                 .unwrap()
             else {
@@ -665,7 +665,7 @@ pub(crate) mod tests {
             };
             assert!(matches!(
                 store
-                    .reserve_organization(parent, Stage::Assign, 1, 60, [0; 32], false)
+                    .reserve_organization(parent, Stage::Assign, 1, 60, [0; 32], None)
                     .await
                     .unwrap(),
                 Reservation::WaitForSettlement
@@ -677,7 +677,7 @@ pub(crate) mod tests {
                 .unwrap();
             assert!(matches!(
                 store
-                    .reserve_organization(child, Stage::Assign, 1, 60, [0; 32], false)
+                    .reserve_organization(child, Stage::Assign, 1, 60, [0; 32], None)
                     .await
                     .unwrap(),
                 Reservation::BudgetExceeded
@@ -721,7 +721,7 @@ pub(crate) mod tests {
                     .await
                     .unwrap();
                 let Reservation::Reserved(first) = store
-                    .reserve_organization(run, Stage::Direct, 0, 60, [0; 32], false)
+                    .reserve_organization(run, Stage::Direct, 0, 60, [0; 32], None)
                     .await
                     .unwrap()
                 else {
@@ -743,7 +743,14 @@ pub(crate) mod tests {
                     .await
                     .unwrap();
                 let correction = store
-                    .reserve_organization(run, Stage::Direct, 0, 60, [1; 32], true)
+                    .reserve_organization(
+                        run,
+                        Stage::Direct,
+                        0,
+                        60,
+                        [1; 32],
+                        Some("proposalFolderEvidence"),
+                    )
                     .await
                     .unwrap();
                 if cost == Some(30) {
@@ -763,7 +770,14 @@ pub(crate) mod tests {
                         .unwrap();
                     assert!(matches!(
                         store
-                            .reserve_organization(run, Stage::Direct, 0, 1, [1; 32], true)
+                            .reserve_organization(
+                                run,
+                                Stage::Direct,
+                                0,
+                                1,
+                                [1; 32],
+                                Some("proposalFolderEvidence")
+                            )
                             .await
                             .unwrap(),
                         Reservation::Unavailable
@@ -773,7 +787,14 @@ pub(crate) mod tests {
                     if cost.is_none() {
                         assert!(matches!(
                             store
-                                .reserve_organization(run, Stage::Direct, 0, 1, [1; 32], true)
+                                .reserve_organization(
+                                    run,
+                                    Stage::Direct,
+                                    0,
+                                    1,
+                                    [1; 32],
+                                    Some("proposalFolderEvidence")
+                                )
                                 .await
                                 .unwrap(),
                             Reservation::Unavailable

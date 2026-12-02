@@ -53,7 +53,7 @@ impl Stage {
     ) -> Option<(String, i64)> {
         let spec = &CONFIG.stages[self.key()];
         let correction = if corrective {
-            " The previous reply had invalid folder evidence. Rebuild the proposal using one to three exact files[].ref values in each new folder's evidence. Omit any new folder that cannot be grounded using those references."
+            " The previous reply violated the folder evidence or description limits. Rebuild the proposal with one to three exact files[].ref values and keep rule and why very short for each folder. Omit any folder that cannot satisfy these limits."
         } else {
             ""
         };
