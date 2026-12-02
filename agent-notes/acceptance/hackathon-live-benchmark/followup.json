@@ -1,0 +1,292 @@
+{
+  "version": 1,
+  "original_report": "results.json",
+  "file_reanalysis_attempts": 0,
+  "approved_incremental_ceiling_nanodollars": 180000000,
+  "original_estimated_nanodollars": 1320017332,
+  "followup_accounting": {
+    "possible_sends": 5,
+    "attempts_with_usage": 5,
+    "outstanding_attempts": 0,
+    "estimated_nanodollars": 8026600,
+    "outstanding_nanodollars": 0,
+    "tokens": {
+      "input_tokens": {
+        "total": 49721,
+        "reported_attempts": 5
+      },
+      "cached_input_tokens": {
+        "total": 0,
+        "reported_attempts": 5
+      },
+      "output_tokens": {
+        "total": 6109,
+        "reported_attempts": 5
+      },
+      "reasoning_tokens": {
+        "total": 3473,
+        "reported_attempts": 5
+      }
+    }
+  },
+  "cumulative_estimated_nanodollars": 1328043932,
+  "provider_attributable_usd": null,
+  "organization": [
+    {
+      "commit": "2497fe694f057c67847aa99873101f6dd8ef79c9",
+      "installer_sha256": "e314590bd1b4eda381fa411a9834258d774ecf8e1f975ce5955759ff8d13896a",
+      "run": "07474bd3-f28f-46f9-86e8-fc6bc37cdb6a",
+      "state": "failed",
+      "elapsed_ms": 5407,
+      "proposed_folders": 0,
+      "proposed_moves": 0,
+      "moves_without_location": 0,
+      "proposed_renames": 0,
+      "accounting": {
+        "possible_sends": 1,
+        "attempts_with_usage": 1,
+        "outstanding_attempts": 0,
+        "estimated_nanodollars": 1725300,
+        "outstanding_nanodollars": 0,
+        "tokens": {
+          "input_tokens": {
+            "total": 4078,
+            "reported_attempts": 1
+          },
+          "cached_input_tokens": {
+            "total": 0,
+            "reported_attempts": 1
+          },
+          "output_tokens": {
+            "total": 2635,
+            "reported_attempts": 1
+          },
+          "reasoning_tokens": {
+            "total": 1306,
+            "reported_attempts": 1
+          }
+        }
+      },
+      "stop_reason": "proposalFolderDescription",
+      "proposed_folder_names": [],
+      "publication": null,
+      "attempts": [
+        {
+          "id": "b6cdb327-3ad8-4cba-a879-f1f79299c1b0",
+          "number": 1,
+          "failure": "proposalFolderDescription",
+          "accounting": {
+            "possible_sends": 1,
+            "attempts_with_usage": 1,
+            "outstanding_attempts": 0,
+            "estimated_nanodollars": 1725300,
+            "outstanding_nanodollars": 0,
+            "tokens": {
+              "input_tokens": {
+                "total": 4078,
+                "reported_attempts": 1
+              },
+              "cached_input_tokens": {
+                "total": 0,
+                "reported_attempts": 1
+              },
+              "output_tokens": {
+                "total": 2635,
+                "reported_attempts": 1
+              },
+              "reasoning_tokens": {
+                "total": 1306,
+                "reported_attempts": 1
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "commit": "ce5e9f8f11c0dcc7be79893ac3b14252e36945f5",
+      "installer_sha256": "2059e276cf8506eb2d874d53ce6ad16a8ca53d6e070daa4591b217225ae6c0fd",
+      "run": "2f3dd687-5794-4aff-b598-9297951c3baa",
+      "state": "completed",
+      "elapsed_ms": 7060,
+      "proposed_folders": 5,
+      "proposed_moves": 25,
+      "moves_without_location": 0,
+      "proposed_renames": 0,
+      "accounting": {
+        "possible_sends": 1,
+        "attempts_with_usage": 1,
+        "outstanding_attempts": 0,
+        "estimated_nanodollars": 1474200,
+        "outstanding_nanodollars": 0,
+        "tokens": {
+          "input_tokens": {
+            "total": 4112,
+            "reported_attempts": 1
+          },
+          "cached_input_tokens": {
+            "total": 0,
+            "reported_attempts": 1
+          },
+          "output_tokens": {
+            "total": 2126,
+            "reported_attempts": 1
+          },
+          "reasoning_tokens": {
+            "total": 1324,
+            "reported_attempts": 1
+          }
+        }
+      },
+      "stop_reason": null,
+      "proposed_folder_names": [
+        "Air Pressure and Wind",
+        "Historical Station Records",
+        "Ocean Stations and Tides",
+        "Precipitation and Snow",
+        "Temperature Maps and Soundings"
+      ],
+      "publication": "complete",
+      "attempts": [
+        {
+          "id": "808b694d-9e42-4afa-b6a2-713474c8acc2",
+          "number": 1,
+          "failure": null,
+          "accounting": {
+            "possible_sends": 1,
+            "attempts_with_usage": 1,
+            "outstanding_attempts": 0,
+            "estimated_nanodollars": 1474200,
+            "outstanding_nanodollars": 0,
+            "tokens": {
+              "input_tokens": {
+                "total": 4112,
+                "reported_attempts": 1
+              },
+              "cached_input_tokens": {
+                "total": 0,
+                "reported_attempts": 1
+              },
+              "output_tokens": {
+                "total": 2126,
+                "reported_attempts": 1
+              },
+              "reasoning_tokens": {
+                "total": 1324,
+                "reported_attempts": 1
+              }
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "search": [
+    {
+      "commit": "2497fe694f057c67847aa99873101f6dd8ef79c9",
+      "installer_sha256": "e314590bd1b4eda381fa411a9834258d774ecf8e1f975ce5955759ff8d13896a",
+      "question": "Which two files summarize normals for Houston Sugar Land Memorial and Indianapolis NWFO?",
+      "attempt": "b4183c15-70f3-418f-8170-0e18efcff30f",
+      "supporting_files": ["NOAA-USW00012977.csv", "NOAA-USC00124260.csv"],
+      "elapsed_ms": 15569,
+      "provider_ms": 1579,
+      "accounting": {
+        "possible_sends": 1,
+        "attempts_with_usage": 1,
+        "outstanding_attempts": 0,
+        "estimated_nanodollars": 1592100,
+        "outstanding_nanodollars": 0,
+        "tokens": {
+          "input_tokens": {
+            "total": 13426,
+            "reported_attempts": 1
+          },
+          "cached_input_tokens": {
+            "total": 0,
+            "reported_attempts": 1
+          },
+          "output_tokens": {
+            "total": 499,
+            "reported_attempts": 1
+          },
+          "reasoning_tokens": {
+            "total": 284,
+            "reported_attempts": 1
+          }
+        }
+      }
+    },
+    {
+      "commit": "2497fe694f057c67847aa99873101f6dd8ef79c9",
+      "installer_sha256": "e314590bd1b4eda381fa411a9834258d774ecf8e1f975ce5955759ff8d13896a",
+      "question": "Where are the climate normals for the station near latitude 30.78 and longitude −83.28?",
+      "attempt": "32564506-7bde-4d88-a099-5125c28f953b",
+      "supporting_files": ["NOAA-USW00093845.csv"],
+      "elapsed_ms": 29725,
+      "provider_ms": 1949,
+      "accounting": {
+        "possible_sends": 1,
+        "attempts_with_usage": 1,
+        "outstanding_attempts": 0,
+        "estimated_nanodollars": 1574300,
+        "outstanding_nanodollars": 0,
+        "tokens": {
+          "input_tokens": {
+            "total": 14178,
+            "reported_attempts": 1
+          },
+          "cached_input_tokens": {
+            "total": 0,
+            "reported_attempts": 1
+          },
+          "output_tokens": {
+            "total": 313,
+            "reported_attempts": 1
+          },
+          "reasoning_tokens": {
+            "total": 219,
+            "reported_attempts": 1
+          }
+        }
+      }
+    },
+    {
+      "commit": "2497fe694f057c67847aa99873101f6dd8ef79c9",
+      "installer_sha256": "e314590bd1b4eda381fa411a9834258d774ecf8e1f975ce5955759ff8d13896a",
+      "question": "Which file contains monthly climate normals for Anaheim, California?",
+      "attempt": "3b8cf3a1-52c1-43d4-83a9-e2cafca657dd",
+      "supporting_files": [
+        "NOAA-USC00040192.csv",
+        "NOAA-USC00040192.csv",
+        "NOAA-US1CAOR0039.csv"
+      ],
+      "elapsed_ms": 79843,
+      "provider_ms": 2286,
+      "accounting": {
+        "possible_sends": 1,
+        "attempts_with_usage": 1,
+        "outstanding_attempts": 0,
+        "estimated_nanodollars": 1660700,
+        "outstanding_nanodollars": 0,
+        "tokens": {
+          "input_tokens": {
+            "total": 13927,
+            "reported_attempts": 1
+          },
+          "cached_input_tokens": {
+            "total": 0,
+            "reported_attempts": 1
+          },
+          "output_tokens": {
+            "total": 536,
+            "reported_attempts": 1
+          },
+          "reasoning_tokens": {
+            "total": 340,
+            "reported_attempts": 1
+          }
+        }
+      }
+    }
+  ]
+}

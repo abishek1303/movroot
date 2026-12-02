@@ -55,7 +55,9 @@ Movroot analyzed **2,203 unique public files** in **8 minutes 14 seconds**, at *
 | Estimated total including searches and proposal sample |                    $1.3200 |
 | Warm rescan                                            | 2,203 reused · 0 API calls |
 
-Token counts and file-analysis cost cover the 36-file pilot and the full corpus. The total adds three searches, preparation of a separate 36-file proposal sample, and its proposal request. In the original run, Search found a valid alternate Anaheim station, returned a nearby station for the coordinate question, and missed the two-file question. The proposal validator rejected the sample response. Follow-up regression tests cover the evidence fixes. Live follow-up is pending.
+Token counts and file-analysis cost cover the 36-file pilot and the full corpus. The total adds the original searches and separate 36-file proposal sample.
+
+**Follow-up on the saved analyses.** The 36-file sample produced a reviewable plan with **5 folders and 25 proposed moves** in **7.06 seconds** of recorded generation time. All three searches returned their expected NOAA files, including Houston and Indianapolis in one answer. The original results and follow-up are recorded separately.
 
 [Benchmark report](agent-notes/acceptance/hackathon-live-benchmark/report.md) · [Machine-readable results](agent-notes/acceptance/hackathon-live-benchmark/results.json) · [Follow-up verification](agent-notes/acceptance/hackathon-live-benchmark/verification.md)
 
