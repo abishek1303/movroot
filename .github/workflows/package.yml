@@ -42,7 +42,8 @@ jobs:
       - run: npm run format:check
       - run: npm test
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
-      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      # Avoid competing SQLite fixtures on Windows. Tests still exercise internal concurrency.
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml ${{ runner.os == 'Windows' && '-- --test-threads=1' || '' }}
       - if: runner.os == 'macOS'
         run: npm run tauri -- build --target ${{ matrix.target }} --bundles dmg -- --locked
         env:

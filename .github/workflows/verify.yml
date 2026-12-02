@@ -51,6 +51,7 @@ jobs:
           $code = $LASTEXITCODE
           $output | Out-Host
           if ($code -ne 0 -or ($output -join "`n") -notmatch '1 passed; 0 failed; 0 ignored') { exit 1 }
-      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      # Match the Windows test isolation used by the packaging workflow.
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml ${{ runner.os == 'Windows' && '-- --test-threads=1' || '' }}
       - run: npm run tauri -- build --no-bundle -- --locked
       - run: git diff --exit-code -- package-lock.json src-tauri/Cargo.lock
