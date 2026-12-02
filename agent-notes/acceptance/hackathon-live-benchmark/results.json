@@ -1,0 +1,343 @@
+{
+  "workspace": "59526ce1-8807-4992-a50a-5b16ed77079d",
+  "discovery": {
+    "scan": 3,
+    "status": "complete",
+    "files": 2204,
+    "known_bytes": 262936815,
+    "unknown_file_sizes": 0,
+    "types": {
+      ".csv": 2110,
+      ".png": 49,
+      ".tsv": 40,
+      ".jpg": 5
+    }
+  },
+  "analysis": {
+    "runs": [
+      {
+        "id": "063426d9-0e08-40f6-a067-f9c724e23d6d",
+        "state": "completed",
+        "elapsed_ms": 5775,
+        "stop_reason": "finished"
+      },
+      {
+        "id": "a4abd732-dcd6-42ef-99ae-e12c74330af9",
+        "state": "completed",
+        "elapsed_ms": 488483,
+        "stop_reason": "finished"
+      },
+      {
+        "id": "f746088d-286e-40ff-9139-86d0b5898e52",
+        "state": "completed",
+        "elapsed_ms": 42974,
+        "stop_reason": "finished"
+      }
+    ],
+    "outcomes": {
+      "provider": 2203,
+      "skipped": 1
+    },
+    "skipped_reasons": {
+      "retryRequired": 1
+    },
+    "fresh": 2203,
+    "cache_hits": 2239,
+    "cache_only_files": 0,
+    "elapsed_ms": 537232,
+    "files_per_second": 4.100649253953599,
+    "estimated_usd_per_fresh_file": 0.0005896065474353155,
+    "estimated_usd_per_1000_fresh_files": 0.5896065474353155,
+    "accounting": {
+      "possible_sends": 2204,
+      "attempts_with_usage": 2204,
+      "outstanding_attempts": 0,
+      "estimated_nanodollars": 1298903224,
+      "outstanding_nanodollars": 0,
+      "tokens": {
+        "input_tokens": {
+          "total": 11610259,
+          "reported_attempts": 2204
+        },
+        "cached_input_tokens": {
+          "total": 3603856,
+          "reported_attempts": 2204
+        },
+        "output_tokens": {
+          "total": 967695,
+          "reported_attempts": 2204
+        },
+        "reasoning_tokens": {
+          "total": 263690,
+          "reported_attempts": 2204
+        }
+      }
+    },
+    "transport": {
+      "observed_starts": 2204,
+      "paired_starts": 2204,
+      "http_statuses": {
+        "200": 2204
+      },
+      "observed_429": 0,
+      "retry_after_responses": 0,
+      "observed_file_retries": 0,
+      "peak_concurrency": 18,
+      "average_concurrency": 6.563119843940793
+    },
+    "cold_elapsed_ms": 494258,
+    "cold_files_per_second": 4.457186327788321,
+    "warm_rescan": {
+      "elapsed_ms": 42974,
+      "reused": 2203,
+      "fresh": 0,
+      "provider_requests": 0,
+      "retry_required": 1
+    },
+    "cold_outcomes": {
+      "fresh": 2203,
+      "schemaMismatch": 1,
+      "metadata_only": 0,
+      "excluded": 0
+    }
+  },
+  "organization": [
+    {
+      "run": "653ec80c-dc76-420f-a1ba-d0268ec51bae",
+      "state": "failed",
+      "elapsed_ms": 4842,
+      "proposed_folders": 0,
+      "proposed_moves": 0,
+      "moves_without_location": 0,
+      "proposed_renames": 0,
+      "accounting": {
+        "possible_sends": 1,
+        "attempts_with_usage": 1,
+        "outstanding_attempts": 0,
+        "estimated_nanodollars": 1529600,
+        "outstanding_nanodollars": 0,
+        "tokens": {
+          "input_tokens": {
+            "total": 4061,
+            "reported_attempts": 1
+          },
+          "cached_input_tokens": {
+            "total": 0,
+            "reported_attempts": 1
+          },
+          "output_tokens": {
+            "total": 2247,
+            "reported_attempts": 1
+          },
+          "reasoning_tokens": {
+            "total": 1198,
+            "reported_attempts": 1
+          }
+        }
+      },
+      "scope_files": 36,
+      "failure": "proposalFolderEvidence"
+    }
+  ],
+  "search": [
+    {
+      "attempt": "75fb5b53-f03d-4c52-bd03-04b2f1b3d9f3",
+      "latency_ms": 2173,
+      "accounting": {
+        "possible_sends": 1,
+        "attempts_with_usage": 1,
+        "outstanding_attempts": 0,
+        "estimated_nanodollars": 762400,
+        "outstanding_nanodollars": 0,
+        "tokens": {
+          "input_tokens": {
+            "total": 5279,
+            "reported_attempts": 1
+          },
+          "cached_input_tokens": {
+            "total": 0,
+            "reported_attempts": 1
+          },
+          "output_tokens": {
+            "total": 469,
+            "reported_attempts": 1
+          },
+          "reasoning_tokens": {
+            "total": 356,
+            "reported_attempts": 1
+          }
+        }
+      },
+      "question": "Which file contains monthly climate normals for Anaheim, California?",
+      "references": ["NOAA-US1CAOR0039.csv"],
+      "outcome": "Valid alternate Anaheim station. The expected Anaheim station was not cited."
+    },
+    {
+      "attempt": "01258085-4169-4e77-929a-bce11bfbc749",
+      "latency_ms": 9390,
+      "accounting": {
+        "possible_sends": 1,
+        "attempts_with_usage": 1,
+        "outstanding_attempts": 0,
+        "estimated_nanodollars": 1050000,
+        "outstanding_nanodollars": 0,
+        "tokens": {
+          "input_tokens": {
+            "total": 8880,
+            "reported_attempts": 1
+          },
+          "cached_input_tokens": {
+            "total": 0,
+            "reported_attempts": 1
+          },
+          "output_tokens": {
+            "total": 324,
+            "reported_attempts": 1
+          },
+          "reasoning_tokens": {
+            "total": 191,
+            "reported_attempts": 1
+          }
+        }
+      },
+      "question": "Where are the climate normals for the station near latitude 30.78 and longitude \u221283.28?",
+      "references": ["NOAA-US1GALW0008.csv"],
+      "outcome": "Nearby Valdosta station. The closest expected station was not cited."
+    },
+    {
+      "attempt": "760e8f6e-78f7-4eaa-8250-b6f3c7776bc3",
+      "latency_ms": 3199,
+      "accounting": {
+        "possible_sends": 1,
+        "attempts_with_usage": 1,
+        "outstanding_attempts": 0,
+        "estimated_nanodollars": 873500,
+        "outstanding_nanodollars": 0,
+        "tokens": {
+          "input_tokens": {
+            "total": 6685,
+            "reported_attempts": 1
+          },
+          "cached_input_tokens": {
+            "total": 0,
+            "reported_attempts": 1
+          },
+          "output_tokens": {
+            "total": 410,
+            "reported_attempts": 1
+          },
+          "reasoning_tokens": {
+            "total": 349,
+            "reported_attempts": 1
+          }
+        }
+      },
+      "question": "Which two files summarize normals for Houston Sugar Land Memorial and Indianapolis NWFO?",
+      "references": [],
+      "outcome": "No matching file. Neither expected reference was returned."
+    }
+  ],
+  "total_accounting": {
+    "possible_sends": 2244,
+    "attempts_with_usage": 2244,
+    "outstanding_attempts": 0,
+    "estimated_nanodollars": 1320017332,
+    "outstanding_nanodollars": 0,
+    "tokens": {
+      "input_tokens": {
+        "total": 11803733,
+        "reported_attempts": 2244
+      },
+      "cached_input_tokens": {
+        "total": 3690208,
+        "reported_attempts": 2244
+      },
+      "output_tokens": {
+        "total": 987808,
+        "reported_attempts": 2244
+      },
+      "reasoning_tokens": {
+        "total": 270331,
+        "reported_attempts": 2244
+      }
+    }
+  },
+  "total_transport": {
+    "observed_starts": 2244,
+    "paired_starts": 2244,
+    "http_statuses": {
+      "200": 2244
+    },
+    "observed_429": 0,
+    "retry_after_responses": 0,
+    "observed_file_retries": 0,
+    "peak_concurrency": 18,
+    "average_concurrency": null
+  },
+  "version": 1,
+  "trace_supplied": true,
+  "commit": "4c4298eac258ce48cfe27df18f3a04697f0255e8 with local scheduler and credential changes",
+  "installer_sha256": "96d29da34d82f661cdae48dc4ed597cb4d0bc87573d643dad61b92b3919106c5",
+  "provider_usd": null,
+  "corpus_manifest_sha256": "512c18dee35b82a8080f266e47693f6980336909441cb087d701a490b4b0a81a",
+  "proposal_sample_analysis": {
+    "runs": [
+      {
+        "id": "19db84f0-18b0-419c-8d57-e439400cebeb",
+        "state": "completed",
+        "elapsed_ms": 43153,
+        "stop_reason": "finished"
+      }
+    ],
+    "outcomes": {
+      "provider": 36
+    },
+    "skipped_reasons": {},
+    "fresh": 36,
+    "cache_hits": 0,
+    "cache_only_files": 0,
+    "elapsed_ms": 43153,
+    "files_per_second": 0.8342409565962969,
+    "estimated_usd_per_fresh_file": 0.0004694057777777777,
+    "estimated_usd_per_1000_fresh_files": 0.4694057777777777,
+    "accounting": {
+      "possible_sends": 36,
+      "attempts_with_usage": 36,
+      "outstanding_attempts": 0,
+      "estimated_nanodollars": 16898608,
+      "outstanding_nanodollars": 0,
+      "tokens": {
+        "input_tokens": {
+          "total": 168569,
+          "reported_attempts": 36
+        },
+        "cached_input_tokens": {
+          "total": 86352,
+          "reported_attempts": 36
+        },
+        "output_tokens": {
+          "total": 16663,
+          "reported_attempts": 36
+        },
+        "reasoning_tokens": {
+          "total": 4547,
+          "reported_attempts": 36
+        }
+      }
+    },
+    "transport": {
+      "observed_starts": 36,
+      "paired_starts": 36,
+      "http_statuses": {
+        "200": 36
+      },
+      "observed_429": 0,
+      "retry_after_responses": 0,
+      "observed_file_retries": 0,
+      "peak_concurrency": 14,
+      "average_concurrency": 2.416680184459945
+    }
+  },
+  "approved_ceiling_usd": 8,
+  "analysis_limit_usd": 6
+}

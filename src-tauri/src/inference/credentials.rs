@@ -38,6 +38,12 @@ fn resolve_with(
     #[cfg(all(dev, debug_assertions))] development: impl FnOnce() -> Result<Option<String>, Failure>,
     secure_store: impl FnOnce() -> Result<Option<String>, Failure>,
 ) -> Result<Resolved, Failure> {
+    if let Some(key) = secure_store()?.filter(|key| valid_key(key)) {
+        return Ok(Resolved {
+            source: Source::SecureStore,
+            key: Some(key),
+        });
+    }
     #[cfg(all(dev, debug_assertions))]
     if let Some(key) = development()? {
         return Ok(Resolved {
@@ -45,14 +51,9 @@ fn resolve_with(
             key: Some(key),
         });
     }
-    let key = secure_store()?.filter(|key| valid_key(key));
     Ok(Resolved {
-        source: if key.is_some() {
-            Source::SecureStore
-        } else {
-            Source::Missing
-        },
-        key,
+        source: Source::Missing,
+        key: None,
     })
 }
 
@@ -173,14 +174,22 @@ mod tests {
 
     #[cfg(all(dev, debug_assertions))]
     #[test]
-    fn resolves_process_then_file_then_vault_and_skips_empty_values() {
+    fn resolves_vault_then_process_then_file_and_skips_empty_values() {
+        let replacement = resolve_with(
+            || panic!("a saved replacement should take precedence"),
+            || Ok(Some("fixture-storage-secret".into())),
+        )
+        .unwrap();
+        assert_eq!(replacement.source(), Source::SecureStore);
+        assert!(replacement.into_key().as_deref() == Some("fixture-storage-secret"));
+
         let process = resolve_with(
             || {
                 resolve_environment(Ok("fixture-process-secret".into()), || {
                     panic!("read dotenv")
                 })
             },
-            || panic!("read vault"),
+            || Ok(None),
         )
         .unwrap();
         assert_eq!(
@@ -196,7 +205,7 @@ mod tests {
         ] {
             let dotenv = resolve_with(
                 || resolve_environment(unavailable, || Ok(Some("fixture-file-secret".into()))),
-                || panic!("read vault"),
+                || Ok(None),
             )
             .unwrap();
             assert_eq!(dotenv.source(), Source::Environment);

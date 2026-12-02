@@ -328,10 +328,16 @@ async fn send_inner(
         }
         bytes.extend_from_slice(&chunk);
     }
-    let body = String::from_utf8(bytes).map_err(|_| Failure::new("invalidResponse"))?;
-    if body.contains(key) {
-        return Err(Failure::new("invalidResponse"));
-    }
+    let body = String::from_utf8(bytes)
+        .ok()
+        .filter(|body| !body.contains(key))
+        .ok_or_else(|| {
+            if status == StatusCode::OK {
+                Failure::new("invalidResponse")
+            } else {
+                http_failure(status.as_u16(), cooldown)
+            }
+        })?;
     Ok(Reply {
         http_status: status.as_u16(),
         body,

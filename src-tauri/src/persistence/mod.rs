@@ -657,7 +657,7 @@ pub(crate) mod tests {
                 Ok(())
             }).await.unwrap();
             let Reservation::Reserved(attempt) = store
-                .reserve_organization(parent, Stage::Assign, 0, 60, [0; 32])
+                .reserve_organization(parent, Stage::Assign, 0, 60, [0; 32], false)
                 .await
                 .unwrap()
             else {
@@ -665,7 +665,7 @@ pub(crate) mod tests {
             };
             assert!(matches!(
                 store
-                    .reserve_organization(parent, Stage::Assign, 1, 60, [0; 32])
+                    .reserve_organization(parent, Stage::Assign, 1, 60, [0; 32], false)
                     .await
                     .unwrap(),
                 Reservation::WaitForSettlement
@@ -677,11 +677,110 @@ pub(crate) mod tests {
                 .unwrap();
             assert!(matches!(
                 store
-                    .reserve_organization(child, Stage::Assign, 1, 60, [0; 32])
+                    .reserve_organization(child, Stage::Assign, 1, 60, [0; 32], false)
                     .await
                     .unwrap(),
                 Reservation::BudgetExceeded
             ));
+        });
+    }
+
+    #[test]
+    fn direct_correction_requires_known_usage_and_remaining_budget() {
+        tauri::async_runtime::block_on(async {
+            use crate::{
+                organization::model::Stage,
+                persistence::runs::{Reservation, Usage},
+            };
+            let directory = Directory::new();
+            let store = Store::start(&directory.0).unwrap();
+            store
+                .write(|db| {
+                    db.execute_batch(
+                        "INSERT INTO workspaces(id,root_key,label,created_at,last_opened_at)
+                    VALUES ('w',X'01','Example',1,1);
+                    INSERT INTO discovery_runs VALUES (1,'w',1,1,'complete',0,0,0);",
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            for cost in [None, Some(50), Some(30)] {
+                let run = uuid::Uuid::new_v4();
+                store
+                    .begin_organization(
+                        run,
+                        "w".into(),
+                        1,
+                        Vec::new(),
+                        serde_json::json!({"stages":{"direct":1}}),
+                        100,
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let Reservation::Reserved(first) = store
+                    .reserve_organization(run, Stage::Direct, 0, 60, [0; 32], false)
+                    .await
+                    .unwrap()
+                else {
+                    panic!("expected the original reservation")
+                };
+                let usage = || {
+                    cost.map(|cost| Usage {
+                        input: 1,
+                        output: 1,
+                        cached: None,
+                        reasoning: None,
+                        cost,
+                        upper_estimate: false,
+                    })
+                };
+                assert!(store.mark_possible_send(first).await.unwrap());
+                store
+                    .settle_organization(first, true, Some("proposalFolderEvidence"), usage(), None)
+                    .await
+                    .unwrap();
+                let correction = store
+                    .reserve_organization(run, Stage::Direct, 0, 60, [1; 32], true)
+                    .await
+                    .unwrap();
+                if cost == Some(30) {
+                    let Reservation::Reserved(second) = correction else {
+                        panic!("expected correction")
+                    };
+                    assert!(store.mark_possible_send(second).await.unwrap());
+                    store
+                        .settle_organization(
+                            second,
+                            true,
+                            Some("proposalFolderEvidence"),
+                            usage(),
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                    assert!(matches!(
+                        store
+                            .reserve_organization(run, Stage::Direct, 0, 1, [1; 32], true)
+                            .await
+                            .unwrap(),
+                        Reservation::Unavailable
+                    ));
+                } else {
+                    assert!(matches!(correction, Reservation::BudgetExceeded));
+                    if cost.is_none() {
+                        assert!(matches!(
+                            store
+                                .reserve_organization(run, Stage::Direct, 0, 1, [1; 32], true)
+                                .await
+                                .unwrap(),
+                            Reservation::Unavailable
+                        ));
+                    }
+                }
+            }
         });
     }
 

@@ -258,7 +258,11 @@ pub async fn start_organization_run(
             .organization_reusable_count(parent)
             .await
             .map_err(|_| "persistenceUnavailable")?
-            == requests
+            == if matches!(graph, Graph::Direct) {
+                1
+            } else {
+                requests
+            }
     } else {
         false
     };

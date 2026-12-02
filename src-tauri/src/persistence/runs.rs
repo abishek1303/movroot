@@ -280,7 +280,8 @@ impl Store {
             transaction.execute(
                 "INSERT INTO inference_attempts(id, run_item_id, attempt_no,
                      transport_state, accounting_state, reserve_nanos, pricing_revision, reserved_at)
-                 VALUES (?1, ?2, 1, 'reserved', 'outstanding', ?3, ?4, ?5)",
+                 VALUES (?1, ?2, (SELECT COALESCE(MAX(attempt_no),0)+1 FROM inference_attempts WHERE run_item_id=?2),
+                         'reserved', 'outstanding', ?3, ?4, ?5)",
                 params![attempt.to_string(), item, reserve, pricing_revision, now()],
             )?;
             Ok(Reservation::Reserved(attempt))
@@ -322,6 +323,33 @@ impl Store {
                 params![item.to_string(), reason])?;
             Ok(())
         }).await
+    }
+
+    pub(crate) async fn release_rate_limit(&self, attempt: Uuid) -> Result<()> {
+        self.write(move |db| {
+            let attempt = attempt.to_string();
+            // The HTTP request reached Meta, but Meta rejected inference. Keep the
+            // dispatch timestamp for request counts and release the generation hold.
+            let updated = db.execute(
+                "UPDATE inference_attempts
+                 SET transport_state='notSent', accounting_state='released',
+                     failure_code='rateLimited', settled_at=?2
+                 WHERE id=?1 AND transport_state='possibleSend'
+                   AND EXISTS (SELECT 1 FROM analysis_run_items
+                               WHERE id=run_item_id AND state='claimed')",
+                params![attempt, now()],
+            )?;
+            if updated != 1 {
+                return Err(Error::Unavailable);
+            }
+            db.execute(
+                "UPDATE analysis_run_items SET state='queued', failure_code=NULL
+                 WHERE id=(SELECT run_item_id FROM inference_attempts WHERE id=?1)",
+                [attempt],
+            )?;
+            Ok(())
+        })
+        .await
     }
 
     pub(crate) async fn settle(

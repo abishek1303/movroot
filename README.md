@@ -12,7 +12,52 @@
   <a href="https://github.com/abishek1303/movroot/releases/latest/download/SHA256SUMS">SHA-256 checksums</a>
 </p>
 
+## Install Movroot
+
+### macOS
+
+Apple Silicon with macOS 26 or later.
+
+1. Download and open the DMG, then drag Movroot into **Applications**.
+2. Open Movroot from **Applications**.
+3. If macOS says it can’t verify Movroot, click **Done** and verify your download. Then go to **System Settings → Privacy & Security** and select **Open Anyway** for Movroot if available.
+4. Confirm by clicking **Open**. [Apple’s first-launch guidance](https://support.apple.com/en-us/102445)
+
+### Windows
+
+Windows x64. The installer downloads WebView2 if needed.
+
+1. Download and run the EXE installer.
+2. If SmartScreen warns that the app is unrecognized, verify your download. Select **More info → Run anyway** if available, then finish installation.
+3. Launch Movroot. [Microsoft’s SmartScreen guidance](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation)
+
+The Mac app lacks Apple Developer ID signing and notarization, and the Windows installer is unsigned. These verification and reputation warnings alone don’t indicate detected malware. If the system reports malware or offers no override, stop. [Verify the installer checksum and build provenance](agent-notes/plans/hackathon-submission.md#release-and-installer-safety)
+
+Once Movroot opens, enter your Meta Model API key and select **Save key**. Choose a folder to start organizing, or add files to your Library to search them. Press **Esc** to use local features without a key. You can manage your key in **Settings**. [Get a key from Meta](https://dev.meta.ai/)
+
+Intel macOS and Linux are currently unsupported.
+
 Movroot is a local-first desktop app. Point it at a folder to understand supported files, find them by what they contain, and review a plan to rename or move them. Muse Ember analyzes bounded excerpts and prepared images. Its per-token pricing keeps the cost tied to the content processed, and Movroot reuses compatible results locally. [Muse Ember pricing](https://dev.meta.ai/docs/pricing-rate-limits#muse-ember-pricing)
+
+## Live Muse Ember benchmark
+
+Movroot analyzed **2,203 unique public files** in **8 minutes 14 seconds**, at **4.46 fresh analyses per second**. The corpus combines Library of Congress files with NOAA climate tables, including CSV, TSV, PNG and JPEG. The timed analysis windows include local quota pauses.
+
+| Metric                                                 |            Measured result |
+| ------------------------------------------------------ | -------------------------: |
+| Discovered corpus                                      |     2,204 files · 262.9 MB |
+| Fresh results published                                |                      2,203 |
+| Schema validation failures                             |                          1 |
+| Input tokens                                           |                 11,610,259 |
+| Output tokens                                          |                    967,695 |
+| Estimated file-analysis cost                           |                    $1.2989 |
+| Estimated analysis cost per 1,000 fresh files          |                    $0.5896 |
+| Estimated total including searches and proposal sample |                    $1.3200 |
+| Warm rescan                                            | 2,203 reused · 0 API calls |
+
+Token counts and file-analysis cost cover the 36-file pilot and the full corpus. The total adds three searches, preparation of a separate 36-file proposal sample, and its proposal request. In the original run, Search found a valid alternate Anaheim station, returned a nearby station for the coordinate question, and missed the two-file question. The proposal validator rejected the sample response. Follow-up regression tests cover the evidence fixes. Live follow-up is pending.
+
+[Benchmark report](agent-notes/acceptance/hackathon-live-benchmark/report.md) · [Machine-readable results](agent-notes/acceptance/hackathon-live-benchmark/results.json) · [Follow-up verification](agent-notes/acceptance/hackathon-live-benchmark/verification.md)
 
 ## Tested local workflows
 
@@ -22,22 +67,6 @@ Movroot is a local-first desktop app. Point it at a folder to understand support
 | Apply and undo file organization against independent manifests |   10,001 files |
 
 These offline tests measure discovery and filesystem operations. [Engineering evidence](agent-notes/acceptance/m8-release-acceptance.md)
-
-## Install and verify
-
-Both installers and their SHA-256 checksums are on the [latest GitHub Release](https://github.com/abishek1303/movroot/releases/latest). Compare the downloaded file with its checksum using `shasum -a 256` on macOS or `Get-FileHash -Algorithm SHA256` on Windows. For an attested release, verify the intended commit and packaging workflow using the [release verification procedure](agent-notes/plans/hackathon-submission.md#release-and-installer-safety).
-
-1. Download and install Movroot. On macOS, open the DMG and drag Movroot to Applications. On Windows, run the downloaded installer.
-2. Launch Movroot.
-3. Enter your Meta Muse Ember API key and select **Save key**. You can create a project key with Muse Ember access in the [Meta Model API dashboard](https://dev.meta.ai/).
-4. Start organizing or searching files. To search, add files or folders to your Library first.
-
-Apple Silicon with macOS 26 or later is the primary release target. Windows x64 is also a release target. Intel macOS and Linux are currently unsupported.
-
-- **macOS** — The app is ad-hoc signed and unnotarized. Gatekeeper may block a downloaded copy. If macOS offers **Open Anyway** under **System Settings → Privacy & Security**, use it only after confirming you downloaded Movroot from this repository. Clean-user launch and live Meta API use with the distributed installer are unverified.
-- **Windows** — The installer is unsigned. Microsoft Defender SmartScreen may warn or block it. The current-user installer downloads WebView2 if it is missing. Installation, launch, and live Meta API use with the distributed installer are unverified.
-
-Press **Esc** to close the key prompt and use local features. To add, rotate, or remove a key, open **Settings**.
 
 ## Use Movroot
 

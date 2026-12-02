@@ -435,13 +435,18 @@ async fn run(
 ) {
     let watchdog = tauri::async_runtime::spawn({
         let active = active.clone();
+        let inference = context.inference.clone();
         async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(30)).await;
+                let provider_waiting = inference.file_send_delay() >= Duration::from_secs(1);
                 let idle = {
-                    let data = active.data.lock().unwrap();
+                    let mut data = active.data.lock().unwrap();
                     if data.finished_at.is_some() {
                         return;
+                    }
+                    if provider_waiting {
+                        data.last_change = Instant::now();
                     }
                     matches!(data.phase, "running" | "draining")
                         && data.last_change.elapsed() > Duration::from_secs(15 * 60)
@@ -1007,106 +1012,110 @@ impl Workers {
         let format = prepared.format;
         let coverage =
             serde_json::to_string(&prepared.coverage).map_err(|_| "persistenceUnavailable")?;
-        self.active
-            .admit(&self.context, || ())
-            .map_err(|_| "cancelled")?;
-        if self.active.admissions_closed.load(Ordering::Acquire) {
-            return Err("cancelled");
-        }
-        let attempt = loop {
-            let settled = self.active.settled.notified();
-            tokio::pin!(settled);
-            settled.as_mut().enable();
+        const MAX_RATE_LIMIT_RETRIES: u8 = 3;
+        let provider = self.context.provider.clone();
+        let body = tauri::async_runtime::spawn_blocking(move || provider.encode(&prepared))
+            .await
+            .map_err(|_| "unavailable")?
+            .map_err(|failure| failure.code)?;
+        let mut rate_limit_retries = 0;
+        let (attempt, failure, usage, result, status, transport_started) = loop {
             self.active
                 .admit(&self.context, || ())
                 .map_err(|_| "cancelled")?;
             if self.active.admissions_closed.load(Ordering::Acquire) {
                 return Err("cancelled");
             }
-            let database = self
-                .database
-                .acquire()
-                .await
-                .map_err(|_| "persistenceUnavailable")?;
-            let reservation = self
-                .store
-                .reserve_scheduled(ledger_id, reserve, &file::PRICING.checked_on, retry)
-                .await
-                .map_err(|_| "persistenceUnavailable")?;
-            drop(database);
-            match reservation {
-                Reservation::Reserved(id) => break id,
-                Reservation::BudgetExceeded => return Err("budgetExceeded"),
-                Reservation::Unavailable => return Err("unavailable"),
-                Reservation::WaitForSettlement => {
-                    tokio::select! {
-                        _ = self.active.wait_stop(&self.active.admissions_closed) => return Err("cancelled"),
-                        _ = settled => {},
-                    }
+            let attempt = loop {
+                let settled = self.active.settled.notified();
+                tokio::pin!(settled);
+                settled.as_mut().enable();
+                self.active
+                    .admit(&self.context, || ())
+                    .map_err(|_| "cancelled")?;
+                if self.active.admissions_closed.load(Ordering::Acquire) {
+                    return Err("cancelled");
                 }
-            }
-        };
-        // Reservation can wait for earlier replies. Recheck the exact source afterward.
-        let admitted = async {
-            let provider = self.context.provider.clone();
-            let body = tauri::async_runtime::spawn_blocking(move || provider.encode(&prepared))
-                .await.map_err(|_| "unavailable")?.map_err(|failure| failure.code)?;
-            if !same_digest(source, digest).await? { return Err("resourceChanged"); }
-            loop {
-                let wait = self.active.settled.notified();
-                tokio::pin!(wait);
-                wait.as_mut().enable();
-                let decision = self.active.admit(&self.context, || {
-                    if self.active.admissions_closed.load(Ordering::Acquire) {
-                        return Err(crate::inference::Failure::new("cancelled"));
-                    }
-                    self.context.inference.claim_file_send(self.active.binding.session_id, tokens)
-                }).map_err(|_| "cancelled")?;
-                match decision {
-                    Ok(()) => {
-                        let marked = async {
-                            let _db = self.database.acquire().await.map_err(|_| "persistenceUnavailable")?;
-                            self.active.admit(&self.context, || ()).map_err(|_| "cancelled")?;
-                            if !self.store.mark_possible_send(attempt).await.map_err(|_| "persistenceUnavailable")? {
-                                return Err("persistenceUnavailable");
-                            }
-                            self.active.admit(&self.context, || ()).map_err(|_| "cancelled")?;
-                            if self.active.admissions_closed.load(Ordering::Acquire) {
-                                return Err("cancelled");
-                            }
-                            Ok(())
-                        }.await;
-                        if let Err(error) = marked {
-                            self.context.inference.finish_file_send(None, None, None, Default::default(), Duration::ZERO);
-                            return Err(error);
-                        }
-                        return Ok(body);
-                    },
-                    Err(error) if matches!(error.code, "busy" | "rateLimited") => {
-                        let delay = self.context.inference.file_send_delay();
-                        if delay > Duration::from_secs(300) {
-                            self.active.stop_admissions("rateLimited");
-                            return Err("rateLimited");
-                        }
-                        let timer = async {
-                            if delay.is_zero() { tokio::time::sleep(Duration::from_millis(20)).await; }
-                            else { tokio::time::sleep(delay).await; }
-                        };
+                let database = self
+                    .database
+                    .acquire()
+                    .await
+                    .map_err(|_| "persistenceUnavailable")?;
+                let reservation = self
+                    .store
+                    .reserve_scheduled(ledger_id, reserve, &file::PRICING.checked_on, retry)
+                    .await
+                    .map_err(|_| "persistenceUnavailable")?;
+                drop(database);
+                match reservation {
+                    Reservation::Reserved(id) => break id,
+                    Reservation::BudgetExceeded => return Err("budgetExceeded"),
+                    Reservation::Unavailable => return Err("unavailable"),
+                    Reservation::WaitForSettlement => {
                         tokio::select! {
                             _ = self.active.wait_stop(&self.active.admissions_closed) => return Err("cancelled"),
-                            _ = wait => {},
-                            _ = timer => {},
+                            _ = settled => {},
                         }
-
                     }
-                    Err(error) => return Err(error.code),
+                }
+            };
+            // Reservation can wait for earlier replies. Recheck the exact source afterward.
+            let admitted = async {
+                if !same_digest(source, digest).await? { return Err("resourceChanged"); }
+                let mut recheck = false;
+                loop {
+                    let wait = self.active.settled.notified();
+                    tokio::pin!(wait);
+                    wait.as_mut().enable();
+                    let decision = self.active.admit(&self.context, || {
+                        if self.active.admissions_closed.load(Ordering::Acquire) {
+                            return Err(crate::inference::Failure::new("cancelled"));
+                        }
+                        self.context.inference.claim_file_send(self.active.binding.session_id, tokens)
+                    }).map_err(|_| "cancelled")?;
+                    match decision {
+                        Ok(()) => {
+                            let marked = async {
+                                if recheck && !same_digest(source, digest).await? {
+                                    return Err("resourceChanged");
+                                }
+                                let _db = self.database.acquire().await.map_err(|_| "persistenceUnavailable")?;
+                                self.active.admit(&self.context, || ()).map_err(|_| "cancelled")?;
+                                if !self.store.mark_possible_send(attempt).await.map_err(|_| "persistenceUnavailable")? {
+                                    return Err("persistenceUnavailable");
+                                }
+                                self.active.admit(&self.context, || ()).map_err(|_| "cancelled")?;
+                                if self.active.admissions_closed.load(Ordering::Acquire) {
+                                    return Err("cancelled");
+                                }
+                                Ok(())
+                            }.await;
+                            if let Err(error) = marked {
+                                self.context.inference.finish_file_send(None, None, None, Default::default(), Duration::ZERO);
+                                return Err(error);
+                            }
+                            return Ok(());
+                        },
+                        Err(error) if matches!(error.code, "busy" | "rateLimited") => {
+                            let delay = self.context.inference.file_send_delay_for(tokens);
+                            recheck |= delay >= Duration::from_secs(1);
+                            let timer = async {
+                                if delay.is_zero() { tokio::time::sleep(Duration::from_millis(20)).await; }
+                                else { tokio::time::sleep(delay).await; }
+                            };
+                            tokio::select! {
+                                _ = self.active.wait_stop(&self.active.admissions_closed) => return Err("cancelled"),
+                                _ = wait => {},
+                                _ = timer => {},
+                            }
+
+                        }
+                        Err(error) => return Err(error.code),
+                    }
                 }
             }
-        }
-        .await;
-        let body = match admitted {
-            Ok(body) => body,
-            Err(code) => {
+            .await;
+            if let Err(code) = admitted {
                 let _database = self
                     .database
                     .acquire()
@@ -1120,67 +1129,82 @@ impl Workers {
                 settlement.map_err(|_| "persistenceUnavailable")?;
                 return Err(code);
             }
+            self.active.record(Change::new(id, "dispatching"));
+            let transport_started = Instant::now();
+            crate::inference::benchmark_event(
+                "analysis",
+                attempt,
+                "start",
+                json!({ "run": self.active.binding.run_id, "retry": retry || rate_limit_retries != 0 }),
+            );
+            let outcome = tokio::select! {
+                biased;
+                reply = super::provider::send_bounded(self.context.provider.as_ref(), key, body.clone(), crate::inference::transport::REQUEST_TIMEOUT) => Some(reply),
+                _ = self.active.stopped() => None,
+            };
+            let rate_limit_rejected = outcome
+                .as_ref()
+                .is_some_and(|reply| reply.rate_limit_rejected);
+            let (failure, usage, result, status, hint, quota) = match outcome {
+                Some(outcome) => (
+                    outcome.failure.map(|failure| failure.code),
+                    outcome.usage,
+                    outcome.semantic,
+                    outcome.status,
+                    outcome.cooldown,
+                    outcome.quota,
+                ),
+                None => (
+                    Some("cancelled"),
+                    None,
+                    None,
+                    None,
+                    None,
+                    Default::default(),
+                ),
+            };
+            crate::inference::benchmark_event(
+                "analysis",
+                attempt,
+                "end",
+                json!({
+                    "elapsedMs": transport_started.elapsed().as_millis(), "status": status, "retryAfterSeconds": hint
+                }),
+            );
+            if crate::inference::benchmark_enabled()
+                && usage.as_ref().is_some_and(|usage| {
+                    file::benchmark_reserve().is_none_or(|reserve| usage.cost > reserve)
+                })
+            {
+                self.active.stop_admissions("budgetExceeded");
+            }
+            self.context.inference.finish_file_send(
+                status,
+                failure,
+                hint,
+                quota,
+                transport_started.elapsed(),
+            );
+            if rate_limit_rejected {
+                let database = self
+                    .database
+                    .acquire()
+                    .await
+                    .map_err(|_| "persistenceUnavailable")?;
+                let released = self.store.release_rate_limit(attempt).await;
+                drop(database);
+                self.active.settled.notify_waiters();
+                released.map_err(|_| "persistenceUnavailable")?;
+                if rate_limit_retries == MAX_RATE_LIMIT_RETRIES {
+                    return Err("rateLimited");
+                }
+                rate_limit_retries += 1;
+                continue;
+            }
+            break (attempt, failure, usage, result, status, transport_started);
         };
-        self.active.record(Change::new(id, "dispatching"));
-        let transport_started = Instant::now();
-        crate::inference::benchmark_event(
-            "analysis",
-            attempt,
-            "start",
-            json!({ "run": self.active.binding.run_id, "retry": retry }),
-        );
-        let outcome = tokio::select! {
-            biased;
-            reply = super::provider::send_bounded(self.context.provider.as_ref(), key, body, crate::inference::transport::REQUEST_TIMEOUT) => Some(reply),
-            _ = self.active.stopped() => None,
-        };
+        drop(body);
         drop(payload);
-        let (failure, usage, result, status, hint, quota) = match outcome {
-            Some(outcome) => (
-                outcome.failure.map(|failure| failure.code),
-                outcome.usage,
-                outcome.semantic,
-                outcome.status,
-                outcome.cooldown,
-                outcome.quota,
-            ),
-            None => (
-                Some("cancelled"),
-                None,
-                None,
-                None,
-                None,
-                Default::default(),
-            ),
-        };
-        crate::inference::benchmark_event(
-            "analysis",
-            attempt,
-            "end",
-            json!({
-                "elapsedMs": transport_started.elapsed().as_millis(), "status": status, "retryAfterSeconds": hint
-            }),
-        );
-        if crate::inference::benchmark_enabled()
-            && usage.as_ref().is_some_and(|usage| {
-                file::benchmark_reserve().is_none_or(|reserve| usage.cost > reserve)
-            })
-        {
-            self.active.stop_admissions("budgetExceeded");
-        }
-        if self.context.inference.finish_file_send(
-            status,
-            failure,
-            hint,
-            quota,
-            transport_started.elapsed(),
-        ) {
-            self.active.stop_admissions(if status == Some(429) {
-                "rateLimited"
-            } else {
-                "providerUnavailable"
-            });
-        }
         let mut observed = json!({
             "provider": "Meta Model API", "model": file::CONFIG.model,
             "elapsedMs": transport_started.elapsed().as_millis(),
@@ -1273,16 +1297,16 @@ mod tests {
 
     #[cfg(any(target_os = "macos", windows))]
     #[test]
-    fn scoped_run_reaches_history_only_after_the_staged_receipt_is_accepted() {
+    fn scoped_run_retries_a_rejection_and_publishes_only_after_validation() {
         use crate::{
             device::analysis::PreparedFile,
             inference::Failure,
             persistence::{history::HistoryQuery, results::Lookup},
         };
-        use std::pin::Pin;
+        use std::{pin::Pin, sync::atomic::AtomicUsize};
 
         struct Fake {
-            sent: Arc<AtomicBool>,
+            sent: Arc<AtomicUsize>,
             semantic: Value,
         }
         impl Provider for Fake {
@@ -1298,7 +1322,19 @@ mod tests {
                 Box::pin(async move {
                     assert_eq!(key, "fixture");
                     assert!(body.contains("Scoped fixture"));
-                    assert!(!self.sent.swap(true, Ordering::AcqRel));
+                    let previous = self.sent.fetch_add(1, Ordering::AcqRel);
+                    if previous == 0 {
+                        return super::super::provider::Outcome {
+                            failure: Some(Failure::new("rateLimited")),
+                            usage: None,
+                            semantic: None,
+                            status: Some(429),
+                            rate_limit_rejected: true,
+                            cooldown: Some(1),
+                            quota: Default::default(),
+                        };
+                    }
+                    assert_eq!(previous, 1);
                     super::super::provider::Outcome {
                         failure: None,
                         usage: Some(crate::persistence::runs::Usage {
@@ -1311,6 +1347,7 @@ mod tests {
                         }),
                         semantic: Some(self.semantic.clone()),
                         status: Some(200),
+                        rate_limit_rejected: false,
                         cooldown: None,
                         quota: Default::default(),
                     }
@@ -1370,7 +1407,7 @@ mod tests {
                 "observations": [], "topic": null, "likelyPurpose": null, "tags": [], "entities": [],
                 "suggestedStem": null, "sensitivity": [], "uncertainty": []
             });
-            let sent = Arc::new(AtomicBool::new(false));
+            let sent = Arc::new(AtomicUsize::new(0));
             let context = Context {
                 device,
                 inference,
@@ -1398,7 +1435,20 @@ mod tests {
                     }
                     tokio::task::yield_now().await;
                 };
-                assert!(sent.load(Ordering::Acquire));
+                assert_eq!(sent.load(Ordering::Acquire), 2);
+                let released = store
+                    .read(|db| {
+                        Ok(db.query_row(
+                            "SELECT count(*) FROM inference_attempts
+                         WHERE attempt_no=1 AND accounting_state='released'
+                         AND failure_code='rateLimited' AND dispatched_at IS NOT NULL",
+                            [],
+                            |row| row.get::<_, i64>(0),
+                        )?)
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(released, 1);
                 assert!(active.verdict(receipt, true));
                 assert!(!active.verdict(receipt, false));
                 task.await.unwrap();
@@ -1512,7 +1562,8 @@ mod tests {
                             "observations": [], "topic": null, "likelyPurpose": null, "tags": [], "entities": [],
                             "suggestedStem": null, "sensitivity": [], "uncertainty": []
                         })),
-                        status: (!timeout).then_some(200), cooldown: None, quota: Default::default(),
+                        status: (!timeout).then_some(200), rate_limit_rejected: false,
+                        cooldown: None, quota: Default::default(),
                     }
                 })
             }

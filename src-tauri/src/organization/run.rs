@@ -336,7 +336,7 @@ impl Graph {
     }
     pub fn consent(&self, count: usize) -> (&'static str, i64, usize) {
         match self {
-            Self::Direct => ("direct", 50_000_000, 1),
+            Self::Direct => ("direct", 50_000_000, 2),
             Self::Census(_) => ("census", 250_000_000, 1 + count.div_ceil(150)),
             Self::Shards(shards) => (
                 "sharded",
@@ -383,9 +383,31 @@ impl Execution<'_> {
         members: &[Value],
         destinations: &[Value],
     ) -> Result<Value, &'static str> {
-        let (body, reserve) = stage.request(&input, members.len()).ok_or("requestLimit")?;
+        let first = self
+            .stage_attempt(stage, index, &input, members, destinations, false)
+            .await;
+        if matches!(stage, Stage::Direct) && first == Err("proposalFolderEvidence") {
+            return self
+                .stage_attempt(stage, index, &input, members, destinations, true)
+                .await;
+        }
+        first
+    }
+
+    async fn stage_attempt(
+        &self,
+        stage: Stage,
+        index: usize,
+        input: &Value,
+        members: &[Value],
+        destinations: &[Value],
+        corrective: bool,
+    ) -> Result<Value, &'static str> {
+        let (body, reserve) = stage
+            .request_attempt(input, members.len(), corrective)
+            .ok_or("requestLimit")?;
         let hash = Sha256::digest(body.as_bytes()).into();
-        if let Some(parent) = self.parent {
+        if !corrective && let Some(parent) = self.parent {
             if let Some((receipt, output)) = self
                 .store
                 .reuse_organization_step(self.run, parent, stage, index as i64, hash)
@@ -419,7 +441,7 @@ impl Execution<'_> {
             }
             let result = self
                 .store
-                .reserve_organization(self.run, stage, index as i64, reserve, hash)
+                .reserve_organization(self.run, stage, index as i64, reserve, hash, corrective)
                 .await;
             let reservation = result.map_err(|_| {
                 self.stopped.store(true, Ordering::Release);
@@ -432,7 +454,15 @@ impl Execution<'_> {
                     drop(lane);
                     tokio::select! {_=settled=>{},_=tokio::time::sleep(Duration::from_millis(125))=>{}}
                 }
-                _ => return Err("budgetExceeded"),
+                crate::persistence::runs::Reservation::Unavailable if corrective => {
+                    return Err("proposalFolderEvidence");
+                }
+                crate::persistence::runs::Reservation::Unavailable => {
+                    return Err("persistenceUnavailable");
+                }
+                crate::persistence::runs::Reservation::BudgetExceeded => {
+                    return Err("budgetExceeded");
+                }
             }
         };
         let marked = self
@@ -1058,6 +1088,7 @@ mod tests {
         RenameHere,
         MoveToRoot,
         Mixed,
+        RepairFolderEvidence { unknown_ref: bool },
     }
     struct Fake {
         invalid: bool,
@@ -1140,6 +1171,18 @@ mod tests {
                     value["choices"][2] = json!({
                         "f": refs.unwrap()[2]["ref"],"k":"review","d":null,"n":null,"r":"lowEvidence"
                     });
+                }
+                if let FixtureDecision::RepairFolderEvidence { unknown_ref } = self.decision {
+                    let instructions = request["instructions"].as_str().unwrap();
+                    assert!(instructions.contains("one to three exact reference strings"));
+                    if !instructions.contains("The previous reply had invalid folder evidence.") {
+                        value["folders"][0]["evidence"] = if unknown_ref {
+                            json!(["f999"])
+                        } else {
+                            json!([])
+                        };
+                    }
+                    assert!(!body.contains("f999"));
                 }
                 if self.invalid {
                     let refs = refs
@@ -1225,6 +1268,17 @@ mod tests {
     #[test]
     fn four_file_direct_proposal_accepts_response_local_folder_aliases() {
         check_publication(4, false, FixtureDecision::Place);
+    }
+
+    #[test]
+    fn direct_proposal_repairs_missing_or_unknown_folder_evidence() {
+        for unknown_ref in [false, true] {
+            check_publication(
+                4,
+                false,
+                FixtureDecision::RepairFolderEvidence { unknown_ref },
+            );
+        }
     }
 
     #[test]
@@ -1390,7 +1444,7 @@ mod tests {
             assert_eq!(
                 (strategy, requests),
                 match count {
-                    1 | 4 => ("direct", 1),
+                    1 | 4 => ("direct", 2),
                     320 => ("census", 4),
                     _ => ("sharded", count.div_ceil(400) + 1 + count.div_ceil(150)),
                 }
@@ -1454,7 +1508,8 @@ mod tests {
                 return;
             }
             tokio::time::timeout(Duration::from_secs(25), async move {
-                for _ in 0..requests {
+                let verdicts = if strategy == "direct" { 1 } else { requests };
+                for _ in 0..verdicts {
                     let candidate = loop {
                         if let Some(candidate) = scope.gate.candidate() {
                             break candidate;
@@ -1478,6 +1533,20 @@ mod tests {
                     assert!(!scope.gate.verdict(candidate.receipt, true));
                 }
                 let mut plan = task.await.unwrap().unwrap();
+                if matches!(decision, FixtureDecision::RepairFolderEvidence { .. }) {
+                    let attempts = store.read(move |db| {
+                        let mut stmt = db.prepare(
+                            "SELECT a.attempt_no, a.failure_code FROM inference_attempts a
+                             JOIN organization_steps s ON s.id=a.organization_step_id
+                             WHERE s.run_id=?1 AND a.accounting_state='reconciled'
+                             ORDER BY a.attempt_no",
+                        )?;
+                        Ok(stmt.query_map([id.to_string()], |row| {
+                            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+                        })?.collect::<rusqlite::Result<Vec<_>>>()?)
+                    }).await.unwrap();
+                    assert_eq!(attempts, [(1, Some("proposalFolderEvidence".into())), (2, None)]);
+                }
                 let mut saved = store
                     .read_organization(workspace.clone(), Some(plan))
                     .await
@@ -1640,11 +1709,11 @@ mod tests {
                     return;
                 }
                 let stages = store.read(move |db| {
-                    Ok(db.query_row("SELECT count(*) FROM organization_steps s JOIN inference_attempts a ON a.organization_step_id=s.id WHERE s.run_id=?1 AND s.state='validated' AND a.accounting_state='reconciled'
+                    Ok(db.query_row("SELECT count(*) FROM organization_steps s JOIN inference_attempts a ON a.organization_step_id=s.id WHERE s.run_id=?1 AND s.state='validated' AND a.accounting_state='reconciled' AND a.failure_code IS NULL
                         AND (s.kind NOT IN ('direct','taxonomy') OR json_extract(s.output_json,'$.folders[0].id')='g1')",
                         [id.to_string()], |r| r.get::<_, i64>(0))?)
                 }).await.unwrap();
-                assert_eq!(stages, requests as i64);
+                assert_eq!(stages, verdicts as i64);
                 if count == 320 {
                     // Model an interrupted final publication after all the checkpoints settled.
                     store.write(move |db| {

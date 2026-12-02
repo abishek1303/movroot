@@ -39,6 +39,7 @@
       let calls = 0;
       let analysisDelay = 120;
       let credentialsConfigured = location.hash.includes("visual");
+      let usingDevelopmentKey = false;
       let onboardingSaveBusy = !credentialsConfigured;
       const results = fileNames.map((name, index) => ({
         id: ids[index],
@@ -195,7 +196,11 @@
             case "muse_ember_key_status":
               return {
                 sessionId: session,
-                source: credentialsConfigured ? "secureStore" : "missing",
+                source: usingDevelopmentKey
+                  ? "environment"
+                  : credentialsConfigured
+                    ? "secureStore"
+                    : "missing",
                 remainingDispatches: 20,
               };
             case "validate_muse_ember_key":
@@ -219,6 +224,7 @@
                 throw { code: "busy" };
               }
               credentialsConfigured = true;
+              usingDevelopmentKey = false;
               return null;
             case "ask_movroot":
               calls++;
@@ -638,6 +644,7 @@
               ),
             "show supporting file in folder",
           );
+          usingDevelopmentKey = true;
           $('[aria-label="Settings"]').click();
           await wait(
             () => visible($("#settings-panel")),
@@ -658,6 +665,10 @@
             "Settings groups are missing or out of order",
           );
           assert($("#masked-meta-key").value === "", "Stored key was exposed");
+          assert(
+            !$('[aria-label="Remove key"]'),
+            "Development key could be removed from the vault",
+          );
           $('[aria-label="Validate key"]').click();
           await wait(
             () => $(".key-health-label").textContent.trim() === "Connected",
@@ -681,6 +692,23 @@
           );
           $('[aria-label="Cancel editing"]').click();
           await wait(() => $('[aria-label="Edit key"]'), "cancel key editor");
+          $('[aria-label="Edit key"]').click();
+          await wait(() => $("#replacement-meta-key"), "edit development key");
+          $("#replacement-meta-key").value = "LLM_123_fixture";
+          $('[aria-label="Show key"]').click();
+          await wait(
+            () => $("#replacement-meta-key").type === "text",
+            "show replacement value",
+          );
+          assert(
+            $("#replacement-meta-key").value === "LLM_123_fixture",
+            "Reveal changed the replacement key",
+          );
+          $('[aria-label="Save key"]').click();
+          await wait(
+            () => $('[aria-label="Remove key"]'),
+            "vault replacement took precedence",
+          );
           const motion = $('[role="switch"]');
           const originalMotion = motion.checked;
           motion.click();

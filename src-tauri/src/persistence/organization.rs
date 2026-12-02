@@ -68,6 +68,7 @@ impl Store {
         ordinal: i64,
         reserve: i64,
         hash: [u8; 32],
+        corrective: bool,
     ) -> Result<super::runs::Reservation> {
         let kind = stage.key();
         let pricing = crate::inference::file::PRICING.checked_on.clone();
@@ -109,12 +110,32 @@ impl Store {
                     super::runs::Reservation::BudgetExceeded
                 });
             }
-            let step=Uuid::new_v4().to_string();
+            let (step, attempt_no) = if corrective {
+                // Keep the original input digest for reuse of the validated logical step.
+                let step = db.query_row(
+                    "UPDATE organization_steps SET state='claimed',failure_code=NULL
+                     WHERE run_id=?1 AND kind=?2 AND kind='direct' AND ordinal=?3
+                       AND state='failed' AND failure_code='proposalFolderEvidence'
+                       AND EXISTS (SELECT 1 FROM inference_attempts a
+                           WHERE a.organization_step_id=organization_steps.id AND a.attempt_no=1
+                             AND a.transport_state='failed' AND a.accounting_state='reconciled'
+                             AND a.failure_code='proposalFolderEvidence')
+                       AND NOT EXISTS (SELECT 1 FROM inference_attempts a
+                           WHERE a.organization_step_id=organization_steps.id AND a.attempt_no>1)
+                     RETURNING id",
+                    params![run,kind,ordinal], |row| row.get::<_, String>(0),
+                ).optional()?;
+                let Some(step) = step else { return Ok(super::runs::Reservation::Unavailable); };
+                (step, 2)
+            } else {
+                let step = Uuid::new_v4().to_string();
+                db.execute("INSERT INTO organization_steps(id,run_id,kind,ordinal,state,input_digest) VALUES (?1,?2,?3,?4,'claimed',?5)",
+                    params![step,run,kind,ordinal,hash.as_slice()])?;
+                (step, 1)
+            };
             let attempt=Uuid::new_v4();
-            db.execute("INSERT INTO organization_steps(id,run_id,kind,ordinal,state,input_digest) VALUES (?1,?2,?3,?4,'claimed',?5)",
-                params![step,run,kind,ordinal,hash.as_slice()])?;
             db.execute("INSERT INTO inference_attempts(id,organization_step_id,attempt_no,transport_state,accounting_state,reserve_nanos,reserved_at,pricing_revision)
-                VALUES (?1,?2,1,'reserved','outstanding',?3,?4,?5)", params![attempt.to_string(),step,reserve,now(),pricing])?;
+                VALUES (?1,?2,?3,'reserved','outstanding',?4,?5,?6)", params![attempt.to_string(),step,attempt_no,reserve,now(),pricing])?;
             Ok(super::runs::Reservation::Reserved(attempt))
         }).await
     }

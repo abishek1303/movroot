@@ -9,6 +9,7 @@ pub(super) struct Outcome {
     pub usage: Option<Usage>,
     pub semantic: Option<Value>,
     pub status: Option<u16>,
+    pub rate_limit_rejected: bool,
     pub cooldown: Option<u32>,
     pub quota: crate::inference::governor::Quota,
 }
@@ -56,6 +57,11 @@ fn classify(reply: Result<transport::Reply, Failure>) -> Outcome {
             let status = reply.http_status;
             let parsed = serde_json::from_str::<Value>(&reply.body).ok();
             let usage = parsed.as_ref().and_then(file::decode_usage);
+            let rate_limit_rejected = status == 429
+                && parsed.as_ref().is_some_and(|body| {
+                    body.get("error").is_some_and(Value::is_object)
+                        && body.get("usage").is_none_or(Value::is_null)
+                });
             let (semantic, failure) = if status != 200 {
                 (None, Some(transport::http_failure(status, reply.cooldown)))
             } else {
@@ -73,12 +79,14 @@ fn classify(reply: Result<transport::Reply, Failure>) -> Outcome {
                 usage,
                 semantic,
                 status: Some(status),
+                rate_limit_rejected,
                 cooldown: reply.cooldown,
                 quota: reply.quota,
             }
         }
         Err(failure) => Outcome {
             status: failure.http_status,
+            rate_limit_rejected: false,
             cooldown: failure.retry_after_seconds,
             quota: Default::default(),
             failure: Some(failure),
@@ -91,6 +99,28 @@ fn classify(reply: Result<transport::Reply, Failure>) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_complete_rate_limit_rejection_without_usage_can_retry() {
+        let classify_429 = |body: &str| {
+            classify(Ok(transport::Reply {
+                http_status: 429,
+                body: body.into(),
+                cooldown: Some(1),
+                quota: Default::default(),
+            }))
+        };
+        assert!(classify_429(r#"{"error":{"code":"rate_limit_exceeded"}}"#).rate_limit_rejected);
+        assert!(!classify_429(r#"{"error":{"code":"rate_limit_exceeded"}"#).rate_limit_rejected);
+        assert!(
+            !classify_429(r#"{"error":{"code":"rate_limit_exceeded"},"usage":{}}"#)
+                .rate_limit_rejected
+        );
+        let unreadable = classify(Err(transport::http_failure(429, Some(7))));
+        assert!(!unreadable.rate_limit_rejected);
+        assert_eq!(unreadable.status, Some(429));
+        assert_eq!(unreadable.cooldown, Some(7));
+    }
 
     #[test]
     fn a_hung_transport_releases_its_waiter_as_a_timeout() {

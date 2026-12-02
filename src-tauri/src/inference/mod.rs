@@ -92,10 +92,14 @@ impl State {
     }
 
     pub(crate) fn file_send_delay(&self) -> Duration {
+        self.file_send_delay_for(0)
+    }
+
+    pub(crate) fn file_send_delay_for(&self, tokens: usize) -> Duration {
         let state = self.0.lock().unwrap();
         let now = Instant::now();
         let pace = pacing_delay(state.last_start, now).unwrap_or_default();
-        pace.max(state.recovery.delay(now)).max(
+        pace.max(state.recovery.delay_for(now, tokens)).max(
             state
                 .cooldown
                 .and_then(|until| until.checked_duration_since(now))
@@ -107,6 +111,9 @@ impl State {
         let mut state = self.0.lock().unwrap();
         if state.id != Some(id) || state.file_run == 0 {
             return Err(Failure::new("staleSession"));
+        }
+        if tokens > state.recovery.token_limit() {
+            return Err(Failure::new("requestLimit"));
         }
         if state
             .cooldown

@@ -42,7 +42,21 @@ impl Stage {
     }
 
     pub fn request(self, input: &Value, count: usize) -> Option<(String, i64)> {
+        self.request_attempt(input, count, false)
+    }
+
+    pub fn request_attempt(
+        self,
+        input: &Value,
+        count: usize,
+        corrective: bool,
+    ) -> Option<(String, i64)> {
         let spec = &CONFIG.stages[self.key()];
+        let correction = if corrective {
+            " The previous reply had invalid folder evidence. Rebuild the proposal using one to three exact files[].ref values in each new folder's evidence. Omit any new folder that cannot be grounded using those references."
+        } else {
+            ""
+        };
         let stems = count.min(24);
         let available = input["folderSlots"].as_u64().unwrap_or(128).min(128) as usize;
         let folder_limit = count.min(32).min(available);
@@ -62,7 +76,7 @@ impl Stage {
             return None;
         }
         let body = json!({
-            "model": CONFIG.model, "instructions": format!("{} Return at most {stems} non-null stems and at most {} new folders.", spec.instructions, if matches!(self, Self::Direct) { folder_limit } else { available }),
+            "model": CONFIG.model, "instructions": format!("{} Return at most {stems} non-null stems and at most {} new folders.{correction}", spec.instructions, if matches!(self, Self::Direct) { folder_limit } else { available }),
             "input": [{"type":"message","role":"user","content":[{"type":"input_text","text":input.to_string()}]}],
             "reasoning":{"effort":spec.effort},"max_output_tokens":tokens,
             "text":{"format":{"type":"json_schema","name":spec.name,"strict":true,"schema":spec.schema}},

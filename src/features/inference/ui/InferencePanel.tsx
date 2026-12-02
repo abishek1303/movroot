@@ -154,7 +154,12 @@ export function InferencePanel({
   }
 
   async function update(action: "save" | "remove") {
-    if (busy || !status || status.source === "environment") return;
+    if (
+      busy ||
+      !status ||
+      (action === "remove" && status.source !== "secureStore")
+    )
+      return;
     const key = keyField.current?.value.trim() ?? "";
     if (action === "save" && !key) {
       setMessage("Enter an API key.");
@@ -254,7 +259,7 @@ export function InferencePanel({
             : status
               ? "No API key configured"
               : "Key status unavailable";
-  const canEdit = status && status.source !== "environment";
+  const canEdit = Boolean(status);
 
   return (
     <section
@@ -284,6 +289,8 @@ export function InferencePanel({
                 type={showDraft ? "text" : "password"}
                 ref={keyField}
                 autoComplete="new-password"
+                autoCapitalize="none"
+                autoCorrect="off"
                 spellCheck={false}
                 required
                 maxLength={1024}
@@ -295,6 +302,8 @@ export function InferencePanel({
                 type="button"
                 aria-label={showDraft ? "Hide key" : "Show key"}
                 title={showDraft ? "Hide key" : "Show key"}
+                aria-controls="replacement-meta-key"
+                disabled={Boolean(busy)}
                 onClick={() => setShowDraft(!showDraft)}
               >
                 <Icon name={showDraft ? "hide" : "show"} />
@@ -453,9 +462,7 @@ export function InferencePanel({
         </div>
       )}
       {diagnostics && status?.source === "environment" && (
-        <small className="key-source">
-          Managed by the development environment
-        </small>
+        <small className="key-source">Using a development API key</small>
       )}
       {message && (
         <p className="key-message" role="status">
