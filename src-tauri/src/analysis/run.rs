@@ -1434,6 +1434,7 @@ mod tests {
             calls: AtomicUsize,
             slow: AtomicBool,
             release_slow: Notify,
+            overlap: Notify,
             payload_peak: AtomicUsize,
         }
         impl Provider for Fake {
@@ -1450,6 +1451,9 @@ mod tests {
                     self.calls.fetch_add(1, Ordering::Relaxed);
                     let live = self.live.fetch_add(1, Ordering::Relaxed) + 1;
                     self.peak.fetch_max(live, Ordering::Relaxed);
+                    if live == 8 {
+                        self.overlap.notify_waiters();
+                    }
                     self.payload_peak.fetch_max(
                         128 - crate::device::resources::PAYLOAD.available_permits(),
                         Ordering::Relaxed,
@@ -1465,10 +1469,15 @@ mod tests {
                     if slow {
                         self.release_slow.notified().await;
                     } else {
-                        while self.peak.load(Ordering::Acquire) < 8 {
-                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        loop {
+                            let overlap = self.overlap.notified();
+                            tokio::pin!(overlap);
+                            overlap.as_mut().enable();
+                            if self.peak.load(Ordering::Relaxed) >= 8 {
+                                break;
+                            }
+                            overlap.await;
                         }
-                        tokio::time::sleep(Duration::from_millis(600)).await;
                     }
                     if slow {
                         self.slow.store(false, Ordering::Release);
@@ -1565,6 +1574,7 @@ mod tests {
                 calls: 0.into(),
                 slow: false.into(),
                 release_slow: Notify::new(),
+                overlap: Notify::new(),
                 payload_peak: 0.into(),
             });
             let context = Context {

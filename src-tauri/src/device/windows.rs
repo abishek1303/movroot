@@ -77,15 +77,7 @@ fn open_component_with_share(
     report_missing: bool,
     share: u32,
 ) -> Result<OwnedHandle, DeviceError> {
-    open_component_with_disposition(
-        parent,
-        name,
-        access,
-        report_missing,
-        share,
-        nt::FILE_OPEN,
-        0,
-    )
+    open_component_with_disposition(parent, name, access, report_missing, share, nt::FILE_OPEN)
 }
 
 fn open_component_with_disposition(
@@ -95,7 +87,6 @@ fn open_component_with_disposition(
     report_missing: bool,
     share: u32,
     disposition: u32,
-    options: u32,
 ) -> Result<OwnedHandle, DeviceError> {
     let mut name: Vec<u16> = name.encode_wide().collect();
     if name.is_empty()
@@ -121,8 +112,15 @@ fn open_component_with_disposition(
     };
     let mut status_block = IO_STATUS_BLOCK::default();
     let mut child = null_mut();
-    // The name and parent remain alive throughout the synchronous call. FILE_OPEN
-    // never creates a file. A successful call transfers one handle to OwnedHandle.
+    // Directory creation is exclusive. Opening an existing entry keeps the
+    // no-reparse and no-recall flags, which cannot be combined with FILE_DIRECTORY_FILE.
+    let options = if disposition == nt::FILE_CREATE {
+        nt::FILE_DIRECTORY_FILE
+    } else {
+        nt::FILE_OPEN_REPARSE_POINT | nt::FILE_OPEN_NO_RECALL
+    };
+    // The name and parent remain alive throughout the synchronous call.
+    // A successful call transfers one handle to OwnedHandle.
     let status = unsafe {
         nt::NtCreateFile(
             &mut child,
@@ -133,10 +131,7 @@ fn open_component_with_disposition(
             0,
             share,
             disposition,
-            options
-                | nt::FILE_OPEN_REPARSE_POINT
-                | nt::FILE_OPEN_NO_RECALL
-                | nt::FILE_SYNCHRONOUS_IO_NONALERT,
+            options | nt::FILE_SYNCHRONOUS_IO_NONALERT,
             null(),
             0,
         )
@@ -455,6 +450,7 @@ mod tests {
                     .unwrap_or_else(|error| panic!("could not pin {name}: {error:?}")),
             );
         }
+        drop(children);
         let (listing, resources) = super::super::discovery::scan(
             &root,
             &std::sync::atomic::AtomicBool::new(false),
@@ -473,6 +469,18 @@ mod tests {
             ["Existing", "Client notes", "Alpha", "Notes"]
         );
         assert_eq!(root.open_file(&resources[0]).unwrap().1, 9);
+        let created = root.mutation_mkdir("Created").unwrap();
+        assert_eq!(
+            created.persistent_key().unwrap(),
+            root.discovery_child("Created")
+                .unwrap()
+                .persistent_key()
+                .unwrap()
+        );
+        assert!(matches!(
+            root.mutation_mkdir("Created"),
+            Err(DeviceError::TargetOccupied)
+        ));
     }
 
     fn file_id(handle: &OwnedHandle) -> [u8; 16] {
@@ -852,7 +860,6 @@ impl Root {
             true,
             fs::FILE_SHARE_READ | fs::FILE_SHARE_WRITE,
             disposition,
-            nt::FILE_DIRECTORY_FILE,
         )?;
         let root: fs::FILE_ID_INFO = query(self._handle.as_raw_handle(), fs::FileIdInfo)?;
         let actual: fs::FILE_ID_INFO = query(handle.as_raw_handle(), fs::FileIdInfo)?;
