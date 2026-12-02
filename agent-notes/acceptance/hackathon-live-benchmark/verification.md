@@ -38,3 +38,12 @@ The second proposal used a local macOS DMG built from clean commit `ce5e9f8f11c0
 The 36-file proposal published a complete plan and opened in Review changes on the first response. It proposed five folders, 25 moves and zero renames. The folders were Air Pressure and Wind, Historical Station Records, Ocean Stations and Tides, Precipitation and Snow, and Temperature Maps and Soundings. The recorded run took 7.060 seconds after admission, including 6.688 seconds for the provider response. A macOS Keychain wait preceded admission. The plan was reviewed and no filesystem changes were applied.
 
 The follow-up made five paid calls across both clean builds and reused the published sample analyses with zero file-analysis calls. It recorded 49,721 input tokens, zero cached input tokens, and 6,109 output tokens including 3,473 reasoning tokens. It added an estimated $0.0080266 against the approved $0.18 increment, for $1.328043932 in cumulative local benchmark estimates and $0 outstanding exposure. Provider-attributed invoice totals were unavailable. [Follow-up JSON](followup.json)
+
+## Published release
+
+The packaging workflow verified both GitHub attestations against `ce5e9f8f11c0dcc7be79893ac3b14252e36945f5` and the expected workflow. Independent downloads matched the published checksums. [GitHub Release](https://github.com/abishek1303/movroot/releases/tag/movroot-ce5e9f8f11c0dcc7be79893ac3b14252e36945f5)
+
+| Published installer | SHA-256                                                            |
+| ------------------- | ------------------------------------------------------------------ |
+| macOS ARM64 DMG     | `77e1512e6d32af258a60d84c64a3bd6194e90e034c6efd0f6b8aaed7a7419462` |
+| Windows x64 EXE     | `673d2962fa91ce8cbed0f144b5033bc6e2ed38023c385df5a10a31b25a696b7e` |
