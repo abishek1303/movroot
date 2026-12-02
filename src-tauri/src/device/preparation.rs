@@ -39,6 +39,11 @@ pub enum Coverage {
         bom_removed: bool,
         line_endings_normalized: bool,
     },
+    Sample {
+        source_bytes: usize,
+        transmitted_bytes: usize,
+        strategy: SampleKind,
+    },
     Image {
         original: [u32; 2],
         transmitted: [u32; 2],
@@ -47,6 +52,35 @@ pub enum Coverage {
         source_bytes: usize,
         transmitted_bytes: usize,
     },
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SampleKind {
+    OfficeText,
+    PdfText,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Metadata {
+    pub kind: &'static str,
+    pub source_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entries: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub examined_entries: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archive_types: Option<std::collections::BTreeMap<String, usize>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channels: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_rate_hz: Option<u32>,
+}
+
+pub enum AnalysisInput {
+    Prepared(Prepared, [u8; 32]),
+    Metadata(Metadata),
 }
 
 pub struct Prepared {
@@ -70,10 +104,10 @@ pub fn prepare(
     cancel: &AtomicBool,
     start: Instant,
 ) -> Result<Prepared, DeviceError> {
-    read::check(cancel, start)?;
+    read::check_analysis(cancel, start)?;
     if bytes.starts_with(b"%PDF-") {
         admit_pdf(&bytes)?;
-        read::check(cancel, start)?;
+        read::check_analysis(cancel, start)?;
         return Ok(original(bytes, "pdf", None));
     }
     match image::guess_format(&bytes) {
@@ -99,7 +133,7 @@ pub fn prepare(
                 let (width, height) = decoder.dimensions();
                 [width, height]
             };
-            read::check(cancel, start)?;
+            read::check_analysis(cancel, start)?;
             return Ok(original(
                 bytes,
                 if format == ImageFormat::Png {
@@ -113,21 +147,36 @@ pub fn prepare(
         Ok(_) => return Err(DeviceError::UnsupportedResource),
         Err(_) => {}
     }
-    if bytes.starts_with(b"#!")
-        || bytes.starts_with(b"PK\x03\x04")
-        || bytes.starts_with(b"\x7fELF")
-        || bytes.starts_with(b"MZ")
+    if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"\x7fELF") || bytes.starts_with(b"MZ")
     {
         return Err(DeviceError::UnsupportedResource);
     }
+    let source_bytes = bytes.len();
+    prepare_text(&bytes, source_bytes, suffix, cancel, start)
+}
+
+pub(super) fn prepare_text(
+    bytes: &[u8],
+    source_bytes: usize,
+    suffix: &str,
+    cancel: &AtomicBool,
+    start: Instant,
+) -> Result<Prepared, DeviceError> {
     let format = match suffix {
         "txt" => "text",
         "md" | "markdown" => "markdown",
-        "json" => "json",
-        "csv" => "csv",
+        "json" | "jsonl" | "ndjson" => "json",
+        "csv" | "tsv" => "csv",
         _ => "text",
     };
-    let source = std::str::from_utf8(&bytes).map_err(|_| DeviceError::DecodeFailed)?;
+    let source = match std::str::from_utf8(bytes) {
+        Ok(value) => value,
+        Err(error) if bytes.len() < source_bytes && error.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..error.valid_up_to()])
+                .map_err(|_| DeviceError::DecodeFailed)?
+        }
+        Err(_) => return Err(DeviceError::DecodeFailed),
+    };
     let text = source.strip_prefix('\u{feff}').unwrap_or(source);
     if text.trim().is_empty()
         || text
@@ -163,11 +212,11 @@ pub fn prepare(
         normalized.truncate(length);
         covered = source_end;
     }
-    read::check(cancel, start)?;
+    read::check_analysis(cancel, start)?;
     Ok(Prepared {
         format,
         coverage: Coverage::Text {
-            source_bytes: bytes.len(),
+            source_bytes,
             covered_bytes: covered,
             transmitted_bytes: normalized.len(),
             bom_removed: source.len() != text.len(),
@@ -175,6 +224,67 @@ pub fn prepare(
         },
         content: Content::Text(normalized),
     })
+}
+
+pub(super) fn sample(text: String, source_bytes: usize, strategy: SampleKind) -> Prepared {
+    Prepared {
+        format: "text",
+        coverage: Coverage::Sample {
+            source_bytes,
+            transmitted_bytes: text.len(),
+            strategy,
+        },
+        content: Content::Text(text),
+    }
+}
+
+pub(super) fn pdf_excerpt(
+    bytes: &[u8],
+    cancel: &AtomicBool,
+    started: Instant,
+) -> Result<Option<String>, DeviceError> {
+    // Only admit known unencrypted classic PDFs. This fallback reads simple
+    // plaintext text operators; compressed, encoded and graphical pages stay local.
+    admit_pdf_bounds(bytes, 4 * 1024 * 1024, 2_048)?;
+    let mut remaining = bytes;
+    let mut excerpt = Vec::new();
+    for _ in 0..32 {
+        read::check_analysis(cancel, started)?;
+        let Some(start) = remaining.windows(7).position(|part| part == b"stream\n") else {
+            break;
+        };
+        let stream = &remaining[start + 7..];
+        let Some(end) = stream.windows(9).position(|part| part == b"endstream") else {
+            break;
+        };
+        let dictionary = &remaining[start.saturating_sub(512)..start];
+        remaining = &stream[end + 9..];
+        if dictionary.windows(7).any(|part| part == b"/Filter")
+            || !stream[..end].windows(2).any(|part| part == b"BT")
+        {
+            continue;
+        }
+        for fragment in stream[..end].split(|byte| *byte == b'(').skip(1).take(128) {
+            let Some(close) = fragment.iter().position(|byte| *byte == b')') else {
+                continue;
+            };
+            let value = &fragment[..close];
+            if value.is_empty()
+                || value.len() > 1024
+                || value.contains(&b'\\')
+                || !value.iter().all(|byte| matches!(byte, b' '..=b'~'))
+                || !fragment[close + 1..].trim_ascii_start().starts_with(b"Tj")
+            {
+                continue;
+            }
+            if excerpt.len() + value.len() + 1 > TEXT_LIMIT {
+                break;
+            }
+            excerpt.extend_from_slice(value);
+            excerpt.push(b'\n');
+        }
+    }
+    Ok((!excerpt.is_empty()).then(|| String::from_utf8(excerpt).expect("ASCII sample")))
 }
 
 fn original(bytes: Vec<u8>, format: &'static str, dimensions: Option<[u32; 2]>) -> Prepared {
@@ -191,7 +301,11 @@ fn original(bytes: Vec<u8>, format: &'static str, dimensions: Option<[u32; 2]>) 
 // Admit a narrow class of small, single-revision PDFs. The checks describe the
 // envelope, not the page tree or validity of the objects inside it.
 fn admit_pdf(bytes: &[u8]) -> Result<(), DeviceError> {
-    if bytes.len() > PDF_LIMIT {
+    admit_pdf_bounds(bytes, PDF_LIMIT, PDF_XREF_ENTRIES)
+}
+
+fn admit_pdf_bounds(bytes: &[u8], limit: usize, xref_limit: usize) -> Result<(), DeviceError> {
+    if bytes.len() > limit {
         return Err(DeviceError::LimitExceeded);
     }
     let Some(version) = bytes.get(5..8) else {
@@ -234,7 +348,7 @@ fn admit_pdf(bytes: &[u8]) -> Result<(), DeviceError> {
         .and_then(|value| std::str::from_utf8(value).ok())
         .and_then(|value| value.parse::<usize>().ok())
         .ok_or(DeviceError::DecodeFailed)?;
-    if count == 0 || count > PDF_XREF_ENTRIES {
+    if count == 0 || count > xref_limit {
         return Err(DeviceError::LimitExceeded);
     }
     for _ in 0..count {
@@ -318,12 +432,12 @@ fn prepare_image(
     let mut decoder = image_decoder(input, format)?;
     let (w, h) = decoder.dimensions();
     let orientation = decoder.orientation().map_err(decode_error)?;
-    read::check(cancel, start)?;
+    read::check_analysis(cancel, start)?;
     let mut image = DynamicImage::from_decoder(decoder).map_err(decode_error)?;
     image.apply_orientation(orientation);
     let oriented = [image.width(), image.height()];
     for side in [2560, 2048, 1600] {
-        read::check(cancel, start)?;
+        read::check_analysis(cancel, start)?;
         if image.width().max(image.height()) > side {
             image = image.resize(side, side, image::imageops::FilterType::Triangle);
         }
@@ -349,7 +463,7 @@ fn prepare_image(
                     .encode_image(&image),
             )
         };
-        read::check(cancel, start)?;
+        read::check_analysis(cancel, start)?;
         if result.is_ok() {
             return Ok(Prepared {
                 format,

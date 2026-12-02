@@ -1,7 +1,8 @@
 pub mod credentials;
 pub mod file;
-mod governor;
+pub(crate) mod governor;
 pub(crate) mod responses;
+pub(crate) mod search;
 pub mod transport;
 
 use serde::Serialize;
@@ -13,7 +14,7 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 const DEFAULT_DISPATCH_LIMIT: u8 = 20;
-const MINIMUM_START_INTERVAL: Duration = Duration::from_millis(500);
+const MINIMUM_START_INTERVAL: Duration = Duration::from_millis(20);
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,7 +38,7 @@ impl Failure {
 struct Session {
     id: Option<Uuid>,
     active: bool,
-    file_run: bool,
+    file_run: usize,
     requests: u32,
     cancel_next: bool,
     dispatches: u8,
@@ -60,7 +61,7 @@ pub(crate) struct FileLease<'a>(&'a State);
 
 impl Drop for FileLease<'_> {
     fn drop(&mut self) {
-        self.0.0.lock().unwrap().file_run = false;
+        self.0.0.lock().unwrap().file_run -= 1;
     }
 }
 
@@ -83,10 +84,10 @@ impl State {
         if state.id != Some(id) {
             return Err(Failure::new("staleSession"));
         }
-        if state.active || state.file_run {
+        if state.active && state.cancellation.is_none() {
             return Err(Failure::new("busy"));
         }
-        state.file_run = true;
+        state.file_run += 1;
         Ok(FileLease(self))
     }
 
@@ -102,9 +103,9 @@ impl State {
         )
     }
 
-    pub(crate) fn claim_file_send(&self, id: Uuid) -> Result<(), Failure> {
+    pub(crate) fn claim_file_send(&self, id: Uuid, tokens: usize) -> Result<(), Failure> {
         let mut state = self.0.lock().unwrap();
-        if state.id != Some(id) || !state.file_run {
+        if state.id != Some(id) || state.file_run == 0 {
             return Err(Failure::new("staleSession"));
         }
         if state
@@ -116,7 +117,7 @@ impl State {
         if pacing_delay(state.last_start, Instant::now()).is_some() {
             return Err(Failure::new("busy"));
         }
-        if !state.recovery.claim(Instant::now()) {
+        if !state.recovery.claim(Instant::now(), tokens) {
             return Err(Failure::new("busy"));
         }
         state.last_start = Some(Instant::now());
@@ -128,13 +129,18 @@ impl State {
         status: Option<u16>,
         code: Option<&str>,
         hint: Option<u32>,
+        quota: governor::Quota,
+        elapsed: Duration,
     ) -> bool {
         let transient = matches!(code, Some("network" | "timeout" | "providerUnavailable"));
-        self.0
-            .lock()
-            .unwrap()
-            .recovery
-            .complete(Instant::now(), status, transient, hint)
+        self.0.lock().unwrap().recovery.complete(
+            Instant::now(),
+            status,
+            transient,
+            hint,
+            quota,
+            elapsed,
+        )
     }
 
     pub fn matches_session(&self, id: Uuid) -> bool {
@@ -178,17 +184,33 @@ impl State {
             .id
             .filter(|id| expected.is_none_or(|expected| expected == *id))
             .ok_or_else(|| Failure::new("staleSession"))?;
-        if session.active || (expected.is_some() && session.file_run) {
+        if session.active || (expected.is_some() && session.file_run != 0) {
             return Err(Failure::new("busy"));
         }
         session.active = true;
         Ok(Lease { state: self, id })
     }
 
+    #[cfg(any(dev, test))]
     pub fn begin(
         &self,
         id: Uuid,
         request: u32,
+    ) -> Result<(Lease<'_>, oneshot::Receiver<()>), Failure> {
+        self.begin_request(id, request, true)
+    }
+    pub(crate) fn begin_search(
+        &self,
+        id: Uuid,
+        request: u32,
+    ) -> Result<(Lease<'_>, oneshot::Receiver<()>), Failure> {
+        self.begin_request(id, request, false)
+    }
+    fn begin_request(
+        &self,
+        id: Uuid,
+        request: u32,
+        diagnostic: bool,
     ) -> Result<(Lease<'_>, oneshot::Receiver<()>), Failure> {
         let mut session = self.0.lock().unwrap();
         if session.id != Some(id) {
@@ -201,10 +223,10 @@ impl State {
         if std::mem::take(&mut session.cancel_next) {
             return Err(Failure::new("cancelled"));
         }
-        if session.active || session.file_run {
+        if session.active || (diagnostic && session.file_run != 0) {
             return Err(Failure::new("busy"));
         }
-        if session.dispatches >= self.1 {
+        if diagnostic && session.dispatches >= self.1 {
             return Err(Failure::new("budgetExceeded"));
         }
         let (send, receive) = oneshot::channel();
@@ -259,12 +281,21 @@ impl Lease<'_> {
         }
     }
 
+    #[cfg(any(dev, test))]
     pub fn dispatch(&self) -> Result<(), Failure> {
+        self.dispatch_inner(true, 2048)
+    }
+
+    pub(crate) fn dispatch_search(&self, tokens: usize) -> Result<(), Failure> {
+        self.dispatch_inner(false, tokens)
+    }
+
+    fn dispatch_inner(&self, diagnostic: bool, tokens: usize) -> Result<(), Failure> {
         let mut session = self.state.0.lock().unwrap();
         if session.id != Some(self.id) || session.cancellation.is_none() {
             return Err(Failure::new("cancelled"));
         }
-        if session.dispatches >= self.state.1 {
+        if diagnostic && session.dispatches >= self.state.1 {
             return Err(Failure::new("budgetExceeded"));
         }
         let recovery_delay = session.recovery.delay(Instant::now());
@@ -281,10 +312,12 @@ impl Lease<'_> {
             failure.retry_after_seconds = Some((remaining.as_secs() as u32 + 1).min(3600));
             return Err(failure);
         }
-        if !session.recovery.claim(Instant::now()) {
+        if !session.recovery.claim(Instant::now(), tokens) {
             return Err(Failure::new("rateLimited"));
         }
-        session.dispatches += 1;
+        if diagnostic {
+            session.dispatches += 1;
+        }
         session.last_start = Some(Instant::now());
         Ok(())
     }
@@ -306,8 +339,8 @@ mod tests {
         let start = Instant::now();
         assert_eq!(pacing_delay(None, start), None);
         assert_eq!(
-            pacing_delay(Some(start), start + Duration::from_millis(150)),
-            Some(Duration::from_millis(350))
+            pacing_delay(Some(start), start + Duration::from_millis(12)),
+            Some(Duration::from_millis(8))
         );
         let idle = start + Duration::from_secs(30);
         assert_eq!(pacing_delay(Some(start), idle), None);
@@ -383,7 +416,15 @@ mod tests {
         for request in 2..=u32::from(DEFAULT_DISPATCH_LIMIT) + 1 {
             let (work, _cancel) = state.begin(id, request).unwrap();
             assert!(state.credential(Some(id)).is_err());
+            std::thread::sleep(state.file_send_delay());
             work.dispatch().unwrap();
+            state.finish_file_send(
+                Some(200),
+                None,
+                None,
+                Default::default(),
+                Duration::from_millis(5),
+            );
         }
         state.page_loading();
         state.page_ready();

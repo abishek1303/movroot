@@ -10,6 +10,7 @@ pub(super) struct Outcome {
     pub semantic: Option<Value>,
     pub status: Option<u16>,
     pub cooldown: Option<u32>,
+    pub quota: crate::inference::governor::Quota,
 }
 
 pub(super) trait Provider: Send + Sync {
@@ -19,6 +20,18 @@ pub(super) trait Provider: Send + Sync {
         key: &'a str,
         body: String,
     ) -> Pin<Box<dyn Future<Output = Outcome> + Send + 'a>>;
+}
+
+pub(super) async fn send_bounded(
+    provider: &dyn Provider,
+    key: &str,
+    body: String,
+    timeout: std::time::Duration,
+) -> Outcome {
+    match tokio::time::timeout(timeout, provider.send(key, body)).await {
+        Ok(outcome) => outcome,
+        Err(_) => classify(Err(Failure::new("timeout"))),
+    }
 }
 
 pub(super) struct Meta(pub reqwest::Client);
@@ -61,11 +74,13 @@ fn classify(reply: Result<transport::Reply, Failure>) -> Outcome {
                 semantic,
                 status: Some(status),
                 cooldown: reply.cooldown,
+                quota: reply.quota,
             }
         }
         Err(failure) => Outcome {
             status: failure.http_status,
             cooldown: failure.retry_after_seconds,
+            quota: Default::default(),
             failure: Some(failure),
             usage: None,
             semantic: None,
@@ -76,6 +91,31 @@ fn classify(reply: Result<transport::Reply, Failure>) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hung_transport_releases_its_waiter_as_a_timeout() {
+        struct Hung;
+        impl Provider for Hung {
+            fn encode(&self, _: &PreparedFile) -> Result<String, Failure> {
+                unreachable!()
+            }
+            fn send<'a>(
+                &'a self,
+                _: &'a str,
+                _: String,
+            ) -> Pin<Box<dyn Future<Output = Outcome> + Send + 'a>> {
+                Box::pin(std::future::pending())
+            }
+        }
+        let outcome = tauri::async_runtime::block_on(send_bounded(
+            &Hung,
+            "fixture",
+            String::new(),
+            std::time::Duration::from_millis(10),
+        ));
+        assert_eq!(outcome.failure.unwrap().code, "timeout");
+        assert!(outcome.usage.is_none());
+    }
 
     #[test]
     fn preserves_usage_for_shared_failure_fixtures() {
@@ -90,6 +130,7 @@ mod tests {
                 http_status: 200,
                 body: fixture.to_string(),
                 cooldown: None,
+                quota: Default::default(),
             }));
             assert_eq!(reply.failure.unwrap().code, fixture["expected"]);
             assert_eq!(reply.usage.unwrap().cost, 40_000);

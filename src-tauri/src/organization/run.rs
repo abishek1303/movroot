@@ -41,12 +41,14 @@ pub struct Prepared {
     pub members: Vec<Member>,
     cards: Vec<Value>,
     sources: Vec<(CatalogResource, [u8; 32])>,
+    current_parents: HashMap<String, Vec<String>>,
+    preview_ids: HashMap<String, Uuid>,
     frozen: Vec<Value>,
     locked: Vec<Value>,
     inherited: Vec<Value>,
 }
 
-fn private(text: &str) -> bool {
+pub(crate) fn private(text: &str) -> bool {
     let s = text.to_ascii_lowercase();
     s.contains('@')
         || [
@@ -146,6 +148,8 @@ pub async fn prepare(
         members: Vec::new(),
         cards: Vec::new(),
         sources: Vec::new(),
+        current_parents: HashMap::new(),
+        preview_ids: HashMap::new(),
         frozen: Vec::new(),
         locked: Vec::new(),
         inherited: Vec::new(),
@@ -201,13 +205,25 @@ pub async fn prepare(
             .map_err(|_| "persistenceUnavailable")?
             .filter(|a| a.published && a.version == m.version)
         {
-            if let Some(card) = card(&alias, &a.result, &a.coverage, &a.format) {
+            if let Some(mut card) = card(&alias, &a.result, &a.coverage, &a.format) {
                 if verify(source.clone(), a.digest).await {
+                    let parents = source.relative_parents().to_vec();
+                    prepared.current_parents.insert(alias.clone(), parents);
+                    if let Some(name) = source.exact_name()
+                        && let Some(stem) = std::path::Path::new(&name)
+                            .file_stem()
+                            .and_then(|name| name.to_str())
+                        && !private(stem)
+                        && !private(&name)
+                    {
+                        card["nameCue"] = json!(clip(stem, 48));
+                    }
                     m.result = Some(a.receipt);
                     m.digest = Some(a.digest);
                     m.projection = Some(Sha256::digest(card.to_string()).into());
                     m.hold = None;
                     prepared.cards.push(card);
+                    prepared.preview_ids.insert(alias.clone(), source.file_id());
                     prepared.sources.push((source, a.digest));
                 } else {
                     m.hold = Some("resourceChanged");
@@ -238,6 +254,11 @@ pub async fn verify(source: CatalogResource, hash: [u8; 32]) -> bool {
 
 fn compact(card: &Value) -> Value {
     let mut compact = json!({"ref":card["ref"],"coverage":card["coverage"]});
+    for key in ["parentRef", "nameCue"] {
+        if let Some(value) = card.get(key) {
+            compact[key] = value.clone();
+        }
+    }
     for key in [
         "semanticType",
         "topic",
@@ -277,7 +298,7 @@ impl Graph {
         if Stage::Taxonomy
             .request(
                 &json!({"files":compact,"locked":locked,"folderSlots":slots}),
-                0,
+                compact.len(),
             )
             .is_some()
         {
@@ -326,7 +347,7 @@ impl Graph {
     }
 }
 
-type TransportFuture<'a> = std::pin::Pin<
+pub(crate) type TransportFuture<'a> = std::pin::Pin<
     Box<
         dyn std::future::Future<Output = Result<transport::Reply, crate::inference::Failure>>
             + Send
@@ -380,6 +401,11 @@ impl Execution<'_> {
             return Err("cancelled");
         }
         let key = self.key.ok_or("consentRequired")?;
+        let units = (body.len() * 2).div_ceil(1024 * 1024) as u32 + 1;
+        let payload = tokio::select! {
+            result = crate::device::resources::PAYLOAD.acquire_many(units) => result.map_err(|_| "unavailable")?,
+            _ = async { while self.scope.live() { tokio::time::sleep(Duration::from_millis(125)).await; } } => return Err("cancelled"),
+        };
         let (attempt, lane) = loop {
             let settled = self.settled.notified();
             tokio::pin!(settled);
@@ -429,7 +455,9 @@ impl Execution<'_> {
                 self.scope
                     .device
                     .with_listing(self.scope.scope, self.scope.listing, || {
-                        self.scope.inference.claim_file_send(self.scope.session)
+                        self.scope
+                            .inference
+                            .claim_file_send(self.scope.session, body.len() + 8_192)
                     });
             if matches!(claim, Ok(Ok(()))) {
                 break;
@@ -446,12 +474,14 @@ impl Execution<'_> {
                 .await;
         }
         drop(lane);
+        let dispatch_started = std::time::Instant::now();
         let reply = tokio::select! {
             biased;
             result=self.provider.send(key,body)=>result,
             _=async {while self.scope.live(){tokio::time::sleep(Duration::from_millis(125)).await;}}=>Err(crate::inference::Failure::new("cancelled"))
         };
-        let (status, hint, usage, output) = match reply {
+        drop(payload);
+        let (status, hint, usage, output, quota) = match reply {
             Ok(reply) => {
                 let envelope = super::json::strict_value(&reply.body).ok();
                 let usage = envelope.as_ref().and_then(file::decode_usage);
@@ -469,19 +499,29 @@ impl Execution<'_> {
                 } else {
                     Err(transport::http_failure(reply.http_status, reply.cooldown).code)
                 };
-                (Some(reply.http_status), reply.cooldown, usage, output)
+                (
+                    Some(reply.http_status),
+                    reply.cooldown,
+                    usage,
+                    output,
+                    reply.quota,
+                )
             }
             Err(error) => (
                 error.http_status,
                 error.retry_after_seconds,
                 None,
                 Err(error.code),
+                Default::default(),
             ),
         };
-        let stop =
-            self.scope
-                .inference
-                .finish_file_send(status, output.as_ref().err().copied(), hint);
+        let stop = self.scope.inference.finish_file_send(
+            status,
+            output.as_ref().err().copied(),
+            hint,
+            quota,
+            dispatch_started.elapsed(),
+        );
         if stop || matches!(output, Err("authentication" | "accessDenied")) {
             self.stopped.store(true, Ordering::Release);
         }
@@ -596,6 +636,31 @@ impl Execution<'_> {
     }
 }
 
+fn resolve_proposed_folders(
+    mut folders: Vec<Value>,
+    aliases: &mut HashMap<String, String>,
+    slots: usize,
+) -> Result<Vec<Value>, &'static str> {
+    if folders.len() > slots {
+        return Err("schemaMismatch");
+    }
+    for folder in &folders {
+        aliases.insert(
+            folder["id"].as_str().ok_or("schemaMismatch")?.to_owned(),
+            Uuid::new_v4().to_string(),
+        );
+    }
+    for folder in &mut folders {
+        let id = aliases
+            .get(folder["id"].as_str().ok_or("schemaMismatch")?)
+            .ok_or("schemaMismatch")?;
+        let parent = folder["parent"].as_str().and_then(|id| aliases.get(id));
+        folder["id"] = json!(id);
+        folder["parent"] = json!(parent);
+    }
+    Ok(folders)
+}
+
 pub async fn generate(
     store: &Store,
     scope: Arc<Scope>,
@@ -619,6 +684,18 @@ pub async fn generate(
         settled: Default::default(),
         stopped: Default::default(),
     };
+    use super::verdict::{Preview, PreviewAssignment, PreviewFolder};
+
+    let mut aliases = prepared
+        .locked
+        .iter()
+        .filter_map(|f| {
+            Some((
+                f["id"].as_str()?.to_owned(),
+                f["durable"].as_str()?.to_owned(),
+            ))
+        })
+        .collect::<HashMap<_, _>>();
     let (folders, choices, partial) = match graph {
         Graph::Direct => {
             let result = runner
@@ -631,7 +708,11 @@ pub async fn generate(
                 )
                 .await?;
             (
-                result["folders"].as_array().cloned().unwrap_or_default(),
+                resolve_proposed_folders(
+                    result["folders"].as_array().cloned().unwrap_or_default(),
+                    &mut aliases,
+                    slots,
+                )?,
                 result["choices"].as_array().cloned().unwrap_or_default(),
                 false,
             )
@@ -655,17 +736,27 @@ pub async fn generate(
                     let mut results = stream::iter((0..shards.len()).map(|index: usize| {
                         let runner = &runner;
                         let cards = &shards[index];
+                        let mut needed = cards
+                            .iter()
+                            .filter_map(|card| card["parentRef"].as_str())
+                            .collect::<HashSet<_>>();
+                        for folder in locked.iter().rev() {
+                            if folder["id"].as_str().is_some_and(|id| needed.contains(id))
+                                && let Some(parent) = folder["parent"].as_str()
+                            {
+                                needed.insert(parent);
+                            }
+                        }
+                        let context = locked
+                            .iter()
+                            .filter(|row| row["id"].as_str().is_some_and(|id| needed.contains(id)))
+                            .collect::<Vec<_>>();
+                        let input = json!({"files":cards,"locked":context});
                         async move {
                             (
                                 index,
                                 runner
-                                    .stage(
-                                        Stage::Evidence,
-                                        index,
-                                        json!({"files":cards}),
-                                        cards,
-                                        &[],
-                                    )
+                                    .stage(Stage::Evidence, index, input, cards, &[])
                                     .await,
                             )
                         }
@@ -731,6 +822,26 @@ pub async fn generate(
             {
                 return Err("privateOutput");
             }
+            let folders = resolve_proposed_folders(folders, &mut aliases, slots)?;
+            let visible_folders = [(false, &prepared.frozen), (true, &folders)]
+                .into_iter()
+                .flat_map(|(proposed, folders)| {
+                    folders.iter().filter_map(move |folder| {
+                        Some(PreviewFolder {
+                            id: folder["id"].as_str()?.to_owned(),
+                            parent: folder["parent"].as_str().map(str::to_owned),
+                            name: folder["name"].as_str()?.to_owned(),
+                            proposed,
+                        })
+                    })
+                })
+                .collect::<Vec<_>>();
+            if !visible_folders.is_empty() {
+                scope.gate.show(Preview::Folders {
+                    folders: visible_folders,
+                });
+            }
+            let mut results_by_index = Vec::new();
             let mut outputs = Vec::new();
             let mut missed = false;
             let mut successful = 0;
@@ -749,11 +860,32 @@ pub async fn generate(
                     )
                 }
             }))
-            .buffer_unordered(4)
-            .collect::<Vec<_>>()
-            .await;
-            results.sort_unstable_by_key(|(index, _)| *index);
-            for (_, result) in results {
+            .buffer_unordered(4);
+            while let Some((index, result)) = results.next().await {
+                if let Ok(output) = &result {
+                    let assignments = output["choices"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|choice| {
+                            let file_id = *prepared.preview_ids.get(choice["f"].as_str()?)?;
+                            // A rename in place can require final native folder binding.
+                            let folder = match choice["k"].as_str()? {
+                                "root" => None,
+                                "folder" => Some(aliases.get(choice["d"].as_str()?)?.clone()),
+                                _ => return None,
+                            };
+                            Some(PreviewAssignment { file_id, folder })
+                        })
+                        .collect::<Vec<_>>();
+                    if !assignments.is_empty() {
+                        scope.gate.show(Preview::Assignments { assignments });
+                    }
+                }
+                results_by_index.push((index, result));
+            }
+            results_by_index.sort_unstable_by_key(|(index, _)| *index);
+            for (_, result) in results_by_index {
                 match result {
                     Ok(result) => {
                         successful += 1;
@@ -769,42 +901,32 @@ pub async fn generate(
             (folders, outputs, missed)
         }
     };
-    if folders.len() > slots {
-        return Err("schemaMismatch");
-    }
-    let mut aliases = prepared
-        .locked
-        .iter()
-        .filter_map(|f| {
-            Some((
-                f["id"].as_str()?.to_owned(),
-                f["durable"].as_str()?.to_owned(),
-            ))
-        })
-        .collect::<HashMap<_, _>>();
     let mut final_folders = prepared.frozen;
-    for folder in &folders {
-        aliases.insert(
-            folder["id"].as_str().ok_or("schemaMismatch")?.to_owned(),
-            Uuid::new_v4().to_string(),
-        );
-    }
-    for mut folder in folders {
-        let id = aliases
-            .get(folder["id"].as_str().ok_or("schemaMismatch")?)
-            .ok_or("schemaMismatch")?;
-        let parent = folder["parent"]
-            .as_str()
-            .and_then(|id| aliases.get(id))
-            .cloned();
-        folder["id"] = json!(id);
-        folder["parent"] = json!(parent);
-        final_folders.push(folder);
-    }
+    final_folders.extend(folders);
     let mut final_choices = choices;
     for choice in &mut final_choices {
-        if let Some(id) = choice["d"].as_str() {
+        let intent = choice["k"].as_str().ok_or("schemaMismatch")?.to_owned();
+        if intent == "current" {
+            let path = choice["f"]
+                .as_str()
+                .and_then(|alias| prepared.current_parents.get(alias))
+                .ok_or("schemaMismatch")?;
+            if !path.is_empty() {
+                let probe = &prepared.sources.first().ok_or("resourceChanged")?.0;
+                let Some(id) = Prepared::bind_existing(&mut final_folders, probe, path) else {
+                    choice["k"] = json!("review");
+                    choice["r"] = json!("lowEvidence");
+                    choice["n"] = Value::Null;
+                    continue;
+                };
+                choice["d"] = json!(id);
+            }
+        } else if let Some(id) = choice["d"].as_str() {
             choice["d"] = json!(aliases.get(id).ok_or("schemaMismatch")?);
+        }
+        if matches!(intent.as_str(), "folder" | "root" | "current") {
+            choice["k"] = json!("place");
+            choice["explicit"] = json!(true);
         }
     }
     for (source, hash) in prepared.sources {
@@ -883,8 +1005,8 @@ impl Prepared {
     pub fn manifest(&self, graph: &Graph, strategy: &str, budget: i64, requests: usize) -> Value {
         let digest: [u8; 32] =
             Sha256::digest(serde_json::to_vec(&self.cards).expect("semantic data")).into();
-        json!({"revision":1,"provider":"meta","model":file::CONFIG.model,"strategy":strategy,
-            "budget":budget,"maxRequests":requests,"stages":graph.stages(self.cards.len()),"eligible":self.cards.len(),"projectionDigest":digest,"membersDigest":self.member_digest(),"locked":self.locked})
+        json!({"revision":2,"provider":"meta","model":file::CONFIG.model,"strategy":strategy,
+            "budget":budget,"maxRequests":requests,"stages":graph.stages(self.cards.len()),"eligible":self.cards.len(),"projectionDigest":digest,"membersDigest":self.member_digest(),"locked":self.model_locked(),"directoryProofs":self.frozen.iter().filter(|folder|folder["kind"]=="existing").map(|folder|folder["identity"].clone()).collect::<Vec<_>>()})
     }
 }
 
@@ -915,8 +1037,17 @@ mod tests {
     use super::*;
     use crate::inference::transport::Reply;
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum FixtureDecision {
+        Place,
+        Keep,
+        RenameHere,
+        MoveToRoot,
+        Mixed,
+    }
     struct Fake {
         invalid: bool,
+        decision: FixtureDecision,
     }
     impl Provider for Fake {
         fn send<'a>(&'a self, key: &'a str, body: String) -> TransportFuture<'a> {
@@ -936,10 +1067,10 @@ mod tests {
                 );
                 let folder = json!({"id":"launch-records","parent":null,"name":"Launch","rule":"Launch records","why":"Product launch planning","evidence":[evidence]});
                 let choices = || {
-                    refs.unwrap().iter().map(|card| json!({"f":card["ref"],"k":"place","d":"g1","n":null,"r":"project"})).collect::<Vec<_>>()
+                    refs.unwrap().iter().map(|card| json!({"f":card["ref"],"k":"folder","d":"g1","n":null,"r":"project"})).collect::<Vec<_>>()
                 };
                 let mut value = match stage {
-                    "org_direct_v1" => {
+                    "org_direct_v2" => {
                         let mut placements = choices();
                         for choice in &mut placements {
                             if choice["d"] == "g1" {
@@ -948,18 +1079,54 @@ mod tests {
                         }
                         json!({"folders":[folder],"choices":placements})
                     }
-                    "org_evidence_v1" => {
+                    "org_evidence_v2" => {
                         assert!(refs.unwrap().len() <= 400);
                         json!({"themes":[{"label":"Launch", "cue":"Launch records", "evidence":[evidence], "signal":"theme"}]})
                     }
-                    "org_taxonomy_v1" => json!({"folders":[folder]}),
-                    "org_assign_v1" => {
+                    "org_taxonomy_v2" => json!({"folders":[folder]}),
+                    "org_assign_v2" => {
                         assert!(refs.unwrap().len() <= 150);
                         assert_eq!(input["folders"][0]["id"], "g1");
                         json!({"choices":choices()})
                     }
                     _ => panic!("unexpected stage {stage}"),
                 };
+                if self.decision == FixtureDecision::Keep {
+                    value = json!({"folders":[],"choices":refs.unwrap().iter().map(|card| json!({
+                        "f":card["ref"],"k":"keep","d":null,"n":null,"r":"existingFit"
+                    })).collect::<Vec<_>>()});
+                }
+                if matches!(
+                    self.decision,
+                    FixtureDecision::RenameHere | FixtureDecision::MoveToRoot
+                ) {
+                    assert!(
+                        input["locked"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|folder| folder["name"] == "Launch notes")
+                    );
+                    let card = &refs.unwrap()[0];
+                    let rename = self.decision == FixtureDecision::RenameHere;
+                    if rename {
+                        assert!(card.get("parentRef").is_none());
+                        assert!(!body.contains("Client password"));
+                    } else {
+                        assert!(card["parentRef"].as_str().unwrap().starts_with("e"));
+                    }
+                    assert_eq!(card["nameCue"], "private-name");
+                    value = json!({"folders":[],"choices":[{
+                        "f":card["ref"],"k":if rename {"current"} else {"root"},
+                        "d":null,"n":rename.then_some("quarterly-review"),"r":"clearName"
+                    }]});
+                }
+                if self.decision == FixtureDecision::Mixed {
+                    value["choices"][0]["n"] = json!("launch-review");
+                    value["choices"][2] = json!({
+                        "f": refs.unwrap()[2]["ref"],"k":"review","d":null,"n":null,"r":"lowEvidence"
+                    });
+                }
                 if self.invalid {
                     let refs = refs
                         .unwrap()
@@ -975,6 +1142,7 @@ mod tests {
                     http_status: 200,
                     body: envelope.to_string(),
                     cooldown: None,
+                    quota: Default::default(),
                 })
             })
         }
@@ -986,6 +1154,8 @@ mod tests {
             members: Vec::new(),
             cards: Vec::new(),
             sources: Vec::new(),
+            current_parents: HashMap::new(),
+            preview_ids: HashMap::new(),
             locked: Vec::new(),
             frozen: Vec::new(),
             inherited: Vec::new(),
@@ -1020,30 +1190,54 @@ mod tests {
 
     #[test]
     fn fake_provider_publishes_only_after_bound_verdict() {
-        check_publication(1, false);
+        check_publication(1, false, FixtureDecision::Place);
     }
 
     #[test]
     fn shared_taxonomy_publishes_three_assignment_batches() {
-        check_publication(320, false);
+        check_publication(320, false, FixtureDecision::Place);
     }
 
     #[test]
     fn sharded_taxonomy_publishes_evidence_and_assignments() {
-        check_publication(1600, false);
+        check_publication(1600, false, FixtureDecision::Place);
     }
 
     #[test]
     fn rejected_direct_reply_keeps_usage_without_staging_or_publication() {
-        check_publication(4, true);
+        check_publication(4, true, FixtureDecision::Place);
     }
 
     #[test]
     fn four_file_direct_proposal_accepts_response_local_folder_aliases() {
-        check_publication(4, false);
+        check_publication(4, false, FixtureDecision::Place);
     }
 
-    fn check_publication(count: usize, invalid: bool) {
+    #[test]
+    fn matching_complete_keep_decision_reuses_without_a_second_send() {
+        check_publication(4, false, FixtureDecision::Keep);
+    }
+
+    #[test]
+    fn binds_an_existing_nested_parent_for_rename_only() {
+        check_publication(1, false, FixtureDecision::RenameHere);
+    }
+
+    #[test]
+    fn moves_explicitly_to_root_without_renaming() {
+        check_publication(1, false, FixtureDecision::MoveToRoot);
+    }
+
+    #[test]
+    fn bulk_acceptance_applies_only_included_changes() {
+        check_publication(4, false, FixtureDecision::Mixed);
+    }
+
+    fn check_publication(count: usize, invalid: bool, decision: FixtureDecision) {
+        let nested = matches!(
+            decision,
+            FixtureDecision::RenameHere | FixtureDecision::MoveToRoot
+        );
         tauri::async_runtime::block_on(async {
             #[cfg(target_os = "macos")]
             let base = std::path::PathBuf::from("/private/tmp");
@@ -1059,7 +1253,19 @@ mod tests {
             let _cleanup = Cleanup(base.clone());
             let directory = base.join("scope");
             std::fs::create_dir_all(&directory).unwrap();
-            std::fs::write(directory.join("private-name.txt"), b"test bytes").unwrap();
+            let source_directory = if nested {
+                std::fs::create_dir(directory.join("Launch notes")).unwrap();
+                let nested = if decision == FixtureDecision::RenameHere {
+                    directory.join("Existing/Client password/Alpha/Notes")
+                } else {
+                    directory.join("Existing/Projects/Alpha/Notes")
+                };
+                std::fs::create_dir_all(&nested).unwrap();
+                nested
+            } else {
+                directory.clone()
+            };
+            std::fs::write(source_directory.join("private-name.txt"), b"test bytes").unwrap();
             for index in 1..count {
                 std::fs::write(
                     directory.join(format!("fixture-{index:03}.txt")),
@@ -1070,7 +1276,7 @@ mod tests {
             let device = DeviceState::default();
             device.page_ready();
             let chosen = device
-                .finish_picker(device.begin_picker().unwrap(), Some(directory))
+                .finish_picker(device.begin_picker().unwrap(), Some(directory.clone()))
                 .unwrap();
             let selected = serde_json::to_value(chosen).unwrap();
             let scope = Uuid::parse_str(selected["scope"]["scopeId"].as_str().unwrap()).unwrap();
@@ -1095,7 +1301,10 @@ mod tests {
             sources.sort_by(|a, b| a.object.cmp(&b.object));
             let source = sources[0].clone();
             assert!(source.destination_absent("Launch").unwrap());
-            assert!(!source.destination_absent("private-name.txt").unwrap());
+            assert_eq!(
+                source.destination_absent("private-name.txt").unwrap(),
+                nested
+            );
             let workspace = source.workspace.clone();
             let mut versions = Vec::new();
             for source in &sources {
@@ -1146,9 +1355,21 @@ mod tests {
                 cancelled: Default::default(),
                 gate: Default::default(),
             });
-            let mut prepared = prepare(&store, &scope, sources.clone(), false, &HashSet::new())
+            let cohort = if decision == FixtureDecision::Keep {
+                vec![sources[0].clone()]
+            } else {
+                sources.clone()
+            };
+            let mut prepared = prepare(&store, &scope, cohort.clone(), false, &HashSet::new())
                 .await
                 .unwrap();
+            if nested {
+                prepared.add_context(
+                    device
+                        .organization_directories(scope.scope, generation)
+                        .unwrap(),
+                );
+            }
             let graph = Graph::choose(&prepared);
             let (strategy, budget, requests) = graph.consent(prepared.count());
             assert_eq!(
@@ -1186,7 +1407,7 @@ mod tests {
                         id,
                         prepared,
                         graph,
-                        &Fake { invalid },
+                        &Fake { invalid, decision },
                         Some("fixture"),
                         None,
                     )
@@ -1226,6 +1447,16 @@ mod tests {
                         assert!(!task.is_finished(), "run terminated before staging the expected verdict");
                         tokio::task::yield_now().await;
                     };
+                    if candidate.schema == "assign" {
+                        let updates = scope.gate.updates(0);
+                        assert!(matches!(
+                            updates.preview.first(),
+                            Some(super::super::verdict::Preview::Folders { folders })
+                                if folders.iter().any(|folder| folder.proposed && folder.name == "Launch")
+                        ));
+                    } else {
+                        assert!(scope.gate.updates(0).preview.is_empty());
+                    }
                     assert!(store.read_organization(workspace.clone(), None).await.unwrap().is_none());
                     assert!(!scope.gate.verdict(Uuid::new_v4(), true));
                     assert!(scope.gate.verdict(candidate.receipt, true));
@@ -1237,7 +1468,162 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap();
-                assert_eq!(saved["rows"].as_array().unwrap().len(), count);
+                assert_eq!(saved["rows"].as_array().unwrap().len(), cohort.len());
+                let mut preview = Vec::new();
+                loop {
+                    let updates = scope.gate.updates(preview.len());
+                    if updates.preview.is_empty() { break; }
+                    assert!(updates.preview.len() <= 8);
+                    preview.extend(updates.preview);
+                }
+                if count > 4 {
+                    use super::super::verdict::Preview;
+                    let Some(Preview::Folders { folders }) = preview.first() else {
+                        panic!("expected the validated taxonomy first");
+                    };
+                    let target = folders.iter().find(|folder| folder.proposed).unwrap();
+                    assert!(saved["folders"].as_array().unwrap().iter().any(|folder| folder["id"] == target.id));
+                    let assigned = preview.iter().skip(1).map(|batch| match batch {
+                        Preview::Assignments { assignments } => {
+                            assert!(assignments.len() <= 150);
+                            assert!(assignments.iter().all(|row| row.folder.as_deref() == Some(&target.id)));
+                            assignments.len()
+                        }
+                        _ => panic!("expected assignments"),
+                    }).sum::<usize>();
+                    assert_eq!(assigned, count);
+                } else {
+                    assert!(preview.is_empty());
+                }
+                if decision == FixtureDecision::Keep {
+                    assert_eq!(saved["rows"][0]["kind"], "keep");
+                    assert_eq!(saved["rows"][0]["included"], false);
+                    let mut repeat = prepare(&store, &scope, cohort, false, &HashSet::new()).await.unwrap();
+                    repeat.inherit(&store, &workspace, plan).await.unwrap();
+                    assert_eq!(repeat.count(), 0);
+                    assert_eq!(repeat.inherited.len(), 1);
+                    let mut extended = prepare(&store, &scope, sources, false, &HashSet::new()).await.unwrap();
+                    extended.inherit(&store, &workspace, plan).await.unwrap();
+                    assert_eq!(extended.count(), 2);
+                    assert_eq!(extended.inherited.len(), 1);
+                    assert_eq!(extended.members.iter().filter(|member| member.hold.is_some()).count(), 1);
+                    let sends = store.read(|db| Ok(db.query_row(
+                        "SELECT count(*) FROM inference_attempts WHERE organization_step_id IS NOT NULL",
+                        [], |row| row.get::<_,i64>(0)
+                    )?)).await.unwrap();
+                    assert_eq!(sends, 1);
+                    return;
+                }
+                if nested {
+                    let row = &saved["rows"][0];
+                    assert_eq!(row["kind"], "place");
+                    assert_eq!(row["included"], true);
+                    let rename = decision == FixtureDecision::RenameHere;
+                    assert_eq!(row["stem"], json!(rename.then_some("quarterly-review")));
+                    assert_eq!(row["useStem"], rename);
+                    let mut parent = row["folder"].as_str();
+                    let mut segments = Vec::new();
+                    let folders = saved["folders"].as_array().unwrap();
+                    while let Some(id) = parent {
+                        let folder = folders.iter().find(|folder| folder["id"] == id).unwrap();
+                        assert_eq!(folder["kind"], "existing");
+                        segments.push(folder["name"].as_str().unwrap());
+                        parent = folder["parent"].as_str();
+                    }
+                    if rename {
+                        assert_eq!(segments, ["Notes", "Alpha", "Client password", "Existing"]);
+                    } else {
+                        assert!(segments.is_empty());
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        use crate::execution::contracts::{Action, Binding, Request};
+                        store.accept_organization_moves(workspace.clone(), plan, 0, || true)
+                            .await.unwrap();
+                        let binding = Binding {scope_id: scope.scope, listing_generation: generation};
+                        let lease = Arc::new(device.mutation_lease(scope.scope, generation).unwrap());
+                        let apply = Uuid::new_v4();
+                        assert_eq!(crate::commands::execution::execute_fixture(&store, &lease, apply, Request {
+                            binding, request_id: Uuid::new_v4(), action: Action::Apply {plan_id: plan, edit_revision: 1}
+                        }).await.unwrap(), "completed");
+                        let original = source_directory.join("private-name.txt");
+                        let target = if rename { source_directory.join("quarterly-review.txt") }
+                            else { directory.join("private-name.txt") };
+                        assert!(!original.exists());
+                        assert_eq!(std::fs::read(&target).unwrap(), b"test bytes");
+                        assert!(!directory.join("quarterly-review.txt").exists());
+                        drop(lease);
+                        let workspace_id = Uuid::parse_str(&workspace).unwrap();
+                        let after_apply = store.search_candidates(Some(workspace_id), "launch notes").await.unwrap();
+                        assert_eq!(after_apply.len(), 1);
+                        assert_eq!(after_apply[0].name, if rename { "quarterly-review.txt" } else { "private-name.txt" });
+                        assert_eq!(device.search_access(&after_apply[0]), crate::device::search::Access::Verified);
+                        let generation = tauri::async_runtime::spawn_blocking({
+                            let device = device.clone();
+                            let store = store.clone();
+                            let scope = scope.scope;
+                            move || {
+                                let listing = device.discover_and_reconcile(
+                                    device.start(&scope.to_string(), 2, None).unwrap().unwrap(), Some(&Ok(store))
+                                ).unwrap();
+                                let value = serde_json::to_value(listing).unwrap();
+                                Uuid::parse_str(value["generation"].as_str().unwrap()).unwrap()
+                            }
+                        }).await.unwrap();
+                        let lease = Arc::new(device.mutation_lease(scope.scope, generation).unwrap());
+                        assert_eq!(crate::commands::execution::execute_fixture(&store, &lease, Uuid::new_v4(), Request {
+                            binding: Binding {listing_generation: generation, ..binding},
+                            request_id: Uuid::new_v4(), action: Action::Undo {apply_run_id: apply}
+                        }).await.unwrap(), "completed");
+                        assert_eq!(std::fs::read(original).unwrap(), b"test bytes");
+                        assert!(!target.exists());
+                        drop(lease);
+                        let after_undo = store.search_candidates(Some(workspace_id), "launch notes").await.unwrap();
+                        assert_eq!(after_undo.len(), 1);
+                        assert_eq!(after_undo[0].id, after_apply[0].id);
+                        assert_ne!(after_undo[0].version, after_apply[0].version);
+                        assert_eq!(after_undo[0].result, after_apply[0].result);
+                        assert_eq!(after_undo[0].name, "private-name.txt");
+                        assert_eq!(device.search_access(&after_undo[0]), crate::device::search::Access::Verified);
+                    }
+                    return;
+                }
+                if decision == FixtureDecision::Mixed {
+                    let rows = saved["rows"].as_array().unwrap();
+                    assert_eq!(rows.iter().map(|row| row["included"].as_bool().unwrap()).collect::<Vec<_>>(), [true, false, true, false]);
+                    assert_eq!(rows[1]["kind"], "held");
+                    assert_eq!(rows[3]["kind"], "review");
+                    let excluded = Uuid::parse_str(rows[2]["file"].as_str().unwrap()).unwrap();
+                    store.repair_organization(workspace.clone(), plan, 0, vec![excluded], || true).await.unwrap();
+                    assert!(store.accept_organization_moves(workspace.clone(), plan, 0, || true).await.is_err());
+                    store.accept_organization_moves(workspace.clone(), plan, 1, || true).await.unwrap();
+                    let accepted = store.read_organization(workspace.clone(), Some(plan)).await.unwrap().unwrap();
+                    assert_eq!(accepted["revision"], 2);
+                    let accepted = accepted["rows"].as_array().unwrap();
+                    assert_eq!(accepted.iter().map(|row| row["decision"].as_str().unwrap()).collect::<Vec<_>>(), ["accepted", "pending", "rejected", "pending"]);
+                    let searchable = store.search_candidates(Some(Uuid::parse_str(&workspace).unwrap()), "launch").await.unwrap();
+                    assert_eq!(searchable.len(), 2);
+                    let held = Uuid::parse_str(rows[1]["file"].as_str().unwrap()).unwrap();
+                    assert!(!searchable.iter().any(|file| file.id == held || file.id == excluded));
+                    #[cfg(target_os = "macos")]
+                    {
+                        use crate::execution::contracts::{Action, Binding, Request};
+                        let lease = Arc::new(device.mutation_lease(scope.scope, generation).unwrap());
+                        let apply = Uuid::new_v4();
+                        assert_eq!(crate::commands::execution::execute_fixture(&store, &lease, apply, Request {
+                            binding: Binding {scope_id: scope.scope, listing_generation: generation},
+                            request_id: Uuid::new_v4(),
+                            action: Action::Apply {plan_id: plan, edit_revision: 2},
+                        }).await.unwrap(), "completed");
+                        assert_eq!(std::fs::read(directory.join("Launch/launch-review.txt")).unwrap(), b"test bytes");
+                        assert!(!directory.join(rows[0]["name"].as_str().unwrap()).exists());
+                        for row in &rows[1..] {
+                            assert_eq!(std::fs::read(directory.join(row["name"].as_str().unwrap())).unwrap(), b"test bytes");
+                        }
+                        assert_eq!(std::fs::read_dir(directory.join("Launch")).unwrap().count(), 1);
+                    }
+                    return;
+                }
                 let stages = store.read(move |db| {
                     Ok(db.query_row("SELECT count(*) FROM organization_steps s JOIN inference_attempts a ON a.organization_step_id=s.id WHERE s.run_id=?1 AND s.state='validated' AND a.accounting_state='reconciled'
                         AND (s.kind NOT IN ('direct','taxonomy') OR json_extract(s.output_json,'$.folders[0].id')='g1')",
@@ -1269,7 +1655,7 @@ mod tests {
                     let continued = tokio::spawn({
                         let store = store.clone();
                         let scope = scope.clone();
-                        async move { generate(&store, scope, child_id, child, graph, &Fake { invalid: false }, None, Some(id)).await }
+                        async move { generate(&store, scope, child_id, child, graph, &Fake { invalid: false, decision: FixtureDecision::Place }, None, Some(id)).await }
                     });
                     for _ in 0..requests {
                         loop {
@@ -1352,6 +1738,154 @@ mod tests {
 }
 
 impl Prepared {
+    fn bind_existing(
+        folders: &mut Vec<Value>,
+        probe: &CatalogResource,
+        parts: &[String],
+    ) -> Option<String> {
+        if parts.is_empty() || parts.len() > 16 {
+            return None;
+        }
+        let mut added = Vec::new();
+        let mut parent: Option<String> = None;
+        for (index, name) in parts.iter().enumerate() {
+            if !model::destination_folder_name(name) {
+                return None;
+            }
+            let path = parts[..=index]
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            let crate::device::Destination::Directory(identity) =
+                probe.probe_destination(&path).ok()?
+            else {
+                return None;
+            };
+            let sibling = folders.iter().chain(&added).find(|folder: &&Value| {
+                folder["parent"].as_str() == parent.as_deref()
+                    && folder["name"]
+                        .as_str()
+                        .is_some_and(|old| model::name_key(old) == model::name_key(name))
+            });
+            if let Some(existing) = sibling {
+                if existing["kind"] != "existing"
+                    || existing["name"] != *name
+                    || existing["identity"] != json!(identity)
+                {
+                    return None;
+                }
+                parent = existing["id"].as_str().map(str::to_owned);
+            } else {
+                if folders.len() + added.len() >= 128 {
+                    return None;
+                }
+                let id = Uuid::new_v4().to_string();
+                added.push(json!({"id":id,"parent":parent,"name":name,"kind":"existing","origin":"base","identity":identity}));
+                parent = Some(id);
+            }
+        }
+        folders.extend(added);
+        parent
+    }
+
+    pub fn add_context(
+        &mut self,
+        directories: Vec<(Vec<String>, crate::device::mutation::Parents)>,
+    ) {
+        let Some((probe, _)) = self.sources.first() else {
+            return;
+        };
+        let mut paths = self
+            .current_parents
+            .values()
+            .filter(|path| !path.is_empty())
+            .cloned()
+            .collect::<Vec<_>>();
+        paths.sort();
+        paths.dedup();
+        let cues = self
+            .cards
+            .iter()
+            .flat_map(|card| {
+                ["topic", "semanticType", "nameCue"]
+                    .into_iter()
+                    .filter_map(|field| card[field].as_str().map(str::to_lowercase))
+            })
+            .collect::<HashSet<_>>();
+        let mut other = directories;
+        other.retain(|(path, _)| {
+            path.last().is_some_and(|name| {
+                let label = name.to_lowercase();
+                !label.is_empty()
+                    && cues
+                        .iter()
+                        .any(|cue| !cue.is_empty() && (cue.contains(&label) || label.contains(cue)))
+            })
+        });
+        other.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut verified_candidates = paths
+            .into_iter()
+            .map(|path| (path, None))
+            .collect::<Vec<_>>();
+        verified_candidates.extend(other.into_iter().map(|(path, proofs)| (path, Some(proofs))));
+        let mut model_by_path = HashMap::new();
+        for (path, proofs) in verified_candidates {
+            if self.locked.len() >= 64 {
+                break;
+            }
+            if path.is_empty()
+                || path.len() > 16
+                || path.iter().any(|name| name.len() > 64 || private(name))
+            {
+                continue;
+            }
+            let missing = (1..=path.len())
+                .filter(|&i| !model_by_path.contains_key(&path[..i]))
+                .count();
+            if self.locked.len() + missing > 64 {
+                continue;
+            }
+            if let Some(proofs) = proofs {
+                let names = path.iter().map(String::as_str).collect::<Vec<_>>();
+                if probe.folder_proofs(&names).ok().as_ref() != Some(&proofs) {
+                    continue;
+                }
+            }
+            for index in 1..=path.len() {
+                if model_by_path.contains_key(&path[..index]) {
+                    continue;
+                }
+                let Some(id) = Self::bind_existing(&mut self.frozen, probe, &path[..index]) else {
+                    break;
+                };
+                let alias =
+                    if let Some(known) = self.locked.iter().find(|node| node["durable"] == id) {
+                        known["id"].as_str().unwrap_or_default().to_owned()
+                    } else {
+                        let alias = format!("e{}", self.locked.len() + 1);
+                        let parent = model_by_path.get(&path[..index - 1]);
+                        self.locked
+                            .push(json!({"id":alias,"name":path[index-1],"parent":parent,
+                        "rule":"Existing folder","durable":id}));
+                        alias
+                    };
+                model_by_path.insert(path[..index].to_vec(), alias);
+            }
+        }
+        for card in &mut self.cards {
+            if let Some(path) = card["ref"]
+                .as_str()
+                .and_then(|alias| self.current_parents.get(alias))
+            {
+                if path.is_empty() {
+                    card["parentRef"] = json!("root");
+                } else if let Some(id) = model_by_path.get(path) {
+                    card["parentRef"] = json!(id);
+                }
+            }
+        }
+    }
+
     pub async fn inherit(
         &mut self,
         store: &Store,
@@ -1362,7 +1896,20 @@ impl Prepared {
             .read_organization(workspace.into(), Some(base))
             .await
             .map_err(|_| "persistenceUnavailable")?
-            .filter(|v| v["approved"] == true)
+            .filter(|v| {
+                v["approved"] == true
+                    || (v["partial"] == false
+                        && v["rows"].as_array().is_some_and(|rows| {
+                            rows.iter()
+                                .any(|row| row["kind"] == "keep" || row["kind"] == "inherited")
+                                && rows.iter().all(|row| {
+                                    matches!(
+                                        row["kind"].as_str(),
+                                        Some("keep" | "held" | "inherited")
+                                    )
+                                })
+                        }))
+            })
             .ok_or("planUnknown")?;
         let prior = store
             .organization_base_provenance(base)
@@ -1387,7 +1934,7 @@ impl Prepared {
             let mut parts = vec![folder["name"].as_str().ok_or("invalidPlan")?];
             let mut cursor = folder["parent"].as_str();
             while let Some(id) = cursor {
-                if parts.len() == 3 {
+                if parts.len() == 16 {
                     return Err("invalidPlan");
                 }
                 let parent = by_id.get(id).ok_or("invalidPlan")?;
@@ -1437,8 +1984,7 @@ impl Prepared {
                     copy["kind"] = json!("existing");
                     copy["identity"] = json!(identity);
                 }
-                crate::device::Destination::Missing
-                    if folder["kind"] == "create" && !created.contains_key(id) => {}
+                crate::device::Destination::Missing => continue,
                 _ => continue,
             }
             retained.insert(id);
@@ -1460,23 +2006,43 @@ impl Prepared {
             .collect::<HashMap<_, _>>();
         let mut protected = HashSet::new();
         for row in saved["rows"].as_array().into_iter().flatten() {
-            if !matches!(row["decision"].as_str(), Some("accepted" | "rejected")) {
+            let keep = saved["partial"] == false
+                && matches!(row["kind"].as_str(), Some("keep" | "inherited"));
+            if !keep && !matches!(row["decision"].as_str(), Some("accepted" | "rejected")) {
                 continue;
             }
             let id = row["file"].as_str().ok_or("invalidPlan")?;
             let Some(member) = members.get_mut(id) else {
                 continue;
             };
+            let Some((receipt, path)) = prior.get(id) else {
+                continue;
+            };
             if !member
                 .result
-                .is_some_and(|result| prior.get(id).is_some_and(|old| *old == result.to_string()))
+                .is_some_and(|result| *receipt == result.to_string())
             {
                 continue;
             }
             let relocated =
                 row["decision"] == "accepted" && settled.get(id) == Some(&member.version);
-            if !relocated && row["version"] != member.version {
-                continue;
+            if !relocated {
+                if row["decision"] == "accepted" || row["version"] != member.version {
+                    continue;
+                }
+                let observed = self.current_parents.get(&member.alias).map(|parents| {
+                    parents
+                        .iter()
+                        .cloned()
+                        .chain([member.name.clone()])
+                        .collect::<Vec<_>>()
+                });
+                let saved_path = path
+                    .as_deref()
+                    .and_then(|path| serde_json::from_str::<Vec<String>>(path).ok());
+                if observed.is_none() || observed != saved_path {
+                    continue;
+                }
             }
             if row["decision"] == "accepted"
                 && row["folder"]
@@ -1486,6 +2052,9 @@ impl Prepared {
                 continue;
             }
             let mut inherited = row.clone();
+            if relocated || keep {
+                inherited["decision"] = json!("pending");
+            }
             if relocated {
                 inherited["stem"] = Value::Null;
                 inherited["useStem"] = json!(false);

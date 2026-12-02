@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { Box, CircleCheck } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { Failure, InferenceOutcome } from "../application/contracts";
-import { diagnosticInput } from "../application/diagnostic-input";
 import type {
   CredentialSettings,
   CredentialStatus,
@@ -20,6 +20,8 @@ const messages: Partial<Record<Failure["code"], string>> = {
   authentication: "Meta rejected the API key.",
   accessDenied: "This project does not have access to Muse Ember.",
   rateLimited: "Meta rate-limited the request.",
+  network: "Could not reach Meta. Check your connection and try again.",
+  providerUnavailable: "Meta is temporarily unavailable. Try again shortly.",
   timeout: "The request timed out. Meta may still have processed it.",
   cancelled: "Request cancelled locally. Meta may still have processed it.",
   outputExhausted: "The model reached its output budget.",
@@ -34,7 +36,7 @@ const messages: Partial<Record<Failure["code"], string>> = {
   staleSession: "Reopen Settings and try again.",
 };
 
-function explain(error: Failure): string {
+export function explainCredentialFailure(error: Failure): string {
   const message =
     messages[error.code] ?? "The provider operation could not be completed.";
   return error.retryAfterSeconds == null
@@ -68,18 +70,22 @@ export function InferencePanel({
   model,
   diagnostics = false,
 }: {
-  provider: InferenceProvider;
+  provider?: InferenceProvider;
   credentials: CredentialSettings;
   visible: boolean;
   model: string;
   diagnostics?: boolean;
 }) {
-  const [session] = useState(() => createInferenceSession(provider));
+  const session = useMemo(
+    () => (provider ? createInferenceSession(provider) : undefined),
+    [provider],
+  );
   const [editing, setEditing] = useState(false);
   const [showDraft, setShowDraft] = useState(false);
   const [confirmCheck, setConfirmCheck] = useState(false);
   const [status, setStatus] = useState<CredentialStatus>();
   const [busy, setBusy] = useState<"credential" | "inference" | undefined>();
+  const [validated, setValidated] = useState<boolean>();
   const [message, setMessage] = useState("");
   const [outcome, setOutcome] = useState<InferenceOutcome>();
   const [usage, setUsage] = useState(emptyUsage);
@@ -100,7 +106,7 @@ export function InferencePanel({
       ) {
         timer = window.setTimeout(() => void initialize(attemptsLeft - 1), 100);
       } else {
-        setMessage(explain(current.error));
+        setMessage(explainCredentialFailure(current.error));
       }
     }
     void initialize(10);
@@ -112,7 +118,7 @@ export function InferencePanel({
       setConfirmCheck(false);
     };
   }, [credentials, visible]);
-  useEffect(() => () => session.invalidate(), [session]);
+  useEffect(() => () => session?.invalidate(), [session]);
 
   function editKey() {
     setEditing(true);
@@ -131,7 +137,7 @@ export function InferencePanel({
   async function refresh() {
     const current = await credentials.status();
     if (current.ok) setStatus(current.value);
-    else setMessage(explain(current.error));
+    else setMessage(explainCredentialFailure(current.error));
     return current;
   }
 
@@ -152,11 +158,24 @@ export function InferencePanel({
           : await credentials.remove();
       if (result.ok) {
         setOutcome(undefined);
+        setValidated(action === "save" ? true : undefined);
         closeEditor();
       } else {
-        setMessage(explain(result.error));
+        setMessage(explainCredentialFailure(result.error));
       }
       await refresh();
+    } finally {
+      setBusy(undefined);
+    }
+  }
+
+  async function validateSaved() {
+    setBusy("credential");
+    setMessage("");
+    try {
+      const result = await credentials.validate();
+      setValidated(result.ok);
+      if (!result.ok) setMessage(explainCredentialFailure(result.error));
     } finally {
       setBusy(undefined);
     }
@@ -188,17 +207,20 @@ export function InferencePanel({
   }
 
   async function checkConnection() {
-    if (busy) return;
+    if (!import.meta.env.DEV || !session || busy) return;
     setConfirmCheck(false);
     setBusy("inference");
     setMessage("");
     setOutcome(undefined);
     try {
+      const { diagnosticInput } =
+        await import("../application/diagnostic-input");
       const result = await session.run(diagnosticInput("text"));
       if (result) {
         setUsage(result.usage);
         setOutcome(result.outcome);
-        if (!result.outcome.ok) setMessage(explain(result.outcome.error));
+        if (!result.outcome.ok)
+          setMessage(explainCredentialFailure(result.outcome.error));
       }
       await refresh();
     } finally {
@@ -223,14 +245,111 @@ export function InferencePanel({
   const canEdit = status && status.source !== "environment";
 
   return (
-    <section className="provider-panel" aria-label="Meta provider">
+    <section
+      className="provider-panel settings-section"
+      aria-labelledby="settings-model-title"
+    >
       <div className="provider-heading">
-        <h3>Meta Model API</h3>
+        <h3 id="settings-model-title">
+          <Box aria-hidden="true" />
+          Model &amp; API
+        </h3>
         {diagnostics && <span>{model}</span>}
       </div>
+      {visible && editing && canEdit ? (
+        <form
+          className="credential-form"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void update("save");
+          }}
+        >
+          <div className="key-controls">
+            <label htmlFor="replacement-meta-key">API key</label>
+            <div className="settings-key-field">
+              <input
+                id="replacement-meta-key"
+                type={showDraft ? "text" : "password"}
+                ref={keyField}
+                autoComplete="new-password"
+                spellCheck={false}
+                required
+                maxLength={1024}
+                disabled={Boolean(busy)}
+                autoFocus
+              />
+              <button
+                className="provider-icon"
+                type="button"
+                aria-label={showDraft ? "Hide key" : "Show key"}
+                title={showDraft ? "Hide key" : "Show key"}
+                onClick={() => setShowDraft(!showDraft)}
+              >
+                <Icon name={showDraft ? "hide" : "show"} />
+              </button>
+              <button
+                className="provider-icon"
+                type="submit"
+                aria-label="Save key"
+                title="Save key"
+                disabled={Boolean(busy)}
+              >
+                Save
+              </button>
+              <button
+                className="provider-icon"
+                type="button"
+                aria-label="Cancel editing"
+                title="Cancel editing"
+                disabled={Boolean(busy)}
+                onClick={closeEditor}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </form>
+      ) : (
+        <div className="key-controls">
+          <label htmlFor="masked-meta-key">API key</label>
+          <div className="settings-key-field">
+            <input
+              id="masked-meta-key"
+              className="masked-key"
+              aria-label={configured ? "Stored API key is masked" : "API key"}
+              readOnly
+              type="password"
+              placeholder={configured ? "••••••••••••••••" : "Enter a key"}
+            />
+            {canEdit && (
+              <button
+                className="provider-icon"
+                aria-label={configured ? "Edit key" : "Add key"}
+                title={configured ? "Edit key" : "Add key"}
+                disabled={Boolean(busy)}
+                onClick={editKey}
+              >
+                <Icon name={configured ? "edit" : "add"} />
+              </button>
+            )}
+            {status?.source === "secureStore" && (
+              <button
+                className="provider-icon"
+                aria-label="Remove key"
+                title="Remove key"
+                disabled={Boolean(busy)}
+                onClick={() => void update("remove")}
+              >
+                <Icon name="remove" />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
       <div className="key-health">
         <span
           className="key-health-label"
+          data-configured={configured && !diagnostics && validated !== false}
           role="status"
           data-health={
             busy === "inference"
@@ -239,20 +358,42 @@ export function InferencePanel({
                 ? "healthy"
                 : effectiveOutcome
                   ? "failed"
-                  : "unknown"
+                  : validated === false
+                    ? "failed"
+                    : "unknown"
           }
         >
-          <span className="key-health-dot" aria-hidden="true" />
+          {configured && !diagnostics && validated !== false ? (
+            <CircleCheck className="key-configured-icon" aria-hidden="true" />
+          ) : (
+            <span className="key-health-dot" aria-hidden="true" />
+          )}
           {diagnostics
             ? health
             : configured
-              ? "Configured"
+              ? validated === true
+                ? "Connected"
+                : validated === false
+                  ? "Last check failed"
+                  : "Configured"
               : status
                 ? "No API key configured"
                 : message
                   ? "Status unavailable"
                   : "Checking…"}
         </span>
+        {configured && !diagnostics && (
+          <button
+            className="provider-icon settings-validate"
+            type="button"
+            aria-label="Validate key"
+            title="Validate key"
+            disabled={Boolean(busy) || editing}
+            onClick={() => void validateSaved()}
+          >
+            <Icon name="refresh" />
+          </button>
+        )}
         {diagnostics && (
           <button
             className="provider-icon"
@@ -268,99 +409,13 @@ export function InferencePanel({
             }
             disabled={busy === "credential" || Boolean(visible && editing)}
             onClick={() =>
-              busy === "inference" ? session.cancel() : void requestCheck()
+              busy === "inference" ? session?.cancel() : void requestCheck()
             }
           >
             <Icon name={busy === "inference" ? "close" : "refresh"} />
           </button>
         )}
       </div>
-      {visible && editing && canEdit ? (
-        <form
-          className="credential-form"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void update("save");
-          }}
-        >
-          <div className="key-controls">
-            <label htmlFor="replacement-meta-key">API key</label>
-            <input
-              id="replacement-meta-key"
-              type={showDraft ? "text" : "password"}
-              ref={keyField}
-              autoComplete="new-password"
-              spellCheck={false}
-              required
-              maxLength={1024}
-              disabled={Boolean(busy)}
-              autoFocus
-            />
-            <button
-              className="provider-icon"
-              type="button"
-              aria-label={showDraft ? "Hide key" : "Show key"}
-              title={showDraft ? "Hide key" : "Show key"}
-              onClick={() => setShowDraft(!showDraft)}
-            >
-              <Icon name={showDraft ? "hide" : "show"} />
-            </button>
-            <button
-              className="provider-icon"
-              type="submit"
-              aria-label="Save key"
-              title="Save key"
-              disabled={Boolean(busy)}
-            >
-              Save
-            </button>
-            <button
-              className="provider-icon"
-              type="button"
-              aria-label="Cancel editing"
-              title="Cancel editing"
-              disabled={Boolean(busy)}
-              onClick={closeEditor}
-            >
-              Cancel
-            </button>
-          </div>
-        </form>
-      ) : (
-        <div className="key-controls">
-          <label htmlFor="masked-meta-key">API key</label>
-          <input
-            id="masked-meta-key"
-            className="masked-key"
-            aria-label={configured ? "Stored API key is masked" : "API key"}
-            readOnly
-            type="password"
-            placeholder={configured ? "••••••••••••" : "Enter a key"}
-          />
-          {canEdit && (
-            <button
-              className="provider-icon"
-              aria-label={configured ? "Edit key" : "Add key"}
-              title={configured ? "Edit key" : "Add key"}
-              disabled={Boolean(busy)}
-              onClick={editKey}
-            >
-              <Icon name={configured ? "edit" : "add"} />
-            </button>
-          )}
-          {status?.source === "secureStore" && (
-            <button
-              className="provider-icon"
-              aria-label="Remove key"
-              title="Remove key"
-              disabled={Boolean(busy)}
-              onClick={() => void update("remove")}
-            >
-              <Icon name="remove" />
-            </button>
-          )}
-        </div>
-      )}
       {confirmCheck && visible && !editing && (
         <div className="key-check-confirm">
           <p>

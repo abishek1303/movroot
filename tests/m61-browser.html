@@ -9,16 +9,172 @@
     <div id="root"></div>
     <script>
       const generation = "7843be3d-30b1-47c6-afbb-925aa87685c7";
-      const files = Array.from({ length: 10_000 }, (_, i) => ({
-        fileId: "fixture-" + i,
-        displayName: "Synthetic " + String(i + 1).padStart(5, "0") + ".txt",
-        extension: "txt",
-        parentPath: i < 100 ? ["Archive", "2025"] : [],
-        sizeBytes: 4096,
-      }));
+      let discoveryRuns = 0;
+      const root = "ce04c721-4f09-401f-9b33-ad27cd8274bd";
+      const archive = "412ea55a-768d-43e3-a206-c32f97b9bee0";
+      const year = "4f1087be-2c23-47c1-a493-73d27c77e5d0";
+      const empty = "822a8d88-04c9-401f-9b33-0ce744134375";
+      const directories = [
+        { id: root, parentId: null, name: "Workspace", selectable: true },
+        { id: archive, parentId: root, name: "Archive", selectable: true },
+        { id: year, parentId: archive, name: "2025", selectable: true },
+        { id: empty, parentId: root, name: "Empty folder", selectable: true },
+      ];
+      const lifecycle = location.hash === "#analysis-lifecycle";
+      const fixtureRestarted =
+        lifecycle && sessionStorage.getItem("analysis-lifecycle") === "restart";
+      const scale = location.hash === "#scale";
+      const distributionExtensions = [
+        "png",
+        "jpg",
+        "mp3",
+        "mp4",
+        "pdf",
+        "docx",
+        "txt",
+        "pptx",
+        "xlsx",
+        "csv",
+        "json",
+        "xml",
+        "rs",
+        "sh",
+        "YAML",
+        "toml",
+        "ini",
+        "py",
+        "zip",
+        "bin",
+      ];
+      const files = Array.from(
+        { length: scale ? 308_454 : lifecycle ? 4 : 10_000 },
+        (_, i) => {
+          const distribution = location.hash === "#distribution";
+          const named = distribution && i === 116;
+          const extension = distribution
+            ? distributionExtensions[i % distributionExtensions.length]
+            : "txt";
+          return {
+            fileId: "fixture-" + i,
+            displayName: named
+              ? ".env.local"
+              : "Synthetic " + String(i + 1).padStart(5, "0") + "." + extension,
+            extension: named ? "local" : extension,
+            parentPath: i < 100 ? ["Archive", "2025"] : [],
+            parentId: i < 100 ? year : root,
+            sizeBytes: 4096,
+          };
+        },
+      );
+      const exclusions = {
+        file: new Set(),
+        folder: new Set(),
+        proposalFile: new Set(),
+      };
+      const scanScenario = [
+        "#progress",
+        "#cancel-scan",
+        "#failed-scan",
+        "#scale",
+        "#analysis-cancel",
+        "#layout",
+        "#layout-reduced",
+      ].includes(location.hash);
+      let sendDiscovery;
+      let finishDiscovery;
+      let rejectDiscovery;
+      let cacheCalls = 0;
+      let listingPages = 0;
+      let cancelRequested = false;
+      let finishAnalysis;
+      let cancelledAnalysis = false;
+      const completeDiscovery = (streamed = false) => ({
+        status: "complete",
+        examined: files.length,
+        unavailable: 0,
+        files: files.slice(0, 256),
+        generation,
+        ...(files.length > 256 ? { nextOffset: 256 } : { directories }),
+        ...(streamed && {
+          fileCount: files.length,
+          streamedDirectoryCount: directories.length,
+        }),
+      });
+      let submitted;
+      let lifecycleRun = 0;
+      let wasBusy = false;
+      let approvedRetries;
+      let restorationCalls = 0;
+      const activeBinding = (runId = generation) => ({
+        sessionId: generation,
+        scopeId: "fixture",
+        listingGeneration: generation,
+        runId,
+      });
+      function lifecycleUpdate(binding, offset, states, terminal = true) {
+        return {
+          binding,
+          phase: terminal ? "terminal" : "running",
+          reason: null,
+          cursor: states.length,
+          highWater: states.length,
+          finalSequence: terminal ? states.length : null,
+          counts: {},
+          rows: states.map(([state, error], index) => {
+            const file = files[offset + index];
+            const analyzed = state === "succeeded" || state === "reused";
+            return {
+              sequence: index + 1,
+              fileId: file.fileId,
+              state,
+              entry:
+                state === "excluded"
+                  ? {
+                      fileId: file.fileId,
+                      status: "excluded",
+                      name: file.displayName,
+                      extension: file.extension,
+                      error,
+                    }
+                  : null,
+              error: error ?? null,
+              receipt: analyzed ? generation : null,
+              result: analyzed ? savedAnalysis : null,
+            };
+          }),
+          candidates: [],
+        };
+      }
+      let proposed;
+      let registered = false;
+      const savedAnalysis = {
+        presentation: "document",
+        semanticType: "Project notes",
+        summary: "Synthetic project notes.",
+        observations: [],
+        tags: [],
+        entities: [],
+        topic: "Fixture project",
+        likelyPurpose: null,
+        suggestedStem: null,
+        sensitivity: [],
+        uncertainty: [],
+      };
+      function assertRegistered() {
+        if (!registered) throw Error("Analyze did not authorize Library sync");
+      }
       window.__TAURI_INTERNALS__ = {
-        invoke: async (command, { request } = {}) => {
+        transformCallback: () => 1,
+        unregisterCallback: () => {},
+        invoke: async (
+          command,
+          { request, onProgress, binding, afterSequence } = {},
+        ) => {
           switch (command) {
+            case "restore_active_workspace":
+            case "preview_file_analysis_continuation":
+              restorationCalls++;
+              throw Error("Foreground restoration attempted");
             case "select_device_scope":
               return {
                 status: "selected",
@@ -29,20 +185,26 @@
                 },
               };
             case "discover_device_files":
-              return {
-                status: "complete",
-                examined: files.length,
-                unavailable: 0,
-                files: files.slice(0, 256),
-                generation,
-                nextOffset: 256,
-              };
+              discoveryRuns++;
+              if (scanScenario) {
+                sendDiscovery = (batch) => onProgress.onmessage(batch);
+                return new Promise((resolve, reject) => {
+                  finishDiscovery = (streamed) =>
+                    resolve(completeDiscovery(streamed));
+                  rejectDiscovery = reject;
+                });
+              }
+              return completeDiscovery();
+            case "cancel_device_operation":
+              cancelRequested = true;
+              return null;
             case "read_device_listing_page":
+              listingPages++;
               return {
                 files: files.slice(request.offset, request.offset + 256),
-                ...(request.offset + 256 < files.length && {
-                  nextOffset: request.offset + 256,
-                }),
+                ...(request.offset + 256 < files.length
+                  ? { nextOffset: request.offset + 256 }
+                  : { directories }),
               };
             case "muse_ember_key_status":
               return {
@@ -50,6 +212,138 @@
                 source: "secureStore",
                 remainingDispatches: 10,
               };
+            case "register_library_scope":
+              registered = true;
+              return null;
+            case "workspace_exclusions": {
+              const { change } = request;
+              if (change) {
+                const items = exclusions[change.kind];
+                if (change.excluded) items.add(change.id);
+                else items.delete(change.id);
+              }
+              return {
+                files: [...exclusions.file],
+                folders: [...exclusions.folder],
+                proposalFiles: [...exclusions.proposalFile],
+                excludedFiles: files
+                  .filter(
+                    (file, index) =>
+                      exclusions.file.has(file.fileId) ||
+                      (index < 100 && exclusions.folder.has(archive)),
+                  )
+                  .map((file) => file.fileId),
+              };
+            }
+            case "file_analysis_session":
+              return generation;
+            case "start_file_analysis_run": {
+              if (lifecycle && lifecycleRun === 2 && !wasBusy) {
+                wasBusy = true;
+                throw "busy";
+              }
+              submitted = request.wholeSource
+                ? files
+                    .filter(
+                      (file) =>
+                        !exclusions.file.has(file.fileId) &&
+                        !(
+                          file.parentId === year &&
+                          (exclusions.folder.has(year) ||
+                            exclusions.folder.has(archive))
+                        ),
+                    )
+                    .map((file) => file.fileId)
+                : request.fileIds;
+              assertRegistered();
+              if (lifecycle) {
+                approvedRetries = request.retryIds;
+                lifecycleRun++;
+                return activeBinding(generation.slice(0, -1) + lifecycleRun);
+              }
+              return activeBinding();
+            }
+            case "cancel_file_analysis_run":
+              cancelledAnalysis = true;
+              return null;
+            case "clear_device_scope":
+              return null;
+            case "file_analysis_run_updates":
+              if (lifecycle) {
+                const run = Number(binding.runId.at(-1));
+                if (fixtureRestarted)
+                  return lifecycleUpdate(binding, 0, [
+                    ["reused"],
+                    ["excluded", "unsupportedResource"],
+                    ["reused"],
+                    ["reused"],
+                  ]);
+                if (run === 1)
+                  return lifecycleUpdate(binding, 0, [
+                    ["failed", "transportError"],
+                    ["skipped"],
+                    ["skipped"],
+                    ["skipped"],
+                  ]);
+                if (run === 2) {
+                  if (afterSequence) {
+                    await new Promise((resolve) => {
+                      finishAnalysis = resolve;
+                    });
+                    return lifecycleUpdate(binding, 0, [
+                      ["reused"],
+                      ["excluded", "unsupportedResource"],
+                      ["reused"],
+                      ["reused"],
+                    ]);
+                  }
+                  return lifecycleUpdate(
+                    binding,
+                    0,
+                    [["reused"], ["excluded", "unsupportedResource"]],
+                    false,
+                  );
+                }
+                if (run === 3)
+                  return lifecycleUpdate(binding, 2, [
+                    ["succeeded"],
+                    ["failed", "retryRequired"],
+                  ]);
+                return lifecycleUpdate(binding, 3, [["succeeded"]]);
+              }
+              if (location.hash === "#analysis-cancel" && !cancelledAnalysis)
+                await new Promise((resolve) => {
+                  finishAnalysis = resolve;
+                });
+              return {
+                binding: {
+                  sessionId: generation,
+                  scopeId: "fixture",
+                  listingGeneration: generation,
+                  runId: generation,
+                },
+                phase: "terminal",
+                reason: null,
+                cursor: 2,
+                highWater: 2,
+                finalSequence: 2,
+                counts: {},
+                rows: files.slice(101, 103).map((file, index) => ({
+                  sequence: index + 1,
+                  fileId: file.fileId,
+                  state: "reused",
+                  entry: null,
+                  error: null,
+                  receipt: generation,
+                  result: savedAnalysis,
+                })),
+                candidates: [],
+              };
+            case "read_organization_workspace":
+              return null;
+            case "start_organization_run":
+              proposed = request.selected;
+              throw "cancelled";
             case "file_analysis_usage":
               return {
                 input: 0,
@@ -66,7 +360,12 @@
             case "load_file_analysis_cache":
               return { entries: [], examined: request.fileIds.length };
             case "file_analysis_cache_candidates":
+              cacheCalls++;
+              if (!request.fileIds.length || request.fileIds.length > 256)
+                throw Error("Unbounded cache probe");
               return [];
+            case "library_files":
+              return { rows: [], count: 0 };
             case "read_workspace_history":
               return { rows: [], next: null };
             default:
@@ -76,11 +375,12 @@
       };
       (async () => {
         const wait = async (ready) => {
+          const origin = new Error().stack;
           for (let i = 0; i < 100; i++) {
             if (ready()) return;
             await new Promise((r) => setTimeout(r, 30));
           }
-          throw Error("Timed out");
+          throw Error("Timed out " + origin);
         };
         const button = (text) =>
           [...document.querySelectorAll("button")].find(
@@ -92,7 +392,10 @@
           if (!value) throw Error(message);
         };
         const searchFor = (value) => {
-          const search = document.querySelector('input[type="search"]');
+          const search = document.querySelector(
+            '.discover-stage input[type="search"]',
+          );
+          search.focus({ preventScroll: true });
           Object.getOwnPropertyDescriptor(
             HTMLInputElement.prototype,
             "value",
@@ -101,40 +404,427 @@
         };
         try {
           await wait(() => button("Choose folder"));
+          if (lifecycle) {
+            await new Promise((resolve) => setTimeout(resolve, 650));
+            assert(
+              button("Choose folder") && !discoveryRuns && !restorationCalls,
+              "Startup reopened a previous workspace",
+            );
+          }
           button("Choose folder").click();
+          if (lifecycle) {
+            const analyze = () =>
+              document.querySelector(".analysis-cta button.primary");
+            const ring = () =>
+              document
+                .querySelector(".analysis-ring")
+                ?.getAttribute("aria-label");
+            const organize = () =>
+              document.querySelector('[aria-label="Organize analyzed files"]');
+            await wait(() => analyze() && !analyze().disabled);
+            assert(
+              !cacheCalls && !restorationCalls,
+              "Discovery probed foreground restoration",
+            );
+            analyze().click();
+            if (fixtureRestarted) {
+              await wait(() => organize() && ring() === "Analyzed: 3 of 4");
+              assert(
+                lifecycleRun === 1 && approvedRetries.length === 0,
+                "Cached results required a paid retry",
+              );
+              sessionStorage.removeItem("analysis-lifecycle");
+            } else {
+              await wait(
+                () => button("Retry analysis") && ring() === "Failed: 0 of 4",
+              );
+              button("Retry analysis").click();
+              await wait(
+                () =>
+                  finishAnalysis && ring() === "Processed: 2 of 4, 50 percent",
+              );
+              button("Cancel analysis").click();
+              await wait(
+                () =>
+                  button("Resume analysis") && ring() === "Interrupted: 1 of 4",
+              );
+              button("Resume analysis").click();
+              finishAnalysis();
+              await wait(() => organize() && ring() === "Analyzed: 2 of 4");
+              assert(
+                wasBusy && submitted.length === 2,
+                "Resume did not wait and retain the verified cohort",
+              );
+              assert(
+                !document.body.innerText.includes("settling"),
+                "Internal scheduler state was shown",
+              );
+              button("Retry analysis").click();
+              await wait(() =>
+                document
+                  .querySelector("dialog[open]")
+                  ?.textContent.includes("another charge"),
+              );
+              document.querySelector("dialog[open] button.primary").click();
+              await wait(() => organize() && ring() === "Analyzed: 3 of 4");
+              assert(
+                approvedRetries.length === 1 &&
+                  approvedRetries[0] === files[3].fileId,
+                "Paid retry targeted the wrong files",
+              );
+              sessionStorage.setItem("analysis-lifecycle", "restart");
+              location.reload();
+              return;
+            }
+            document.title = "PASS · fresh startup and Analyze lifecycle";
+            return;
+          }
+          if (scanScenario) {
+            await wait(() => sendDiscovery && row("Synthetic workspace"));
+            const analyze = () =>
+              document.querySelector(".analysis-cta button.primary");
+            const footer = () => document.querySelector(".workflow-footer");
+            const tree = () => document.querySelector(".explorer-viewport");
+            const count = () =>
+              footer().querySelector(".workflow-folder-size").textContent;
+            assert(
+              analyze()?.disabled &&
+                analyze().querySelector(".workflow-spinner"),
+              "Analyze did not indicate discovery",
+            );
+            assert(
+              footer().querySelector('[aria-label="Cancel scan"]'),
+              "Cancel scan is outside the footer",
+            );
+            assert(
+              count().includes("0 files") && !row("Archive"),
+              "Initial tree is not just the known root",
+            );
+            sendDiscovery({
+              directories: directories.slice(0, 3),
+              files: files.slice(100, 290),
+            });
+            await wait(
+              () =>
+                row("Archive") &&
+                count().includes("190 files") &&
+                count().includes("760 KB"),
+            );
+            const reduced = location.hash === "#layout-reduced";
+            const firstFile = row(files[100].displayName);
+            assert(
+              reduced
+                ? !firstFile.style.transform
+                : row("Archive").style.transform &&
+                    Number(row("Archive").style.opacity) < 1 &&
+                    firstFile.style.transform,
+              "Discover did not respect the insertion motion preference",
+            );
+            if (location.hash.startsWith("#layout")) {
+              await wait(() => !firstFile.style.transform);
+              sendDiscovery({ directories: directories.slice(3), files: [] });
+              await wait(() => row("Empty folder"));
+              assert(
+                row(files[100].displayName) === firstFile,
+                "Existing file row remounted when a folder arrived",
+              );
+              assert(
+                reduced
+                  ? !firstFile.style.transform
+                  : firstFile.style.transform,
+                "Existing row did not settle into its new position",
+              );
+              await wait(() => !firstFile.style.transform);
+              document.title = "PASS · M6.1 browser acceptance";
+              return;
+            }
+            assert(
+              !cacheCalls,
+              "Discovery attempted to restore saved analysis",
+            );
+            const nav = (label) =>
+              [...document.querySelectorAll(".app-nav button")].find(
+                (b) => b.textContent.trim() === label,
+              );
+            if (scale || location.hash === "#analysis-cancel") {
+              for (const label of [
+                "Search",
+                "Library",
+                "History",
+                "Organize",
+              ]) {
+                nav(label).click();
+                await wait(
+                  () => nav(label).getAttribute("aria-current") === "page",
+                );
+              }
+              document.querySelector('[aria-label="Settings"]').click();
+              await wait(() => document.querySelector("#settings-panel"));
+              nav("Organize").click();
+              await wait(() => !document.querySelector(".workspace").hidden);
+              for (let i = 0; i < files.length; i += 256) {
+                const batch = files
+                  .slice(i, i + 256)
+                  .filter((_, offset) => i + offset < 100 || i + offset >= 290);
+                sendDiscovery({
+                  directories: i === 0 ? directories.slice(3) : [],
+                  files: batch,
+                });
+                if (i % 8192 === 0)
+                  await new Promise((resolve) => setTimeout(resolve, 0));
+              }
+              finishDiscovery(true);
+              await wait(() => analyze() && !analyze().disabled);
+              assert(
+                count().includes(files.length.toLocaleString() + " files"),
+                "Incorrect completed count",
+              );
+              assert(
+                !listingPages && !cacheCalls,
+                "Complete stream refetched the listing or probed analysis cache",
+              );
+              assert(
+                document.querySelectorAll(".explorer-row").length < 40,
+                "Large folder mounted too many DOM rows",
+              );
+              if (!scale) {
+                analyze().click();
+                await wait(
+                  () =>
+                    finishAnalysis &&
+                    document.querySelector('[aria-label="Back to Discover"]'),
+                );
+                nav("Search").click();
+                await wait(
+                  () => nav("Search").getAttribute("aria-current") === "page",
+                );
+                nav("Organize").click();
+                document
+                  .querySelector('[aria-label="Back to Discover"]')
+                  .click();
+                await wait(() => button("Stop and go back"));
+                button("Stop and go back").click();
+                await wait(
+                  () => analyze() && !analyze().disabled && cancelledAnalysis,
+                );
+                finishAnalysis();
+                await new Promise((resolve) => setTimeout(resolve, 150));
+                assert(
+                  !document.querySelector(
+                    '[aria-label="Organize analyzed files"]',
+                  ),
+                  "Cancelled analysis overwrote Discover",
+                );
+              }
+              document.title = "PASS · M6.1 browser acceptance";
+              return;
+            }
+            row("Archive").click();
+            await wait(() => row("2025"));
+            row("2025").click();
+            await wait(
+              () => row("2025").getAttribute("aria-expanded") === "true",
+            );
+
+            if (location.hash !== "#progress") {
+              if (location.hash === "#cancel-scan")
+                footer().querySelector('[aria-label="Cancel scan"]').click();
+              else rejectDiscovery("unavailable");
+              await wait(
+                () => !footer().querySelector('[aria-label="Cancel scan"]'),
+              );
+              assert(
+                analyze().disabled && !row("Archive") && !submitted,
+                "An interrupted preview became an analyzable listing",
+              );
+              if (cancelRequested) {
+                finishDiscovery();
+                await new Promise((resolve) => setTimeout(resolve, 80));
+                assert(
+                  analyze().disabled && !row("Archive"),
+                  "Late completion republished cancelled files",
+                );
+              }
+              document.title = "PASS · M6.1 browser acceptance";
+              return;
+            }
+
+            tree().scrollTop = 60 * 34;
+            const anchored = files[157].displayName;
+            await wait(() => row(anchored));
+            sendDiscovery({ directories: [], files: files.slice(0, 52) });
+            await wait(
+              () =>
+                count().includes("242 files") && tree().scrollTop === 112 * 34,
+            );
+            assert(
+              row(anchored),
+              "New rows moved the viewed content out of the viewport",
+            );
+            assert(
+              !submitted && analyze().disabled,
+              "A streamed batch started analysis",
+            );
+            searchFor("Synthetic 00001");
+            await wait(() => row("Synthetic 00001.txt"));
+            assert(
+              !row("Synthetic 00101.txt"),
+              "Search did not filter stream results",
+            );
+            finishDiscovery();
+            await wait(() => analyze() && !analyze().disabled);
+            assert(
+              count().includes("10,000 files"),
+              "Footer did not use the committed catalog listing",
+            );
+            assert(
+              document.querySelector(".discover-stage input[type=search]")
+                .value === "Synthetic 00001",
+              "Scan completion reset the search",
+            );
+            searchFor("");
+            await wait(() => row("Archive") && row("2025"));
+            assert(
+              row("Archive").getAttribute("aria-expanded") === "true" &&
+                row("2025").getAttribute("aria-expanded") === "true",
+              "Scan completion reset expanded folders",
+            );
+            document.title = "PASS · M6.1 browser acceptance";
+            return;
+          }
           await wait(() => row("Archive"));
           assert(!row("2025"), "Archive should start collapsed");
           assert(
             document.querySelectorAll('[role="treeitem"]').length < 40,
             "Tree mounted too many rows",
           );
+          if (location.hash === "#distribution") {
+            const legend = [
+              ...document.querySelectorAll(".distribution-groups > button"),
+            ];
+            const groups = legend.map(
+              (item) => item.querySelector("strong").textContent,
+            );
+            assert(
+              groups.join(", ") === "Media, Documents, Data, Code, Other",
+              "The legend did not show the five display categories in order",
+            );
+            assert(
+              new Set(legend.map((item) => item.dataset.tone)).size === 5 &&
+                legend.every((item) => item.querySelector("svg")),
+              "Legend icons or colors were not distinct",
+            );
+            assert(
+              legend.every(
+                (item, index) =>
+                  item.querySelector("small").textContent.trim() ===
+                  `${[2000, 2000, 2000, 3000, 1000][index].toLocaleString()} · ${[20, 20, 20, 30, 10][index]}%`,
+              ),
+              "File-type counts or percentages were incorrect",
+            );
+            if (window.innerWidth >= 800) {
+              assert(
+                new Set(legend.map((item) => item.offsetTop)).size === 1,
+                "The legend did not fit on one line",
+              );
+            }
+            const segments = [
+              ...document.querySelectorAll("[data-distribution-segment]"),
+            ];
+            assert(
+              segments.map((item) => item.dataset.share).join() ===
+                "0.2,0.2,0.2,0.3,0.1",
+              "The chart did not account for every file once",
+            );
+            legend[3].click();
+            await wait(
+              () => row("Synthetic 00013.rs") && !row("Synthetic 00001.png"),
+            );
+            assert(
+              legend[3].getAttribute("aria-pressed") === "true",
+              "Code did not filter the tree",
+            );
+            legend[4].click();
+            await wait(
+              () => row("Synthetic 00019.zip") && !row("Synthetic 00013.rs"),
+            );
+            assert(
+              !document.querySelector(".distribution dialog[open]"),
+              "Other opened a category breakdown",
+            );
+            document.title = "PASS · M6.1 browser acceptance";
+            return;
+          }
+          if (location.hash === "#keyboard") {
+            assert(
+              document.querySelectorAll(".distribution-groups > button")
+                .length === 1 &&
+                document.querySelector(".distribution-groups strong")
+                  .textContent === "Documents",
+              "The legend displayed an empty category",
+            );
+            const root = row("Synthetic workspace");
+            root.focus();
+            root.dispatchEvent(
+              new KeyboardEvent("keydown", { key: "End", bubbles: true }),
+            );
+            await wait(
+              () => document.activeElement === row("Synthetic 10000.txt"),
+            );
+            assert(
+              document.querySelectorAll('[role="treeitem"]').length < 40,
+              "Tree mounted too many rows at the end",
+            );
+            document.body.dataset.movrootSmoke = "passed";
+            document.title = "PASS · M6.1 browser acceptance";
+            return;
+          }
           assert(
             !document.querySelector('[aria-label="Pages"]'),
             "Discover should have no pager",
           );
 
-          row("Archive").querySelector("input").click();
-          await wait(() =>
-            document
-              .querySelector(".selection-actions")
-              ?.textContent.includes("100 selected"),
+          assert(
+            !document.querySelector(".discover-stage input[type=checkbox]"),
+            "Discover still shows checkboxes",
           );
+          assert(
+            !document.querySelector(".selection-actions"),
+            "Discover still shows a selected-file counter",
+          );
+          row("Archive")
+            .querySelector('[aria-label="Exclude Archive"]')
+            .click();
+          await wait(() => row("Archive").dataset.excluded === "true");
           searchFor("Synthetic 00099");
-          await wait(() => row("Synthetic 00099"));
+          await wait(() => row("Synthetic 00099.txt"));
           assert(
-            row("Synthetic 00099").querySelector("input").checked,
-            "Folder selection was lost during search",
+            row("Synthetic 00099.txt").dataset.excluded === "true",
+            "Descendant lost the folder exclusion during search",
           );
-          row("Synthetic 00099").querySelector("input").click();
+          assert(
+            row("Synthetic 00099.txt").textContent.includes("4 KB"),
+            "Discover no longer shows file sizes",
+          );
+          assert(!row("Synthetic 00101.txt"), "Search did not filter the tree");
+          searchFor("Synthetic 00101");
+          await wait(() => row("Synthetic 00101.txt"));
+          row("Synthetic 00101.txt")
+            .querySelector('[aria-label="Exclude Synthetic 00101.txt"]')
+            .click();
           await wait(
-            () =>
-              row("Synthetic 00099").getAttribute("aria-checked") === "false",
+            () => row("Synthetic 00101.txt").dataset.excluded === "true",
           );
-          assert(
-            row("Archive").getAttribute("aria-checked") === "mixed",
-            "Folder should report partial selection",
+          row("Synthetic 00101.txt")
+            .querySelector('[aria-label="Include Synthetic 00101.txt"]')
+            .click();
+          await wait(() => !row("Synthetic 00101.txt").dataset.excluded);
+          row("Synthetic 00101.txt")
+            .querySelector('[aria-label="Exclude Synthetic 00101.txt"]')
+            .click();
+          await wait(
+            () => row("Synthetic 00101.txt").dataset.excluded === "true",
           );
-
           document.querySelector('button[aria-label="Settings"]').click();
           await wait(() =>
             document
@@ -154,29 +844,84 @@
             .click();
           await wait(() => !document.querySelector(".workspace").hidden);
           assert(
-            row("Synthetic 00099").getAttribute("aria-checked") === "false",
-            "Selection changed after Settings",
+            row("Synthetic 00101.txt").dataset.excluded === "true",
+            "Exclusions changed after Settings",
           );
           assert(
             document.querySelector('input[type="search"]').value ===
-              "Synthetic 00099",
+              "Synthetic 00101",
             "Search changed after Settings",
           );
 
-          searchFor("");
-          await wait(() => row("Synthetic workspace") && !row("2025"));
-          const root = row("Synthetic workspace");
-          root.focus();
-          root.dispatchEvent(
-            new KeyboardEvent("keydown", { key: "End", bubbles: true }),
+          document.querySelector('button[aria-label="Refresh folder"]').click();
+          await wait(
+            () =>
+              discoveryRuns === 2 &&
+              row("Archive") &&
+              document.querySelector('input[type="search"]').value === "",
           );
-          await wait(() => document.activeElement === row("Synthetic 10000"));
           assert(
-            document.querySelectorAll('[role="treeitem"]').length < 40,
-            "Tree mounted too many rows at the end",
+            document.querySelector('input[type="search"]').value === "",
+            "Refresh should create a new scoped listing",
           );
-          searchFor("Synthetic 00099");
-          await wait(() => row("Synthetic 00099"));
+          assert(
+            row("Archive").dataset.excluded === "true",
+            "Folder exclusion was not restored with the listing",
+          );
+          if (location.hash !== "#settings") {
+            searchFor("Synthetic 00102");
+            await wait(() => row("Synthetic 00102.txt"));
+            document.querySelector(".analysis-cta button.primary").click();
+            await wait(() => submitted);
+            assert(
+              submitted.length === 9899,
+              "The full recursive cohort did not exclude just the chosen items",
+            );
+            assert(
+              submitted.includes(files[9999].fileId),
+              "Search limited the analysis cohort",
+            );
+            assert(
+              !submitted.includes(files[0].fileId) &&
+                !submitted.includes(files[100].fileId),
+              "Excluded files were submitted",
+            );
+            const analyzed = () =>
+              [...document.querySelectorAll(".analysis-filename")].find(
+                (item) => item.textContent.trim() === files[101].displayName,
+              );
+            await wait(
+              () =>
+                analyzed() &&
+                document.querySelector(
+                  '[aria-label="Organize analyzed files"]',
+                ),
+            );
+            analyzed().click();
+            await wait(() => button("Exclude from proposal"));
+            button("Exclude from proposal").click();
+            await wait(() => button("Include in proposal"));
+            assert(
+              document
+                .querySelector("dialog[open]")
+                .textContent.includes(savedAnalysis.summary),
+              "Proposal exclusion discarded the analysis",
+            );
+            document.querySelector("dialog[open]").close();
+            document
+              .querySelector('[aria-label="Organize analyzed files"]')
+              .click();
+            await wait(() => proposed);
+            assert(
+              !proposed.includes(files[101].fileId) &&
+                proposed.includes(files[102].fileId),
+              "Proposal-only exclusion was not honored",
+            );
+            assert(
+              submitted.includes(files[101].fileId),
+              "Proposal exclusion changed the analysis cohort",
+            );
+          }
           if (location.hash === "#settings") {
             document.querySelector('button[aria-label="Settings"]').click();
             await wait(() =>

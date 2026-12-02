@@ -19,7 +19,7 @@ pub(super) fn thumbnail(
     let _image = super::resources::IMAGE
         .lock()
         .map_err(|_| DeviceError::Unavailable)?;
-    read::check(cancel, started)?;
+    read::check(cancel, started, read::READ_TIMEOUT)?;
     let format = if input.starts_with(b"\x89PNG\r\n\x1a\n") {
         ImageFormat::Png
     } else if input.starts_with(&[0xff, 0xd8, 0xff]) {
@@ -44,9 +44,9 @@ pub(super) fn thumbnail(
     {
         return Err(DeviceError::LimitExceeded);
     }
-    read::check(cancel, started)?;
+    read::check(cancel, started, read::READ_TIMEOUT)?;
     let pixels = DynamicImage::from_decoder(decoder).map_err(decode_error)?;
-    read::check(cancel, started)?;
+    read::check(cancel, started, read::READ_TIMEOUT)?;
     let thumbnail = pixels.thumbnail(512, 512).into_rgba8();
     drop(pixels);
     let mut output = CappedOutput(Vec::new());
@@ -59,7 +59,7 @@ pub(super) fn thumbnail(
             image::ExtendedColorType::Rgba8,
         )
         .map_err(|_| DeviceError::LimitExceeded)?;
-    read::check(cancel, started)?;
+    read::check(cancel, started, read::READ_TIMEOUT)?;
     Ok(output.0)
 }
 

@@ -1,5 +1,8 @@
 import { z } from "zod";
-import type { FileId } from "../../discovery/application/contracts";
+import {
+  fileIdSchema,
+  type FileId,
+} from "../../discovery/application/contracts";
 
 export const organizationPlan = z.strictObject({
   id: z.uuid(),
@@ -7,7 +10,7 @@ export const organizationPlan = z.strictObject({
   revision: z.number().int().nonnegative(),
   approved: z.boolean(),
   current: z.boolean().optional(),
-  approvedActionCount: z.number().int().min(0).max(10_000).optional(),
+  approvedActionCount: z.number().int().min(0).optional(),
   applyRun: z.uuid().nullable().optional(),
   partial: z.boolean(),
   folders: z
@@ -21,31 +24,35 @@ export const organizationPlan = z.strictObject({
       }),
     )
     .max(128),
-  rows: z
-    .array(
-      z.strictObject({
-        file: z.uuid(),
-        version: z.uuid(),
-        listingFile: z.uuid().nullable(),
-        name: z.string(),
-        kind: z.enum([
-          "keep",
-          "place",
-          "review",
-          "held",
-          "reasoningIncomplete",
-          "inherited",
-        ]),
-        reason: z.string().nullable(),
-        folder: z.string().nullable(),
-        stem: z.string().nullable(),
-        useStem: z.boolean(),
-        decision: z.enum(["pending", "accepted", "rejected"]),
-        stale: z.boolean(),
-        applied: z.boolean().optional(),
-      }),
-    )
-    .max(10_000),
+  rows: z.array(
+    z.strictObject({
+      file: z.uuid(),
+      version: z.uuid(),
+      listingFile: z.uuid().nullable(),
+      name: z.string(),
+      kind: z.enum([
+        "keep",
+        "place",
+        "review",
+        "held",
+        "reasoningIncomplete",
+        "inherited",
+      ]),
+      reason: z.string().nullable(),
+      folder: z.string().nullable(),
+      stem: z.string().nullable(),
+      useStem: z.boolean(),
+      explicitOperation: z.boolean().optional(),
+      decision: z.enum(["pending", "accepted", "rejected"]),
+      included: z.boolean(),
+      sourceName: z.string().nullable().optional(),
+      sourceExtension: z.string().optional(),
+      sourceParents: z.array(z.string()).optional(),
+      effectiveName: z.string().nullable().optional(),
+      stale: z.boolean(),
+      applied: z.boolean().optional(),
+    }),
+  ),
 });
 
 export type Plan = z.infer<typeof organizationPlan>;
@@ -60,13 +67,43 @@ export type Edit = {
   stem: string | null;
   decision: Decision;
 };
+const previewFolders = z
+  .array(
+    z.strictObject({
+      id: z.string(),
+      parent: z.string().nullable(),
+      name: z.string(),
+      proposed: z.boolean(),
+    }),
+  )
+  .max(128);
+const previewAssignments = z
+  .array(
+    z.strictObject({
+      fileId: fileIdSchema,
+      folder: z.string().nullable(),
+    }),
+  )
+  .max(150);
+export const proposalUpdate = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("folders"), folders: previewFolders }),
+  z.strictObject({
+    kind: z.literal("assignments"),
+    assignments: previewAssignments,
+  }),
+]);
+export type ProposalUpdate = z.infer<typeof proposalUpdate>;
+
 export interface OrganizationPort {
   generate(
     scope: OrganizationScope,
     originalImages: boolean,
     parent?: string,
     base?: string,
-    excluded?: string[],
+    selected?: string[],
+    retryPossible?: boolean,
+    onPreview?: (updates: ProposalUpdate[]) => void,
+    signal?: AbortSignal,
   ): Promise<string>;
   bindCurrentFolder?(
     scope: OrganizationScope,

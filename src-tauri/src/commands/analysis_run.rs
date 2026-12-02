@@ -1,6 +1,5 @@
 use crate::{
     analysis::{
-        POLICY,
         progress::Binding,
         run::{self, Active, Packet, Registry},
     },
@@ -28,6 +27,8 @@ pub(crate) struct Start {
     retry_ids: Vec<Uuid>,
     #[serde(deserialize_with = "selection")]
     file_ids: Vec<Uuid>,
+    #[serde(default)]
+    whole_source: bool,
 }
 
 pub(crate) fn selection<'de, D: serde::Deserializer<'de>>(
@@ -37,7 +38,7 @@ pub(crate) fn selection<'de, D: serde::Deserializer<'de>>(
     impl<'de> serde::de::Visitor<'de> for Selection {
         type Value = Vec<Uuid>;
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("up to 10,000 file IDs")
+            f.write_str("file IDs")
         }
         fn visit_seq<A: serde::de::SeqAccess<'de>>(
             self,
@@ -45,9 +46,6 @@ pub(crate) fn selection<'de, D: serde::Deserializer<'de>>(
         ) -> Result<Self::Value, A::Error> {
             let mut ids = Vec::new();
             while let Some(id) = seq.next_element()? {
-                if ids.len() == 10_000 {
-                    return Err(serde::de::Error::custom("too many files"));
-                }
                 ids.push(id);
             }
             Ok(ids)
@@ -71,7 +69,7 @@ fn lookup(window: &WebviewWindow, binding: Binding) -> Result<Arc<Active>, Devic
     if file_analysis_session(window.clone())? != binding.session_id {
         return Err(DeviceError::ScopeInactive);
     }
-    window.state::<DeviceState>().with_listing(
+    super::library::scoped(&window, &binding.scope_id.to_string()).with_listing(
         binding.scope_id,
         binding.listing_generation,
         || (),
@@ -80,14 +78,25 @@ fn lookup(window: &WebviewWindow, binding: Binding) -> Result<Arc<Active>, Devic
 }
 
 #[tauri::command]
-pub(crate) fn start_file_analysis_run(
+pub(crate) async fn start_file_analysis_run(
     window: WebviewWindow,
     request: Start,
 ) -> Result<Binding, DeviceError> {
     if file_analysis_session(window.clone())? != request.session_id {
         return Err(DeviceError::ScopeInactive);
     }
-    if request.file_ids.is_empty() || !POLICY.budgets.contains(&request.budget_nanos) {
+    if window
+        .state::<Registry>()
+        .start_cancelled(run::StartCancellation {
+            session_id: request.session_id,
+            scope_id: request.scope_id,
+            listing_generation: request.listing_generation,
+            start_request_id: request.start_request_id,
+        })
+    {
+        return Err(DeviceError::Cancelled);
+    }
+    if (request.file_ids.is_empty() != request.whole_source) || request.budget_nanos < 0 {
         return Err(DeviceError::InvalidRequest);
     }
     let storage = window.state::<Result<Store, Error>>();
@@ -96,15 +105,37 @@ pub(crate) fn start_file_analysis_run(
         .map_err(|_| DeviceError::Unavailable)?
         .clone();
     let _device_read = window.state::<DeviceState>().mutation_read_lease()?;
-    let (_, sources) = window.state::<DeviceState>().scoped_selection(
-        request.scope_id,
-        request.listing_generation,
-        &request.file_ids,
-    )?;
-    let selected: std::collections::HashSet<_> = request.file_ids.iter().copied().collect();
-    let retry: std::collections::HashSet<_> = request.retry_ids.iter().copied().collect();
-    if retry.len() != request.retry_ids.len() || !retry.is_subset(&selected) {
-        return Err(DeviceError::InvalidRequest);
+    let device = super::library::scoped(&window, &request.scope_id.to_string());
+    let background = window
+        .state::<super::library::LibraryDevice>()
+        .0
+        .owns_scope(&request.scope_id.to_string());
+    if request.whole_source && (request.parent_run_id.is_some() || !request.retry_ids.is_empty()) {
+        return Err(DeviceError::PermissionDenied);
+    }
+    let full_selection = request
+        .whole_source
+        .then(|| device.listing_files(request.scope_id, request.listing_generation))
+        .transpose()?;
+    let file_ids = full_selection.as_deref().unwrap_or(&request.file_ids);
+    let slot = super::file_analysis::ReviewSlot::acquire()?;
+    let (_, mut sources) =
+        device.scoped_selection(request.scope_id, request.listing_generation, file_ids)?;
+    let workspace = device.catalog_workspace(&request.scope_id.to_string())?;
+    let exclusions = store
+        .exclusions(workspace)
+        .await
+        .map_err(|_| DeviceError::Unavailable)?;
+    sources.retain(|source| !exclusions.blocks_analysis(source));
+    let mut retry: std::collections::HashSet<_> = request.retry_ids.iter().copied().collect();
+    if !retry.is_empty() {
+        let selected: std::collections::HashSet<_> = file_ids.iter().copied().collect();
+        if retry.len() != request.retry_ids.len() || !retry.is_subset(&selected) {
+            return Err(DeviceError::InvalidRequest);
+        }
+        let eligible: std::collections::HashSet<_> =
+            sources.iter().map(|source| source.file_id()).collect();
+        retry.retain(|id| eligible.contains(id));
     }
     let binding = Binding {
         session_id: request.session_id,
@@ -116,13 +147,32 @@ pub(crate) fn start_file_analysis_run(
         Sha256::digest(serde_json::to_vec(&request).map_err(|_| DeviceError::InvalidRequest)?)
             .into();
     let (active, new) =
-        window
-            .state::<Registry>()
-            .register(binding, request.start_request_id, hash)?;
+        device.with_listing(binding.scope_id, binding.listing_generation, || {
+            window
+                .state::<Registry>()
+                .register(binding, request.start_request_id, hash)
+        })??;
     let binding = active.binding;
+    drop(slot);
     if new {
+        if !background {
+            let remembered = async {
+                let source = device.library_registration(binding.scope_id)?;
+                store
+                    .remember_library_read_scope(source)
+                    .await
+                    .map_err(|_| DeviceError::Unavailable)
+            }
+            .await;
+            if let Err(error) = remembered {
+                active.finish(Some("persistenceUnavailable"));
+                return Err(error);
+            }
+        }
         tauri::async_runtime::spawn(run::coordinate(
             window,
+            device,
+            background.then_some(_device_read),
             active,
             store,
             sources,
@@ -187,9 +237,19 @@ pub(crate) fn validate_file_analysis_results(
 #[tauri::command]
 pub(crate) fn cancel_file_analysis_run(
     window: WebviewWindow,
-    binding: Binding,
+    binding: Option<Binding>,
+    start: Option<run::StartCancellation>,
 ) -> Result<(), DeviceError> {
-    lookup(&window, binding)?.stop("cancelled");
+    match (binding, start) {
+        (Some(binding), None) => lookup(&window, binding)?.stop("cancelled"),
+        (None, Some(start)) => {
+            if file_analysis_session(window.clone())? != start.session_id {
+                return Err(DeviceError::ScopeInactive);
+            }
+            window.state::<Registry>().cancel_start(start);
+        }
+        _ => return Err(DeviceError::InvalidRequest),
+    }
     Ok(())
 }
 
@@ -231,7 +291,7 @@ pub(crate) async fn preview_file_analysis_continuation(
     let count = members.len();
     let rows: Vec<_> = members.into_iter().skip(cursor).take(64).map(|member| {
         let source = sources.get(&member.object);
-        let file_id = source.filter(|source| source.stamp == member.stamp && member.digest.is_some())
+        let file_id = source.filter(|source| source.stamp == member.stamp && (member.not_prepared || member.digest.is_some()))
             .map(|source| source.file_id());
         serde_json::json!({"name":member.name, "fileId":file_id,
             "status": if file_id.is_some() { "eligible" } else if source.is_some() { "changed" } else { "missing" }})

@@ -17,7 +17,7 @@ use std::sync::{
 use tauri::{Manager, WebviewWindow};
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Binding {
     session_id: Uuid,
@@ -26,7 +26,7 @@ pub struct Binding {
 }
 
 #[derive(Default)]
-pub struct Registry(Mutex<Option<Active>>);
+pub struct Registry(Mutex<Option<Active>>, Mutex<Option<(Binding, Uuid)>>);
 
 impl Registry {
     pub(crate) fn is_running(&self) -> bool {
@@ -37,6 +37,7 @@ impl Registry {
 struct Active {
     scope: Uuid,
     listing: Uuid,
+    request: Option<Uuid>,
     cancelled: Arc<AtomicBool>,
     gate: Arc<crate::organization::verdict::Gate>,
 }
@@ -93,11 +94,14 @@ fn snapshot(scope: &Scope) -> Result<(String, Vec<crate::device::CatalogResource
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Generate {
     binding: Binding,
+    request_id: Option<Uuid>,
     original_images: bool,
     parent: Option<Uuid>,
     base: Option<Uuid>,
     #[serde(default, deserialize_with = "crate::commands::analysis_run::selection")]
-    excluded: Vec<Uuid>,
+    selected: Vec<Uuid>,
+    #[serde(default)]
+    retry_possible: bool,
 }
 
 #[tauri::command]
@@ -107,10 +111,12 @@ pub async fn start_organization_run(
 ) -> Result<Uuid, &'static str> {
     let Generate {
         binding,
+        request_id,
         original_images,
         parent,
         base,
-        excluded,
+        selected,
+        retry_possible,
     } = request;
     let _device_read = window
         .state::<DeviceState>()
@@ -120,20 +126,26 @@ pub async fn start_organization_run(
     let cancel = Arc::new(AtomicBool::new(false));
     let scope = Arc::new(bound(&window, binding, cancel.clone())?);
     {
+        let _slot = super::file_analysis::ReviewSlot::acquire().map_err(|_| "busy")?;
         let mut active = registry.0.lock().unwrap();
+        let mut pending = registry.1.lock().unwrap();
+        if request_id.is_some_and(|id| *pending == Some((binding, id))) {
+            pending.take();
+            return Err("cancelled");
+        }
         if active.is_some() {
             return Err("busy");
         }
         *active = Some(Active {
             scope: binding.scope_id,
             listing: binding.listing_generation,
+            request: request_id,
             cancelled: cancel,
             gate: scope.gate.clone(),
         });
     }
     let _lease = Lease(&registry);
     let store = storage(&window)?;
-    let (_, sources) = snapshot(&scope)?;
     let workspace = scope
         .device
         .catalog_workspace(&scope.scope.to_string())
@@ -142,18 +154,67 @@ pub async fn start_organization_run(
         .device
         .organization_scan(scope.scope, scope.listing)
         .map_err(|_| "scopeInactive")?;
-    let exclude = excluded
-        .iter()
-        .copied()
-        .collect::<std::collections::HashSet<_>>();
-    if exclude.len() != excluded.len()
-        || exclude
+    let (sources, mut excluded) = if let Some(parent) = parent {
+        if !selected.is_empty() {
+            return Err("continuationChanged");
+        }
+        let (_, sources) = snapshot(&scope)?;
+        let ids = sources
             .iter()
-            .any(|id| !sources.iter().any(|s| s.file_id() == *id))
-    {
-        return Err("unknownFile");
-    }
-    let mut prepared = run::prepare(&store, &scope, sources, original_images, &exclude).await?;
+            .map(|source| (source.object.clone(), source.stamp.clone()))
+            .collect();
+        let current = store
+            .organization_files(workspace.clone(), ids)
+            .await
+            .map_err(|_| "persistenceUnavailable")?;
+        let members = store
+            .organization_parent_members(parent, workspace.clone())
+            .await
+            .map_err(|_| "continuationChanged")?;
+        let mut exclude = std::collections::HashSet::new();
+        let mut matched = Vec::new();
+        for (source, identity) in sources.into_iter().zip(current) {
+            let Some((file, version)) = identity else {
+                continue;
+            };
+            if let Some((expected, hold)) = members.get(&file) {
+                if expected != &version {
+                    return Err("continuationChanged");
+                }
+                if hold.as_deref() == Some("userExcluded") {
+                    exclude.insert(source.file_id());
+                }
+                matched.push(source);
+            }
+        }
+        if matched.len() != members.len() || matched.is_empty() {
+            return Err("continuationChanged");
+        }
+        (matched, exclude)
+    } else {
+        if selected.is_empty() {
+            return Err("analysisUnavailable");
+        }
+        let (_, sources) = scope
+            .device
+            .scoped_selection(scope.scope, scope.listing, &selected)
+            .map_err(|_| "unknownFile")?;
+        (sources, std::collections::HashSet::new())
+    };
+    let exclusions = store
+        .exclusions(workspace.clone())
+        .await
+        .map_err(|_| "persistenceUnavailable")?;
+    excluded.extend(
+        sources
+            .iter()
+            .filter(|source| {
+                exclusions.blocks_analysis(source)
+                    || exclusions.proposal_files.contains(&source.object)
+            })
+            .map(|source| source.file_id()),
+    );
+    let mut prepared = run::prepare(&store, &scope, sources, original_images, &excluded).await?;
     let base = match parent {
         Some(parent) => store
             .organization_parent_base(parent, workspace.clone())
@@ -167,6 +228,19 @@ pub async fn start_organization_run(
             return Ok(base);
         }
     }
+    prepared.add_context(
+        scope
+            .device
+            .organization_directories(scope.scope, scope.listing)
+            .map_err(|_| "scopeInactive")?
+            .into_iter()
+            .filter(|(_, proofs)| {
+                !proofs
+                    .iter()
+                    .any(|proof| exclusions.folders.contains(proof))
+            })
+            .collect(),
+    );
     let graph = Graph::choose(&prepared);
     let (strategy, budget, requests) = graph.consent(prepared.count());
     let manifest = prepared.manifest(&graph, strategy, budget, requests);
@@ -188,6 +262,17 @@ pub async fn start_organization_run(
     } else {
         false
     };
+    if let Some(parent) = parent {
+        if !cache_only
+            && !retry_possible
+            && store
+                .organization_has_possible_sends(parent)
+                .await
+                .map_err(|_| "persistenceUnavailable")?
+        {
+            return Err("retryDisclosureRequired");
+        }
+    }
     let _paid = if cache_only {
         None
     } else {
@@ -244,15 +329,24 @@ pub async fn start_organization_run(
 }
 
 #[tauri::command]
-pub fn cancel_organization_run(window: WebviewWindow, binding: Binding) -> Result<(), DeviceError> {
+pub fn cancel_organization_run(
+    window: WebviewWindow,
+    binding: Binding,
+    request_id: Option<Uuid>,
+) -> Result<(), DeviceError> {
     if file_analysis_session(window.clone())? != binding.session_id {
         return Err(DeviceError::ScopeInactive);
     }
     let registry = window.state::<Registry>();
-    if let Some(active) = registry.0.lock().unwrap().as_ref().filter(|active| {
-        active.scope == binding.scope_id && active.listing == binding.listing_generation
+    let active = registry.0.lock().unwrap();
+    if let Some(active) = active.as_ref().filter(|active| {
+        active.scope == binding.scope_id
+            && active.listing == binding.listing_generation
+            && request_id.is_none_or(|id| active.request == Some(id))
     }) {
         active.cancelled.store(true, Ordering::Release);
+    } else if let Some(id) = request_id {
+        *registry.1.lock().unwrap() = Some((binding, id));
     }
     Ok(())
 }
@@ -290,9 +384,7 @@ pub async fn read_organization_workspace(
         let ids = sources
             .iter()
             .zip(known)
-            .filter_map(|(source, entry)| {
-                entry.map(|(file, version)| (file, (version, source.file_id())))
-            })
+            .filter_map(|(source, entry)| entry.map(|(file, version)| (file, (version, source))))
             .collect::<std::collections::HashMap<_, _>>();
         let id = plan["id"]
             .as_str()
@@ -310,7 +402,13 @@ pub async fn read_organization_workspace(
         if let Some(rows) = plan["rows"].as_array_mut() {
             for row in rows {
                 let scope_match = row["file"].as_str().and_then(|id| ids.get(id));
-                row["listingFile"] = json!(scope_match.map(|(_, id)| id));
+                row["listingFile"] = json!(scope_match.map(|(_, source)| source.file_id()));
+                if let Some((_, source)) = scope_match {
+                    row["sourceName"] = json!(source.exact_name());
+                    row["sourceExtension"] = json!(source.extension());
+                    row["sourceParents"] = json!(source.relative_parents());
+                    row["effectiveName"] = json!(effective_organization_name(row, source));
+                }
                 row["applied"] = json!(row["file"].as_str().is_some_and(|id| applied.contains(id)));
                 if !scope_match.is_some_and(|(version, _)| row["version"] == version.as_str()) {
                     row["stale"] = json!(true);
@@ -425,6 +523,17 @@ pub async fn edit_organization_plan(
         .map_err(|_| "revisionConflict")
 }
 
+fn effective_organization_name(
+    row: &Value,
+    source: &crate::device::CatalogResource,
+) -> Option<String> {
+    match row["stem"].as_str().filter(|_| row["useStem"] == true) {
+        Some(stem) if source.extension().is_empty() => Some(stem.to_owned()),
+        Some(stem) => Some(format!("{stem}.{}", source.extension())),
+        None => source.exact_name(),
+    }
+}
+
 pub(super) async fn organization_approval_data(
     store: &Store,
     lease: &crate::device::mutation::Lease,
@@ -445,6 +554,10 @@ pub(super) async fn organization_approval_data(
     }
     let rows = draft["rows"].as_array().ok_or("invalidPlan")?;
     let sources = lease.catalog_sources().map_err(|_| "scopeInactive")?;
+    let exclusions = store
+        .exclusions(workspace.clone())
+        .await
+        .map_err(|_| "persistenceUnavailable")?;
     let proofs = store
         .organization_proofs(plan)
         .await
@@ -465,6 +578,12 @@ pub(super) async fn organization_approval_data(
         }
         if let Some((file, version)) = entry {
             if let Some((wanted, hash)) = proofs.get(&file) {
+                if exclusions.blocks_analysis(&source)
+                    || exclusions.proposal_files.contains(&source.object)
+                {
+                    changed.insert(file, "excludedFromWorkflow");
+                    continue;
+                }
                 let mut path = source.relative_parents().to_vec();
                 if let Some(name) = source.exact_name() {
                     path.push(name);
@@ -505,11 +624,7 @@ pub(super) async fn organization_approval_data(
         let file = row["file"].as_str().ok_or("invalidPlan")?;
         let outcome = async {
         let source = current.get(file).ok_or_else(|| changed.get(file).copied().unwrap_or("sourceMissing"))?;
-        let name = match row["stem"].as_str().filter(|_| row["useStem"] == true) {
-            Some(stem) if source.extension().is_empty() => stem.to_owned(),
-            Some(stem) => format!("{stem}.{}", source.extension()),
-            None => source.exact_name().ok_or("invalidName")?,
-        };
+        let name = effective_organization_name(row, source).ok_or("invalidName")?;
         let parts = folder_path(folders, row["folder"].as_str())?;
         let same_parent = parts
             .iter()
@@ -538,7 +653,10 @@ pub(super) async fn organization_approval_data(
             let observed = source
                 .probe_destination(&path[..=position])
                 .map_err(|_| "destinationUnverified")?;
-            let expected = if node.kind == "existing" {
+            if matches!(&observed, Destination::Directory(proof) if exclusions.folders.contains(proof)) {
+            return Err("excludedFromWorkflow");
+        }
+        let expected = if node.kind == "existing" {
                 let proof = store
                     .organization_folder_identity(plan, node.id.into())
                     .await
@@ -619,7 +737,7 @@ pub(super) async fn organization_approval_data(
         .organization_plan_scan(plan)
         .await
         .map_err(|_| "persistenceUnavailable")?;
-    let payload = json!({"version":1,"workspaceId":workspace,"scanId":scan,"planId":plan,"editRevision":revision,"validationSchema":1,
+    let payload = json!({"version":2,"workspaceId":workspace,"scanId":scan,"planId":plan,"editRevision":revision,"validationSchema":1,
         "validationId":validation,"folders":nodes.into_values().collect::<Vec<_>>(),"operations":operations});
     let typed: crate::organization::plan::ApprovedOrganizationPlanV1 =
         serde_json::from_value(payload).map_err(|_| "invalidPlan")?;
@@ -640,7 +758,8 @@ fn hex(bytes: [u8; 32]) -> String {
 pub fn organization_run_updates(
     window: WebviewWindow,
     binding: Binding,
-) -> Result<Option<crate::organization::verdict::Candidate>, &'static str> {
+    cursor: usize,
+) -> Result<crate::organization::verdict::Updates, &'static str> {
     bound(&window, binding, Default::default())?;
     let registry = window.state::<Registry>();
     let active = registry.0.lock().unwrap();
@@ -651,7 +770,8 @@ pub fn organization_run_updates(
                 && active.listing == binding.listing_generation
                 && !active.cancelled.load(Ordering::Acquire)
         })
-        .and_then(|active| active.gate.candidate()))
+        .map(|active| active.gate.updates(cursor))
+        .unwrap_or_default())
 }
 
 #[tauri::command]
@@ -687,7 +807,7 @@ fn folder_path<'a>(
 ) -> Result<Vec<FolderPart<'a>>, &'static str> {
     let mut path = Vec::new();
     while let Some(id) = parent {
-        if path.len() >= 3 {
+        if path.len() >= 16 {
             return Err("invalidPlan");
         }
         let node = folders
@@ -749,7 +869,7 @@ pub async fn add_organization_folder(
     }
     let folders = draft["folders"].as_array().ok_or("invalidPlan")?;
     let parts = folder_path(folders, folder.parent.as_deref())?;
-    if parts.len() >= 3 {
+    if parts.len() >= 16 {
         return Err("invalidName");
     }
     let mut path = parts.iter().map(|part| part.segment).collect::<Vec<_>>();

@@ -1,7 +1,10 @@
 use std::sync::Mutex;
 use tokio::sync::{AcquireError, Semaphore, SemaphorePermit};
 
-pub(crate) static READS: Semaphore = Semaphore::const_new(2);
+pub(crate) static READS: Semaphore = Semaphore::const_new(6);
+// Payload units are MiB, including encoded request copies.
+pub(crate) static PREPARATION_MEMORY: Semaphore = Semaphore::const_new(80);
+pub(crate) static PAYLOAD: Semaphore = Semaphore::const_new(128);
 pub(super) static IMAGE: Mutex<()> = Mutex::new(());
 
 // Keep the shared read queue short enough for an interactive read to reach the

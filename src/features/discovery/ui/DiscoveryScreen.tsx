@@ -1,4 +1,4 @@
-import { ArrowLeft, Folder, Pencil, RefreshCw } from "lucide-react";
+import { ArrowLeft, Folder, Pencil, RefreshCw, X } from "lucide-react";
 import type { ImageMode } from "../../file-analysis/application/contracts";
 import type { useExecution } from "../../organization/ui/useExecution";
 import type { ExecutionAction } from "../../organization/application/execution";
@@ -12,18 +12,41 @@ import { FileAnalysisPanel } from "../../file-analysis/ui/FileAnalysisPanel";
 import {
   useEffect,
   useImperativeHandle,
+  useMemo,
   useRef,
   useState,
+  startTransition,
   type Ref,
 } from "react";
-import type { DeviceScope, Discovery, FileId } from "../application/contracts";
+import type {
+  DeviceScope,
+  Discovery,
+  DiscoveryBatch,
+  ExclusionChange,
+  FileId,
+  WorkspaceExclusions,
+} from "../application/contracts";
 import type { DeviceAdapter } from "../application/device";
+
+const emptyFiles: Discovery["files"] = [];
+const emptyScan: DiscoveryBatch & {
+  knownBytes: number;
+  allSizesKnown: boolean;
+} = {
+  files: emptyFiles,
+  directories: [],
+  knownBytes: 0,
+  allSizesKnown: true,
+};
 
 export function DiscoveryScreen({
   device,
   analysis,
   configuredImageMode,
   budget,
+  onBudgetChange,
+  onRegisterSource,
+  workflowExclusions,
   organization,
   motionEnabled,
   onConfigure,
@@ -36,6 +59,13 @@ export function DiscoveryScreen({
   analysis: FileAnalysis;
   configuredImageMode: ImageMode;
   budget: number;
+  onBudgetChange?: (budget: number) => void;
+  workflowExclusions: (
+    scope: DeviceScope["scopeId"],
+    generation: string,
+    change?: ExclusionChange,
+  ) => Promise<WorkspaceExclusions>;
+  onRegisterSource?: (scope: DeviceScope["scopeId"]) => Promise<void>;
   organization: OrganizationPort;
   motionEnabled: boolean;
   onConfigure: () => void;
@@ -43,7 +73,7 @@ export function DiscoveryScreen({
   onHistoryChange: () => void;
   filesystem?: ReturnType<typeof useExecution>;
   pickerRef?: Ref<{
-    open(parentRunId?: string, organization?: OrganizationIntent): void;
+    open(organization: OrganizationIntent): void;
   }>;
 }) {
   const [footerHost, setFooterHost] = useState<HTMLElement | null>(null);
@@ -53,11 +83,10 @@ export function DiscoveryScreen({
   const [analysisBusy, setAnalysisBusy] = useState(false);
   const [selecting, setSelecting] = useState(false);
   const [status, setStatus] = useState("");
-  const [reset, setReset] = useState(false);
   const [resetController, setResetController] = useState(
     () => new AbortController(),
   );
-  const resetButton = useRef<HTMLButtonElement>(null);
+  const stopDialog = useRef<HTMLDialogElement>(null);
   const chooseButton = useRef<HTMLButtonElement>(null);
   const restoreChooseFocus = useRef(false);
   const organize = useRef<HTMLElement>(null);
@@ -66,11 +95,30 @@ export function DiscoveryScreen({
   const [listingVersion, setListingVersion] = useState(0);
   const [organizationIntent, setOrganizationIntent] =
     useState<OrganizationIntent>();
-  const [parentRunId, setParentRunId] = useState<string>();
+  const [exclusions, setExclusions] = useState<WorkspaceExclusions>();
   const [listing, setListing] = useState<Discovery>();
   const [discoveredCount, setDiscoveredCount] = useState<number>();
 
   const [scanning, setScanning] = useState(false);
+  const [scanView, setScanView] = useState<typeof emptyScan>();
+  const [discoveryReady, setDiscoveryReady] = useState(false);
+  const savedTotals = useMemo(() => {
+    if (!listing) return undefined;
+    let knownBytes = 0;
+    let allSizesKnown = true;
+    for (const file of listing.files) {
+      if (file.sizeBytes === undefined) allSizesKnown = false;
+      else knownBytes += file.sizeBytes;
+    }
+    return { count: listing.files.length, knownBytes, allSizesKnown };
+  }, [listing]);
+  const footerTotals = scanView
+    ? {
+        count: scanView.files.length,
+        knownBytes: scanView.knownBytes,
+        allSizesKnown: scanView.allSizesKnown,
+      }
+    : savedTotals;
   const scan = useRef<AbortController | null>(null);
   const [previewing, setPreviewing] = useState(false);
   const [preview, setPreview] = useState<{
@@ -109,9 +157,9 @@ export function DiscoveryScreen({
       8 * 1024 * 1024,
       controller.signal,
     );
+    if (request !== revision.current) return;
     scan.current = null;
     setPreviewing(false);
-    if (request !== revision.current) return;
     if (controller.signal.aborted) {
       setStatus("Preview cancelled.");
     } else if (!result.ok) {
@@ -137,11 +185,68 @@ export function DiscoveryScreen({
     scan.current = controller;
     discardPreview();
     setScanning(true);
-    setStatus("Discovering files…");
-    const result = await device.discover(target.scopeId, controller.signal);
+    setStatus("");
+    if (!preserveReview) {
+      setReview(false);
+      setDiscoveryReady(false);
+      setDiscoveredCount(0);
+      setListingVersion((value) => value + 1);
+      setScanView(emptyScan);
+    }
+    const collected: typeof emptyScan = {
+      ...emptyScan,
+      files: [],
+      directories: [],
+    };
+    let timer: number | undefined;
+    const onProgress = preserveReview
+      ? undefined
+      : (batch: DiscoveryBatch) => {
+          if (controller.signal.aborted || request !== revision.current) return;
+          collected.directories.push(...batch.directories);
+          collected.files.push(...batch.files);
+          for (const file of batch.files) {
+            if (file.sizeBytes === undefined) collected.allSizesKnown = false;
+            else collected.knownBytes += file.sizeBytes;
+          }
+          if (timer === undefined) {
+            timer = window.setTimeout(
+              () => {
+                timer = undefined;
+                if (
+                  !controller.signal.aborted &&
+                  request === revision.current
+                ) {
+                  const snapshot = {
+                    ...collected,
+                    files: collected.files.slice(),
+                    directories: collected.directories.slice(),
+                  };
+                  startTransition(() => setScanView(snapshot));
+                }
+              },
+              collected.files.length >= 25_000 ? 240 : 120,
+            );
+          }
+        };
+    const result = await device.discover(
+      target.scopeId,
+      controller.signal,
+      false,
+      onProgress,
+    );
+    window.clearTimeout(timer);
+    const saved =
+      result.ok && result.value.generation && !controller.signal.aborted
+        ? await workflowExclusions(
+            target.scopeId,
+            result.value.generation,
+          ).catch(() => undefined)
+        : undefined;
+    if (request !== revision.current) return;
     scan.current = null;
     setScanning(false);
-    if (request !== revision.current) return;
+    setScanView(undefined);
     if (
       controller.signal.aborted ||
       (result.ok && result.value.status === "cancelled")
@@ -158,12 +263,15 @@ export function DiscoveryScreen({
         "Discovery failed. Any displayed files are from the previous scan.",
       );
     } else {
+      setExclusions(saved);
       if (!preserveReview) setReview(false);
       setListing(result.value);
-      if (!preserveReview) {
-        setListingVersion((value) => value + 1);
-        setDiscoveredCount(result.value.files.length);
-      }
+      setDiscoveryReady(
+        result.value.generation !== undefined &&
+          result.value.persistence !== "unavailable" &&
+          saved !== undefined,
+      );
+      if (!preserveReview) setDiscoveredCount(result.value.files.length);
       setStatus(
         result.value.persistence === "unavailable"
           ? "Local persistence is unavailable."
@@ -179,8 +287,8 @@ export function DiscoveryScreen({
   }
 
   useImperativeHandle(pickerRef, () => ({
-    open(parentRunId, intent) {
-      void selectFolder(parentRunId, intent);
+    open(intent) {
+      void selectFolder(intent);
     },
   }));
 
@@ -194,7 +302,14 @@ export function DiscoveryScreen({
       action,
     );
     if (changed && selectionRevision === revision.current) {
-      setOutcome(true);
+      onHistoryChange();
+      setOutcome(changed.phase === "completed");
+      if (changed.phase === "noChanges") setStatus("No changes needed.");
+      if (changed.phase === "partial") {
+        setStatus(
+          `${changed.counts.completed} applied · ${changed.counts.pending} pending · ${changed.counts.needsReview} need review`,
+        );
+      }
     }
   }
 
@@ -237,16 +352,10 @@ export function DiscoveryScreen({
   }
 
   async function selectFolder(
-    parentRunId?: string,
     intent?: OrganizationIntent,
-  ) {
-    if (
-      selecting ||
-      scan.current ||
-      analysisBusy ||
-      reset ||
-      filesystem?.busy
-    ) {
+    workspace?: string,
+  ): Promise<"selected" | "cancelled" | "unavailable" | undefined> {
+    if (selecting || scan.current || analysisBusy || filesystem?.busy) {
       setStatus(
         "Finish or cancel the current operation before choosing another folder.",
       );
@@ -268,28 +377,29 @@ export function DiscoveryScreen({
           applyRunId: intent.undoRun,
         },
       );
-      setOutcome(reversed);
+      setOutcome(reversed?.phase === "completed");
+      if (reversed) onHistoryChange();
       return;
     }
     const request = ++revision.current;
     setSelecting(true);
     setStatus("");
-    const result = await device.selectScope();
+    const result = await device.selectScope(workspace);
     setSelecting(false);
     if (request !== revision.current) return;
     if (!result.ok) {
       setStatus("Could not authorize the selected folder.");
+      return "unavailable";
     } else if (result.value.status === "selected") {
       setOutcome(false);
       discardPreview();
       setListing(undefined);
       setReview(false);
       setScope(result.value.scope);
-      setParentRunId(parentRunId);
       setOrganizationIntent(undefined);
       setPendingHistory(intent?.workspaceId ? intent : undefined);
       const opened = await discover(result.value.scope);
-      if (!opened) return;
+      if (!opened) return "selected";
       if (intent?.workspaceId && opened.workspaceId !== intent.workspaceId) {
         setStatus(
           opened.workspaceId
@@ -307,60 +417,87 @@ export function DiscoveryScreen({
           },
           { kind: "undo", applyRunId: intent.undoRun },
         );
-        setOutcome(reversed);
+        setOutcome(reversed?.phase === "completed");
+        if (reversed) onHistoryChange();
         return;
       }
-      setOrganizationIntent(intent);
-      if (intent) setReview(true);
+      const reviewIntent =
+        intent?.plan ||
+        intent?.parent ||
+        intent?.inspectRun ||
+        intent?.closeStep
+          ? intent
+          : undefined;
+      setOrganizationIntent(reviewIntent);
+      if (reviewIntent) setReview(true);
+      return "selected";
     } else {
       setStatus("Folder selection cancelled.");
+      return "cancelled";
     }
   }
 
-  function beginReset() {
-    resetController.abort();
-    if (scan.current) {
-      scan.current.abort();
-    }
-    setReset(true);
-    setStatus("Starting over…");
+  function cancelScan() {
+    const active = scan.current;
+    if (!active) return;
+    revision.current++;
+    scan.current = null;
+    active.abort();
+    setScanning(false);
+    setScanView(undefined);
+    setStatus("Scan cancelled.");
   }
 
-  useEffect(() => {
-    if (!reset || !scope || scanning || previewing || analysisBusy) return;
-    let current = true;
-    void device.clearScope(scope.scopeId).then((result) => {
-      if (!current) return;
+  function leaveStep() {
+    if (outcome) {
+      onBackToHistory();
+      return;
+    }
+    if (scanning) cancelScan();
+    if (previewing) {
+      revision.current++;
+      scan.current?.abort();
+      scan.current = null;
+      setPreviewing(false);
+    }
+    if (analysisBusy || (!review && step === 0)) {
+      resetController.abort();
       setResetController(new AbortController());
-      setReset(false);
-      if (result.ok || result.error === "scopeInactive") {
-        revision.current++;
-        if (previewUrl.current) URL.revokeObjectURL(previewUrl.current);
-        previewUrl.current = undefined;
-        setPreview(undefined);
-        setListing(undefined);
-        setOutcome(false);
-        setScope(undefined);
-        setDiscoveredCount(undefined);
-        setReview(false);
-        setStatus("");
-        restoreChooseFocus.current = true;
-      } else {
-        setStatus("Could not clear the folder. Try again.");
-        resetButton.current?.focus();
-      }
-    });
-    return () => {
-      current = false;
-    };
-  }, [reset, scope, scanning, previewing, analysisBusy, device]);
+      setAnalysisBusy(false);
+    }
+    if (review) {
+      setReview(false);
+    } else if (step === 1) {
+      setDiscoveredCount(listing?.files.length ?? 0);
+    } else if (scope) {
+      const request = ++revision.current;
+      discardPreview();
+      setListing(undefined);
+      setDiscoveryReady(false);
+      setOutcome(false);
+      setScope(undefined);
+      setDiscoveredCount(undefined);
+      setPendingHistory(undefined);
+      setOrganizationIntent(undefined);
+      setStatus("");
+      restoreChooseFocus.current = true;
+      void device.clearScope(scope.scopeId).then((result) => {
+        if (
+          revision.current === request &&
+          !result.ok &&
+          result.error !== "scopeInactive"
+        )
+          setStatus("Could not clear the previous folder.");
+      });
+    }
+  }
 
   const step = review
     ? 2
     : listing?.files.length && discoveredCount === undefined
       ? 1
       : 0;
-  const busy = selecting || reset || scanning || previewing || analysisBusy;
+  const busy = selecting || scanning || previewing || analysisBusy;
   useGSAP(
     () => {
       if (motionEnabled && organize.current) {
@@ -422,19 +559,19 @@ export function DiscoveryScreen({
           </div>
         ) : (
           <div className="organize-body">
-            {(scanning || previewing) && !reset && (
+            {previewing && (
               <button
                 className="subtle"
                 onClick={() => {
                   scan.current?.abort();
                 }}
               >
-                Cancel {previewing ? "preview" : "scan"}
+                Cancel preview
               </button>
             )}
-            {(status || reset) && (
+            {status && (
               <p className="folder-status" role="status">
-                {reset ? "Starting over…" : status}
+                {status}
               </p>
             )}
             {!scanning && listing?.files.length === 0 && (
@@ -458,7 +595,12 @@ export function DiscoveryScreen({
                 <button
                   type="button"
                   disabled={selecting || scanning}
-                  onClick={() => void selectFolder(undefined, pendingHistory)}
+                  onClick={() =>
+                    void selectFolder(
+                      pendingHistory,
+                      pendingHistory.workspaceId,
+                    )
+                  }
                 >
                   Choose original workspace
                 </button>
@@ -490,17 +632,14 @@ export function DiscoveryScreen({
                 cancel={() => void filesystem.cancel()}
               />
             )}
-            {scope &&
-              listing &&
-              !outcome &&
-              (review ||
-                listing.files.length > 0 ||
-                organizationIntent?.undoRun) && (
+            {(scanView || listing || discoveredCount !== undefined) &&
+              !outcome && (
                 <FileAnalysisPanel
-                  key={listingVersion}
+                  key={`${scope.scopeId}:${listingVersion}`}
                   analysis={analysis}
                   configuredImageMode={configuredImageMode}
                   budget={budget}
+                  onBudgetChange={onBudgetChange}
                   organization={organization}
                   organizationIntent={organizationIntent}
                   onExecute={filesystem ? execute : undefined}
@@ -518,23 +657,36 @@ export function DiscoveryScreen({
                   }
                   onConfigure={onConfigure}
                   scope={scope.scopeId}
-                  files={listing.files}
-                  generation={listing.generation}
-                  parentRunId={parentRunId}
+                  files={scanView ? emptyFiles : (listing?.files ?? emptyFiles)}
+                  scanView={scanView}
+                  scanning={scanning}
+                  discoveryReady={discoveryReady}
+                  exclusions={scanView ? undefined : exclusions}
+                  onExclusionChange={async (change) => {
+                    const generation = listing?.generation;
+                    if (!generation) throw new Error("scopeInactive");
+                    const current = revision.current;
+                    const saved = await workflowExclusions(
+                      scope.scopeId,
+                      generation,
+                      change,
+                    );
+                    if (current === revision.current) setExclusions(saved);
+                  }}
+                  directories={listing?.directories}
+                  generation={scanView ? undefined : listing?.generation}
                   deviceBusy={
-                    selecting ||
-                    reset ||
-                    scanning ||
-                    previewing ||
-                    !!filesystem?.busy
+                    selecting || scanning || previewing || !!filesystem?.busy
                   }
                   review={review}
                   onReview={setReview}
+                  onOrganizationDone={() => setOutcome(true)}
                   onBusy={(busy) => {
                     setAnalysisBusy(busy);
                     if (!busy) onHistoryChange();
                   }}
                   onHistoryChange={onHistoryChange}
+                  onRegisterSource={onRegisterSource}
                   resetSignal={resetController.signal}
                   motionEnabled={motionEnabled}
                   onAnalysisStarted={() => setDiscoveredCount(undefined)}
@@ -580,14 +732,11 @@ export function DiscoveryScreen({
                       ? "Back to Discover"
                       : "Back to Choose folder"
               }
-              ref={resetButton}
-              disabled={busy || filesystem?.busy}
+              disabled={selecting || filesystem?.busy}
               onClick={() => {
-                if (outcome) onBackToHistory();
-                else if (review) setReview(false);
-                else if (step === 1)
-                  setDiscoveredCount(listing?.files.length ?? 0);
-                else beginReset();
+                if (scanning || previewing || analysisBusy)
+                  stopDialog.current?.showModal();
+                else leaveStep();
               }}
             >
               <ArrowLeft aria-hidden="true" />
@@ -596,12 +745,11 @@ export function DiscoveryScreen({
               <Folder aria-hidden="true" />
               <div className="workflow-folder-copy">
                 <span>{scope.label}</span>
-                {listing && (
+                {footerTotals && (
                   <small className="workflow-folder-size">
-                    {listing.files.length.toLocaleString()} files
-                    {listing.files.length > 0 &&
-                    listing.files.every((file) => file.sizeBytes !== undefined)
-                      ? ` · ${fileSize(listing.files.reduce((size, file) => size + (file.sizeBytes ?? 0), 0))}`
+                    {footerTotals.count.toLocaleString()} files
+                    {footerTotals.count > 0 && footerTotals.allSizesKnown
+                      ? ` · ${fileSize(footerTotals.knownBytes)}`
                       : ""}
                   </small>
                 )}
@@ -630,9 +778,36 @@ export function DiscoveryScreen({
               </button>
             )}
           </div>
-          <div className="workflow-action-host" ref={setFooterHost} />
+          <div className="workflow-action-host" ref={setFooterHost}>
+            {scanning && (
+              <button
+                className="workflow-icon-button"
+                type="button"
+                aria-label="Cancel scan"
+                title="Cancel scan"
+                onClick={cancelScan}
+              >
+                <X aria-hidden="true" />
+              </button>
+            )}
+          </div>
         </footer>
       )}
+      <dialog
+        className="workflow-dialog"
+        ref={stopDialog}
+        aria-labelledby="stop-workflow-title"
+      >
+        <h2 id="stop-workflow-title">Stop and go back?</h2>
+        <form method="dialog" className="ingestion-consent-actions">
+          <button type="submit" autoFocus>
+            Keep working
+          </button>
+          <button type="submit" className="primary" onClick={leaveStep}>
+            Stop and go back
+          </button>
+        </form>
+      </dialog>
     </section>
   );
 }

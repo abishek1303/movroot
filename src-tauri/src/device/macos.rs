@@ -131,6 +131,14 @@ impl Root {
                         identity: identity(&stat),
                     }
                 }
+                Ok(stat)
+                    if fs::FileType::from_raw_mode(stat.st_mode) == fs::FileType::Directory =>
+                {
+                    Entry::Directory {
+                        name: std::ffi::OsStr::from_bytes(name.to_bytes()).to_owned(),
+                        opaque: stat.st_dev != root_stat.st_dev || stat.st_flags & 0x4000_0000 != 0,
+                    }
+                }
                 Ok(_) => Entry::Skipped,
                 Err(_) => Entry::Unavailable,
             };
@@ -582,6 +590,10 @@ fn exact_leaf(fd: std::os::fd::RawFd, name: &str) -> Result<(), DeviceError> {
 }
 
 impl Root {
+    pub(super) fn discovery_child(&self, name: &str) -> Result<Self, DeviceError> {
+        self.mutation_child(name)
+    }
+
     pub(super) fn mutation_child(&self, name: &str) -> Result<Self, DeviceError> {
         let fd = fs::openat(
             &self._fd,

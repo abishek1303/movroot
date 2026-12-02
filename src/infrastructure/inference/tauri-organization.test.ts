@@ -25,7 +25,8 @@ it.each([true, false])(
             request: {
               binding: { ...scope, sessionId },
               originalImages: false,
-              excluded: [],
+              selected: [scope.scopeId],
+              retryPossible: false,
             },
           });
           return new Promise<string>((resolve) => {
@@ -33,9 +34,12 @@ it.each([true, false])(
           });
         case "organization_run_updates":
           return Promise.resolve({
-            schema: "direct",
-            receipt,
-            value: valid ? { folders: [], choices: [] } : { folders: [] },
+            preview: [],
+            candidate: {
+              schema: "direct",
+              receipt,
+              value: valid ? { folders: [], choices: [] } : { folders: [] },
+            },
           });
         case "validate_organization_results":
           expect(args).toMatchObject({
@@ -49,8 +53,10 @@ it.each([true, false])(
           throw new Error(command);
       }
     });
-    await expect(tauriOrganization.generate(scope, false)).resolves.toBe(
-      receipt,
-    );
+    await expect(
+      tauriOrganization.generate(scope, false, undefined, undefined, [
+        scope.scopeId,
+      ]),
+    ).resolves.toBe(receipt);
   },
 );

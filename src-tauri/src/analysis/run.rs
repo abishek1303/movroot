@@ -1,4 +1,4 @@
-use super::policy::{DISPATCH_SLOTS, PREPARE_SLOTS, WORK_SLOTS};
+use super::policy::{PREPARE_SLOTS, WORK_SLOTS};
 use super::progress::{Binding, Change, Progress};
 use super::provider::{Meta, Provider};
 use crate::device::resources::background_read;
@@ -10,10 +10,10 @@ use crate::{
         runs::{Candidate, Reservation, Run, RunEnd, RunFile},
     },
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -28,7 +28,28 @@ use tokio::{
 use uuid::Uuid;
 
 #[derive(Default)]
-pub(crate) struct Registry(Mutex<(Option<Arc<Active>>, Option<(Uuid, u32, [u8; 32])>)>);
+pub(crate) struct Registry(
+    Mutex<(Option<Arc<Active>>, Option<(Uuid, u32, [u8; 32])>)>,
+    Mutex<VecDeque<StartCancellation>>,
+);
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct StartCancellation {
+    pub session_id: Uuid,
+    pub scope_id: Uuid,
+    pub listing_generation: Uuid,
+    pub start_request_id: u32,
+}
+
+impl StartCancellation {
+    fn matches(self, binding: Binding, request: u32) -> bool {
+        self.session_id == binding.session_id
+            && self.scope_id == binding.scope_id
+            && self.listing_generation == binding.listing_generation
+            && self.start_request_id == request
+    }
+}
 
 pub(crate) struct Active {
     pub binding: Binding,
@@ -86,6 +107,15 @@ impl Registry {
         hash: [u8; 32],
     ) -> Result<(Arc<Active>, bool), DeviceError> {
         let mut registry = self.0.lock().unwrap();
+        if self
+            .1
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|cancelled| cancelled.matches(binding, request))
+        {
+            return Err(DeviceError::Cancelled);
+        }
         if let Some((session, previous, fingerprint)) = registry.1
             && session == binding.session_id
             && request <= previous
@@ -124,6 +154,28 @@ impl Registry {
         Ok((active, true))
     }
 
+    pub fn start_cancelled(&self, request: StartCancellation) -> bool {
+        self.1.lock().unwrap().contains(&request)
+    }
+
+    pub fn cancel_start(&self, request: StartCancellation) {
+        let registry = self.0.lock().unwrap();
+        if let Some(run) = registry.0.as_ref()
+            && registry
+                .1
+                .is_some_and(|(_, id, _)| request.matches(run.binding, id))
+        {
+            run.stop("cancelled");
+        }
+        let mut cancelled = self.1.lock().unwrap();
+        if !cancelled.contains(&request) {
+            if cancelled.len() == 16 {
+                cancelled.pop_front();
+            }
+            cancelled.push_back(request);
+        }
+    }
+
     pub fn get(&self, binding: Binding) -> Result<Arc<Active>, DeviceError> {
         let registry = self.0.lock().unwrap();
         registry
@@ -149,6 +201,14 @@ impl Registry {
             .0
             .as_ref()
             .is_some_and(|run| run.data.lock().unwrap().finished_at.is_none())
+    }
+
+    pub fn is_live_for_scope(&self, scope: Uuid) -> bool {
+        self.0.lock().unwrap().0.as_ref().is_some_and(|run| {
+            run.binding.scope_id == scope
+                && !run.cancelled.load(Ordering::Acquire)
+                && run.data.lock().unwrap().finished_at.is_none()
+        })
     }
 
     pub async fn drain_scope(&self, scope: Uuid) {
@@ -201,7 +261,7 @@ impl Active {
         data.progress.record(row);
     }
 
-    fn finish(&self, reason: Option<&'static str>) {
+    pub(crate) fn finish(&self, reason: Option<&'static str>) {
         let mut data = self.data.lock().unwrap();
         data.phase = "terminal";
         data.reason = data.reason.or(reason);
@@ -239,6 +299,9 @@ impl Active {
         let mut oldest = data.candidates.iter_mut().collect::<Vec<_>>();
         oldest.sort_unstable_by_key(|(_, pending)| pending.staged_at);
         for (&id, pending) in oldest {
+            if candidates.len() == 8 {
+                break;
+            }
             if pending.verdict.is_some() {
                 let bytes = serde_json::to_vec(&pending.value)
                     .expect("JSON value")
@@ -336,16 +399,10 @@ struct Context {
     resolve_key: fn() -> Result<String, crate::inference::Failure>,
 }
 
-struct Item {
-    source: CatalogResource,
-    digest: [u8; 32],
-    ledger: RunFile,
-    entry: Value,
-    retry: bool,
-}
-
 pub(crate) async fn coordinate(
     window: WebviewWindow,
+    device: DeviceState,
+    _background_read: Option<crate::device::mutation::ReadLease>,
     active: Arc<Active>,
     store: Store,
     sources: Vec<CatalogResource>,
@@ -355,7 +412,7 @@ pub(crate) async fn coordinate(
     retry_ids: std::collections::HashSet<Uuid>,
 ) {
     let context = Context {
-        device: window.state::<DeviceState>().inner().clone(),
+        device,
         inference: window.state::<State>().inner().clone(),
         provider: Arc::new(Meta(window.state::<reqwest::Client>().inner().clone())),
         resolve_key: super::resolve_file_key,
@@ -414,352 +471,130 @@ async fn coordinate_inner(
     parent: Option<Uuid>,
     retry_ids: std::collections::HashSet<Uuid>,
 ) -> Result<(), &'static str> {
-    let mut items = Vec::new();
-    let mut reused = Vec::new();
-    let mut excluded = Vec::new();
-    let ordinals: std::collections::HashMap<_, _> = sources
+    if sources.is_empty() {
+        return Ok(());
+    }
+    let workspace = sources[0].workspace.clone();
+    let members = if let Some(parent) = parent {
+        store
+            .continuation(parent, workspace.clone())
+            .await
+            .map_err(|_| "persistenceUnavailable")?
+            .into_iter()
+            .map(|member| (member.object.clone(), member))
+            .collect()
+    } else {
+        std::collections::HashMap::new()
+    };
+    let mut versions = Vec::with_capacity(sources.len());
+    for group in sources.chunks(256) {
+        active.admit(context, || ()).map_err(|_| "revoked")?;
+        versions.extend(
+            store
+                .versions_for_analysis(
+                    workspace.clone(),
+                    group
+                        .iter()
+                        .map(|source| (source.object.clone(), source.stamp.clone()))
+                        .collect(),
+                )
+                .await
+                .map_err(|_| "persistenceUnavailable")?,
+        );
+    }
+    let pending = versions
         .iter()
         .enumerate()
-        .map(|(ordinal, source)| (source.file_id(), ordinal))
+        .filter_map(|(ordinal, version)| {
+            Some(RunFile {
+                version: version.clone()?,
+                representation: "standard",
+                digest: [0; 32],
+                reused: None,
+                ordinal: Some(ordinal),
+                excluded: Some("notPrepared"),
+            })
+        })
         .collect();
-    let members = if let Some(parent) = parent {
-        let workspace = sources.first().ok_or("resourceChanged")?.workspace.clone();
-        Some(
-            store
-                .continuation(parent, workspace)
-                .await
-                .map_err(|_| "persistenceUnavailable")?
-                .into_iter()
-                .map(|member| (member.object.clone(), member))
-                .collect::<std::collections::HashMap<_, _>>(),
-        )
-    } else {
-        None
-    };
-    for group in sources.chunks(128) {
-        active.admit(context, || ()).map_err(|_| "revoked")?;
-        let versions = store
-            .versions_for_analysis(
-                group[0].workspace.clone(),
-                group
-                    .iter()
-                    .map(|source| (source.object.clone(), source.stamp.clone()))
-                    .collect(),
-            )
-            .await
-            .map_err(|_| "persistenceUnavailable")?;
-        for (pair, versions) in group
-            .chunks(PREPARE_SLOTS)
-            .zip(versions.chunks(PREPARE_SLOTS))
-        {
-            active.admit(context, || ()).map_err(|_| "revoked")?;
-            let mut handles = Vec::with_capacity(pair.len());
-            for source in pair {
-                let worker = source.clone();
-                let cancelled = active.cancelled.clone();
-                handles.push(tauri::async_runtime::spawn(async move {
-                    let read = background_read()
-                        .await
-                        .map_err(|_| DeviceError::Unavailable)?;
-                    tauri::async_runtime::spawn_blocking(move || {
-                        let _read = read;
-                        worker.prepare_for_run(mode, &cancelled)
-                    })
-                    .await
-                    .map_err(|_| DeviceError::Unavailable)?
-                }));
-            }
-            let mut prepared = Vec::with_capacity(pair.len());
-            for handle in handles {
-                prepared.push(handle.await.unwrap_or(Err(DeviceError::Unavailable)));
-            }
-            for ((source, version), prepared) in pair
-                .iter()
-                .cloned()
-                .zip(versions.iter().cloned())
-                .zip(prepared)
-            {
-                let id = source.file_id();
-                let ordinal = ordinals[&id];
-                let mut row = Change::new(id, "ready");
-                match (version, prepared) {
-                    (Some(version), Ok((prepared, digest))) => {
-                        let representation = match prepared.coverage {
-                            crate::device::analysis::AnalysisCoverage::Image { .. } => {
-                                "preparedImage"
-                            }
-                            crate::device::analysis::AnalysisCoverage::Original {
-                                dimensions: Some(_),
-                                ..
-                            } => "originalImage",
-                            crate::device::analysis::AnalysisCoverage::Original {
-                                dimensions: None,
-                                ..
-                            } => "standard",
-                            _ => "standard",
-                        };
-                        if members.as_ref().is_some_and(|members| {
-                            members.get(&source.object).is_none_or(|member| {
-                                member.stamp != source.stamp
-                                    || member.digest.as_deref() != Some(digest.as_slice())
-                                    || member.representation != representation
-                            })
-                        }) {
-                            row.state = "excluded";
-                            row.entry = Some(
-                                json!({"fileId":id,"name":source.name(),"extension":source.extension(),
-                        "status":"excluded","error":DeviceError::ResourceChanged}),
-                            );
-                            active.record(row);
-                            continue;
-                        }
-                        let entry = json!({"fileId":id,"name":source.name(),"extension":source.extension(),
-                    "status":"ready","format":prepared.format,"coverage":prepared.coverage});
-                        row.entry = Some(entry.clone());
-                        let cached = store
-                            .lookup(crate::persistence::results::Lookup {
-                                workspace: source.workspace.clone(),
-                                object: source.object.clone(),
-                                stamp: source.stamp.clone(),
-                                image_representation: representation,
-                                provider: file::PROVIDER,
-                                model: &file::CONFIG.model,
-                                schema: &file::CONFIG.name,
-                                pipeline: file::CONFIG.pipeline_revision,
-                                receipt: None,
-                            })
-                            .await
-                            .map_err(|_| "persistenceUnavailable")?;
-                        if let Some(cached) = cached.filter(|cached| {
-                            cached.digest == digest
-                                && cached.format == prepared.format
-                                && file::validate_semantic(&cached.result).is_some()
-                        }) {
-                            if !cached.published {
-                                let accepted = active
-                                    .await_verdict(id, cached.receipt, cached.result.clone())
-                                    .await?;
-                                let read = background_read().await.map_err(|_| "unavailable")?;
-                                let verify = source.clone();
-                                let fresh = tauri::async_runtime::spawn_blocking(move || {
-                                    let _read = read;
-                                    verify.digest().ok()
-                                })
-                                .await
-                                .map_err(|_| "unavailable")?;
-                                if fresh != Some(digest) {
-                                    row.state = "failed";
-                                    row.error = Some("resourceChanged");
-                                    active.record(row);
-                                    continue;
-                                }
-                                let validator = active.clone();
-                                let proof_context = context.clone();
-                                let saved = store
-                                    .publish_checked(
-                                        cached.receipt,
-                                        cached.version,
-                                        accepted,
-                                        None,
-                                        move || validator.admit(&proof_context, || ()).is_ok(),
-                                    )
-                                    .await
-                                    .map_err(|_| "persistenceUnavailable")?;
-                                if !accepted || !saved {
-                                    row.state = "failed";
-                                    row.error = Some(if saved {
-                                        "schemaMismatch"
-                                    } else {
-                                        "resourceChanged"
-                                    });
-                                    active.record(row);
-                                    continue;
-                                }
-                            }
-                            reused.push(RunFile {
-                                version,
-                                representation,
-                                digest,
-                                reused: Some(cached.receipt),
-                                ordinal: Some(ordinal),
-                                excluded: None,
-                            });
-                            row.state = "reused";
-                            row.receipt = Some(cached.receipt);
-                            row.result = Some(super::progress::project(cached.result));
-                        } else {
-                            let retry = store
-                                .requires_retry(version.clone(), digest, representation)
-                                .await
-                                .map_err(|_| "persistenceUnavailable")?;
-                            if retry && !retry_ids.contains(&id) {
-                                row.state = "failed";
-                                row.error = Some("retryRequired");
-                                excluded.push(RunFile {
-                                    version,
-                                    representation,
-                                    digest,
-                                    reused: None,
-                                    ordinal: Some(ordinal),
-                                    excluded: Some("retryRequired"),
-                                });
-                            } else {
-                                items.push(Item {
-                                    source,
-                                    digest,
-                                    ledger: RunFile {
-                                        version,
-                                        representation,
-                                        digest,
-                                        reused: None,
-                                        ordinal: Some(ordinal),
-                                        excluded: None,
-                                    },
-                                    entry,
-                                    retry,
-                                });
-                            }
-                        }
-                    }
-                    (version, prepared) => {
-                        if let Some(version) = version {
-                            excluded.push(RunFile {
-                                version,
-                                representation: "standard",
-                                digest: [0; 32],
-                                reused: None,
-                                ordinal: Some(ordinal),
-                                excluded: Some("excluded"),
-                            });
-                        }
-                        row.state = "excluded";
-                        row.entry = Some(
-                            json!({"fileId":id,"name":source.name(),"extension":source.extension(),
-                    "status":"excluded","error":prepared.err().unwrap_or(DeviceError::ResourceChanged)}),
-                        );
-                    }
-                }
-                active.record(row);
-            }
-        }
-    }
-    let workspace = context
-        .device
-        .catalog_workspace(&active.binding.scope_id.to_string())
-        .map_err(|_| "revoked")?;
-    if items.is_empty() {
-        if reused.is_empty() && excluded.is_empty() {
-            return Ok(());
-        }
-        store
-            .begin_run_bound(run_record(
-                active,
-                store,
-                workspace,
-                mode,
-                budget,
-                parent,
-                reused.into_iter().chain(excluded).collect(),
-            ))
-            .await
-            .map_err(|_| "persistenceUnavailable")?;
-        return store
-            .close_run(active.binding.run_id, RunEnd::Finished)
-            .await
-            .map_err(|_| "persistenceUnavailable");
-    }
-    let inference = &context.inference;
-    let _credential = inference
+    let _lease = context
+        .inference
         .begin_file_run(active.binding.session_id)
         .map_err(|failure| failure.code)?;
-    let key = tauri::async_runtime::spawn_blocking(context.resolve_key)
-        .await
-        .map_err(|_| "credentialStore")?
-        .map_err(|failure| failure.code)?;
     active.admit(context, || ()).map_err(|_| "revoked")?;
-    active.data.lock().unwrap().phase = "initializing";
-    let paid_ids: Vec<_> = items.iter().map(|item| item.source.file_id()).collect();
-    let paid = items.len();
-    let files = items
-        .iter()
-        .map(|item| item.ledger.clone())
-        .chain(reused)
-        .chain(excluded)
-        .collect();
-    let run_items = store
+    store
         .begin_run_bound(run_record(
-            active, store, workspace, mode, budget, parent, files,
+            active, store, workspace, mode, budget, parent, pending,
         ))
         .await
         .map_err(|_| "persistenceUnavailable")?;
-    debug_assert!(run_items.len() >= paid);
     active.data.lock().unwrap().phase = "running";
-    let key = Arc::new(key);
-    let preparation = Arc::new(Semaphore::new(PREPARE_SLOTS));
-    let encoders = Arc::new(Semaphore::new(1));
-    let http = Arc::new(Semaphore::new(DISPATCH_SLOTS));
-    let pre_send = Arc::new(Semaphore::new(1));
-    let database = Arc::new(Semaphore::new(1));
-    let (started, panicked) = schedule(
-        items.into_iter().zip(run_items),
+
+    let workers = Arc::new(Workers {
+        context: context.clone(),
+        active: active.clone(),
+        store: store.clone(),
+        mode,
+        key: Default::default(),
+        preparation: Semaphore::new(PREPARE_SLOTS),
+        images: Semaphore::new(1),
+        database: Semaphore::new(1),
+    });
+    let ids: Vec<_> = sources.iter().map(CatalogResource::file_id).collect();
+    let (started, _) = schedule(
+        sources.into_iter().zip(versions).enumerate(),
         WORK_SLOTS,
         || active.admissions_closed.load(Ordering::Acquire),
-        |(mut item, (ledger, version))| {
-            item.ledger.version = version;
-            let job = Job {
-                context: context.clone(),
-                active: active.clone(),
-                store: store.clone(),
-                item,
-                ledger,
-                mode,
-                key: key.clone(),
-                preparation: preparation.clone(),
-                encoders: encoders.clone(),
-                http: http.clone(),
-                pre_send: pre_send.clone(),
-                database: database.clone(),
-            };
+        |(ordinal, (source, version))| {
+            let worker = workers.clone();
+            let id = source.file_id();
+            let retry = retry_ids.contains(&id);
+            let member = members.get(&source.object).map(|member| {
+                (
+                    member.stamp.clone(),
+                    member.digest.clone(),
+                    member.representation.clone(),
+                    member.not_prepared,
+                )
+            });
             async move {
-                let mut row = Change::new(job.item.source.file_id(), "failed");
-                match job.perform(&mut row.metrics).await {
-                    Ok((receipt, result)) => {
-                        row.state = "succeeded";
-                        row.receipt = Some(receipt);
-                        row.result = Some(super::progress::project(result));
+                let mut row = Change::new(id, "failed");
+                let outcome = worker
+                    .process(
+                        source,
+                        ordinal,
+                        version,
+                        parent.is_some(),
+                        member,
+                        retry,
+                        &mut row,
+                    )
+                    .await;
+                if let Err(reason) = outcome {
+                    match reason {
+                        "persistenceUnavailable" => worker.active.stop(reason),
+                        "validationTimeout"
+                        | "authentication"
+                        | "accessDenied"
+                        | "credentialMissing"
+                        | "credentialStore"
+                        | "credentialConfiguration" => worker.active.stop_admissions(reason),
+                        _ => {}
                     }
-                    Err(reason) => {
-                        if matches!(
-                            reason,
-                            "persistenceUnavailable"
-                                | "validationTimeout"
-                                | "authentication"
-                                | "accessDenied"
-                        ) {
-                            if reason == "persistenceUnavailable" {
-                                job.active.stop(reason);
-                            } else {
-                                job.active.stop_admissions(reason);
-                            }
-                        }
-                        if !matches!(reason, "cancelled" | "persistenceUnavailable")
-                            && job.store.fail_queued(job.ledger, reason).await.is_err()
-                        {
-                            job.active.stop("persistenceUnavailable");
-                        }
+                    if reason == "cancelled" {
+                        row.state = "cancelled";
+                    } else {
                         row.error = Some(reason);
                     }
                 }
-                job.active.record(row);
+                worker.active.record(row);
             }
         },
         || active.data.lock().unwrap().phase = "draining",
         || active.stop("persistenceUnavailable"),
     )
     .await;
-    debug_assert!(!panicked || active.admissions_closed.load(Ordering::Acquire));
     let reason = active.data.lock().unwrap().reason;
-    for &id in &paid_ids[started..] {
+    for &id in &ids[started..] {
         active.record(Change::new(
             id,
             if reason == Some("cancelled") {
@@ -780,6 +615,303 @@ async fn coordinate_inner(
         .await
         .map_err(|_| "persistenceUnavailable")?;
     Ok(())
+}
+
+struct Workers {
+    context: Context,
+    active: Arc<Active>,
+    store: Store,
+    mode: ImageMode,
+    key: tokio::sync::OnceCell<Result<String, &'static str>>,
+    preparation: Semaphore,
+    images: Semaphore,
+    database: Semaphore,
+}
+
+impl Workers {
+    async fn process(
+        &self,
+        source: CatalogResource,
+        ordinal: usize,
+        version: Option<String>,
+        continuing: bool,
+        member: Option<(Vec<u8>, Option<Vec<u8>>, String, bool)>,
+        authorized_retry: bool,
+        row: &mut Change,
+    ) -> Result<(), &'static str> {
+        let id = source.file_id();
+        let exclude = |row: &mut Change, error| {
+            row.state = "excluded";
+            row.entry = Some(
+                json!({"fileId":id,"name":source.name(),"extension":source.extension(),"status":"excluded","error":error}),
+            );
+        };
+        let Some(version) = version else {
+            exclude(row, DeviceError::ResourceChanged);
+            return Ok(());
+        };
+        let mut ledger = RunFile {
+            version,
+            representation: "standard",
+            digest: [0; 32],
+            reused: None,
+            ordinal: Some(ordinal),
+            excluded: None,
+        };
+        // Queue likely images outside the general preparation pool. Magic bytes
+        // and the decoder still enforce the actual format and allocation limits.
+        let image = if matches!(
+            source.extension().to_ascii_lowercase().as_str(),
+            "png" | "jpg" | "jpeg"
+        ) {
+            Some(tokio::select! {
+                _ = self.active.wait_stop(&self.active.admissions_closed) => return Err("cancelled"),
+                slot = self.images.acquire() => slot.map_err(|_| "unavailable")?,
+            })
+        } else {
+            None
+        };
+        let permit = tokio::select! {
+            _ = self.active.wait_stop(&self.active.admissions_closed) => return Err("cancelled"),
+            slot = self.preparation.acquire() => slot.map_err(|_| "unavailable")?,
+        };
+        let memory = tokio::select! {
+            _ = self.active.wait_stop(&self.active.admissions_closed) => return Err("cancelled"),
+            slot = crate::device::resources::PREPARATION_MEMORY.acquire_many(source.preparation_weight()) => slot.map_err(|_| "unavailable")?,
+        };
+        let read = background_read().await.map_err(|_| "unavailable")?;
+        let worker = source.clone();
+        let cancelled = self.active.cancelled.clone();
+        let mode = self.mode;
+        let prepared = tauri::async_runtime::spawn_blocking(move || {
+            let _admission = (read, memory);
+            worker.prepare_for_run(mode, &cancelled)
+        })
+        .await
+        .map_err(|_| "unavailable")?;
+        drop(image);
+        let (prepared, digest) = match prepared {
+            Ok(crate::device::analysis::AnalysisInput::Prepared(prepared, digest)) => {
+                (prepared, digest)
+            }
+            Ok(crate::device::analysis::AnalysisInput::Metadata(metadata)) => {
+                exclude(row, DeviceError::UnsupportedResource);
+                row.entry.as_mut().unwrap()["metadata"] = json!(metadata);
+                ledger.excluded = Some("metadataOnly");
+                self.save_file(&source, ledger).await?;
+                return Ok(());
+            }
+            Err(DeviceError::Cancelled) => return Err("cancelled"),
+            Err(error) => {
+                exclude(row, error);
+                ledger.excluded = Some("excluded");
+                self.save_file(&source, ledger).await?;
+                return Ok(());
+            }
+        };
+        let bytes = match &prepared.content {
+            crate::device::analysis::Content::Text(text) => text.len(),
+            crate::device::analysis::Content::Image { bytes, .. }
+            | crate::device::analysis::Content::Original(bytes) => bytes.len(),
+        };
+        let weight = (bytes * 4).div_ceil(1024 * 1024) as u32 + 1;
+        let payload = tokio::select! {
+            _ = self.active.wait_stop(&self.active.admissions_closed) => return Err("cancelled"),
+            slot = crate::device::resources::PAYLOAD.acquire_many(weight) => slot.map_err(|_| "unavailable")?,
+        };
+        ledger.representation = match prepared.coverage {
+            crate::device::analysis::AnalysisCoverage::Image { .. } => "preparedImage",
+            crate::device::analysis::AnalysisCoverage::Original {
+                dimensions: Some(_),
+                ..
+            } => "originalImage",
+            _ => "standard",
+        };
+        ledger.digest = digest;
+        if continuing
+            && member
+                .as_ref()
+                .is_none_or(|(stamp, previous, representation, pending)| {
+                    stamp != &source.stamp
+                        || previous.as_deref().is_some_and(|value| value != digest)
+                        || (!pending
+                            && (previous.is_none() || representation != ledger.representation))
+                })
+        {
+            exclude(row, DeviceError::ResourceChanged);
+            ledger.excluded = Some("resourceChanged");
+            self.save_file(&source, ledger).await?;
+            return Ok(());
+        }
+        row.entry = Some(
+            json!({"fileId":id,"name":source.name(),"extension":source.extension(),"status":"ready","format":prepared.format,"coverage":prepared.coverage}),
+        );
+        let database = self
+            .database
+            .acquire()
+            .await
+            .map_err(|_| "persistenceUnavailable")?;
+        let cached = self
+            .store
+            .lookup(crate::persistence::results::Lookup {
+                workspace: source.workspace.clone(),
+                object: source.object.clone(),
+                stamp: source.stamp.clone(),
+                image_representation: ledger.representation,
+                provider: file::PROVIDER,
+                model: &file::CONFIG.model,
+                schema: &file::CONFIG.name,
+                pipeline: file::CONFIG.pipeline_revision,
+                receipt: None,
+            })
+            .await
+            .map_err(|_| "persistenceUnavailable")?;
+        let cached = match cached {
+            Some(cached) => Some(cached),
+            None => self
+                .store
+                .compatible_prior_result(
+                    ledger.version.clone(),
+                    digest,
+                    ledger.representation,
+                    prepared.format,
+                )
+                .await
+                .map_err(|_| "persistenceUnavailable")?,
+        };
+        drop(database);
+        if let Some(cached) = cached.filter(|cached| {
+            cached.digest == digest
+                && cached.format == prepared.format
+                && file::validate_semantic(&cached.result).is_some()
+        }) {
+            drop(permit);
+            drop(payload);
+            drop(prepared);
+            if !cached.published {
+                let accepted = self
+                    .active
+                    .await_verdict(id, cached.receipt, cached.result.clone())
+                    .await?;
+                if !same_digest(&source, digest).await? {
+                    return Err("resourceChanged");
+                }
+                let validator = self.active.clone();
+                let context = self.context.clone();
+                let saved = self
+                    .store
+                    .publish_checked(cached.receipt, cached.version, accepted, None, move || {
+                        validator.admit(&context, || ()).is_ok()
+                    })
+                    .await
+                    .map_err(|_| "persistenceUnavailable")?;
+                if !saved || !accepted {
+                    return Err(if saved {
+                        "schemaMismatch"
+                    } else {
+                        "resourceChanged"
+                    });
+                }
+            }
+            ledger.reused = Some(cached.receipt);
+            self.save_file(&source, ledger).await?;
+            row.state = "reused";
+            row.receipt = Some(cached.receipt);
+            row.result = Some(super::progress::project(cached.result));
+            return Ok(());
+        }
+        let database = self
+            .database
+            .acquire()
+            .await
+            .map_err(|_| "persistenceUnavailable")?;
+        let retry = self
+            .store
+            .requires_retry(ledger.version.clone(), digest, ledger.representation)
+            .await
+            .map_err(|_| "persistenceUnavailable")?;
+        drop(database);
+        if retry && !authorized_retry {
+            ledger.excluded = Some("retryRequired");
+            self.save_file(&source, ledger).await?;
+            return Err("retryRequired");
+        }
+        let (id, version) = self.save_file(&source, ledger.clone()).await?;
+        ledger.version = version;
+        drop(permit);
+        self.active
+            .admit(&self.context, || ())
+            .map_err(|_| "cancelled")?;
+        let key = self
+            .key
+            .get_or_init(|| async {
+                tauri::async_runtime::spawn_blocking(self.context.resolve_key)
+                    .await
+                    .map_err(|_| "credentialStore")?
+                    .map_err(|error| error.code)
+            })
+            .await
+            .as_ref()
+            .map_err(|error| *error)?;
+        let outcome = self
+            .dispatch(
+                &source,
+                id,
+                &ledger,
+                retry,
+                key,
+                prepared,
+                payload,
+                &mut row.metrics,
+            )
+            .await;
+        match outcome {
+            Ok((receipt, semantic)) => {
+                row.state = "succeeded";
+                row.receipt = Some(receipt);
+                row.result = Some(super::progress::project(semantic));
+                Ok(())
+            }
+            Err(reason) => {
+                if !matches!(reason, "cancelled" | "persistenceUnavailable") {
+                    self.store
+                        .fail_queued(id, reason)
+                        .await
+                        .map_err(|_| "persistenceUnavailable")?;
+                }
+                Err(reason)
+            }
+        }
+    }
+
+    async fn save_file(
+        &self,
+        source: &CatalogResource,
+        ledger: RunFile,
+    ) -> Result<(Uuid, String), &'static str> {
+        let _database = self
+            .database
+            .acquire()
+            .await
+            .map_err(|_| "persistenceUnavailable")?;
+        self.store
+            .append_run_file(self.active.binding.run_id, source.workspace.clone(), ledger)
+            .await
+            .map_err(|_| "persistenceUnavailable")?
+            .ok_or("resourceChanged")
+    }
+}
+
+async fn same_digest(source: &CatalogResource, digest: [u8; 32]) -> Result<bool, &'static str> {
+    let read = background_read().await.map_err(|_| "unavailable")?;
+    let source = source.clone();
+    let fresh = tauri::async_runtime::spawn_blocking(move || {
+        let _read = read;
+        source.digest().ok()
+    })
+    .await
+    .map_err(|_| "unavailable")?;
+    Ok(fresh == Some(digest))
 }
 
 async fn schedule<T, F>(
@@ -849,59 +981,28 @@ fn run_record(
     }
 }
 
-struct Job {
-    context: Context,
-    active: Arc<Active>,
-    store: Store,
-    item: Item,
-    ledger: Uuid,
-    mode: ImageMode,
-    key: Arc<String>,
-    preparation: Arc<Semaphore>,
-    encoders: Arc<Semaphore>,
-    http: Arc<Semaphore>,
-    pre_send: Arc<Semaphore>,
-    database: Arc<Semaphore>,
-}
-
-impl Job {
-    async fn perform(&self, metrics: &mut Option<Value>) -> Result<(Uuid, Value), &'static str> {
-        let id = self.item.source.file_id();
-        let read = self
-            .preparation
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| "unavailable")?;
-        let global_read = background_read().await.map_err(|_| "unavailable")?;
-        let worker = self.item.source.clone();
-        let cancelled = self.active.cancelled.clone();
-        let mode = self.mode;
-        let (prepared, digest) = tauri::async_runtime::spawn_blocking(move || {
-            let _read = (read, global_read);
-            worker.prepare_for_run(mode, &cancelled)
-        })
-        .await
-        .map_err(|_| "unavailable")?
-        .map_err(|_| "resourceChanged")?;
-        if digest != self.item.digest {
-            self.store
-                .record_changed_digest(
-                    self.item.ledger.version.clone(),
-                    digest,
-                    self.item.source.cancelled.clone(),
-                )
-                .await
-                .map_err(|_| "persistenceUnavailable")?;
-            return Err("resourceChanged");
-        }
-        if self.item.entry["format"] != prepared.format {
-            return Err("resourceChanged");
-        }
+impl Workers {
+    async fn dispatch(
+        &self,
+        source: &CatalogResource,
+        ledger_id: Uuid,
+        ledger: &RunFile,
+        retry: bool,
+        key: &str,
+        prepared: crate::device::analysis::PreparedFile,
+        payload: tokio::sync::SemaphorePermit<'_>,
+        metrics: &mut Option<Value>,
+    ) -> Result<(Uuid, Value), &'static str> {
+        let id = source.file_id();
+        let digest = ledger.digest;
         let reserve = if prepared.format == "pdf" {
             super::POLICY.pdf_reserve
         } else {
             super::POLICY.reserve
+        };
+        let tokens = match &prepared.content {
+            crate::device::analysis::Content::Text(text) => text.len() + 3_072,
+            _ => 16_384,
         };
         let format = prepared.format;
         let coverage =
@@ -912,21 +1013,10 @@ impl Job {
         if self.active.admissions_closed.load(Ordering::Acquire) {
             return Err("cancelled");
         }
-        let delay = self.context.inference.file_send_delay();
-        if delay > Duration::from_secs(300) {
-            self.active.stop_admissions("rateLimited");
-            return Err("rateLimited");
-        }
-        tokio::select! {
-            _ = self.active.wait_stop(&self.active.admissions_closed) => return Err("cancelled"),
-            _ = tokio::time::sleep(delay) => {},
-        }
-        let (attempt, dispatch, lane) = loop {
+        let attempt = loop {
             let settled = self.active.settled.notified();
             tokio::pin!(settled);
             settled.as_mut().enable();
-            let dispatch = self.http.acquire().await.map_err(|_| "unavailable")?;
-            let lane = self.pre_send.acquire().await.map_err(|_| "unavailable")?;
             self.active
                 .admit(&self.context, || ())
                 .map_err(|_| "cancelled")?;
@@ -940,22 +1030,15 @@ impl Job {
                 .map_err(|_| "persistenceUnavailable")?;
             let reservation = self
                 .store
-                .reserve_scheduled(
-                    self.ledger,
-                    reserve,
-                    &file::PRICING.checked_on,
-                    self.item.retry,
-                )
+                .reserve_scheduled(ledger_id, reserve, &file::PRICING.checked_on, retry)
                 .await
                 .map_err(|_| "persistenceUnavailable")?;
             drop(database);
             match reservation {
-                Reservation::Reserved(id) => break (id, dispatch, lane),
+                Reservation::Reserved(id) => break id,
                 Reservation::BudgetExceeded => return Err("budgetExceeded"),
                 Reservation::Unavailable => return Err("unavailable"),
                 Reservation::WaitForSettlement => {
-                    drop(lane);
-                    drop(dispatch);
                     tokio::select! {
                         _ = self.active.wait_stop(&self.active.admissions_closed) => return Err("cancelled"),
                         _ = settled => {},
@@ -965,39 +1048,10 @@ impl Job {
         };
         // Reservation can wait for earlier replies. Recheck the exact source afterward.
         let admitted = async {
-        let encode = self
-            .encoders
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| "unavailable")?;
-        let provider = self.context.provider.clone();
-        let body = tauri::async_runtime::spawn_blocking(move || {
-            let _encode = encode;
-            provider.encode(&prepared)
-        })
-        .await
-        .map_err(|_| "unavailable")?
-        .map_err(|failure| failure.code)?;
-            let read = background_read().await.map_err(|_| "unavailable")?;
-            let source = self.item.source.clone();
-            let fresh = tauri::async_runtime::spawn_blocking(move || {
-                let _read = read;
-                source.digest().ok()
-            })
-            .await
-            .map_err(|_| "unavailable")?;
-            if fresh != Some(digest) {
-                return Err("resourceChanged");
-            }
-            let database = self.database.acquire().await.map_err(|_| "persistenceUnavailable")?;
-            if !self.store.mark_possible_send(attempt)
-                .await
-                .map_err(|_| "persistenceUnavailable")?
-            {
-                return Err("persistenceUnavailable");
-            }
-            drop(database);
+            let provider = self.context.provider.clone();
+            let body = tauri::async_runtime::spawn_blocking(move || provider.encode(&prepared))
+                .await.map_err(|_| "unavailable")?.map_err(|failure| failure.code)?;
+            if !same_digest(source, digest).await? { return Err("resourceChanged"); }
             loop {
                 let wait = self.active.settled.notified();
                 tokio::pin!(wait);
@@ -1006,10 +1060,28 @@ impl Job {
                     if self.active.admissions_closed.load(Ordering::Acquire) {
                         return Err(crate::inference::Failure::new("cancelled"));
                     }
-                    self.context.inference.claim_file_send(self.active.binding.session_id)
+                    self.context.inference.claim_file_send(self.active.binding.session_id, tokens)
                 }).map_err(|_| "cancelled")?;
                 match decision {
-                    Ok(()) => return Ok(body),
+                    Ok(()) => {
+                        let marked = async {
+                            let _db = self.database.acquire().await.map_err(|_| "persistenceUnavailable")?;
+                            self.active.admit(&self.context, || ()).map_err(|_| "cancelled")?;
+                            if !self.store.mark_possible_send(attempt).await.map_err(|_| "persistenceUnavailable")? {
+                                return Err("persistenceUnavailable");
+                            }
+                            self.active.admit(&self.context, || ()).map_err(|_| "cancelled")?;
+                            if self.active.admissions_closed.load(Ordering::Acquire) {
+                                return Err("cancelled");
+                            }
+                            Ok(())
+                        }.await;
+                        if let Err(error) = marked {
+                            self.context.inference.finish_file_send(None, None, None, Default::default(), Duration::ZERO);
+                            return Err(error);
+                        }
+                        return Ok(body);
+                    },
                     Err(error) if matches!(error.code, "busy" | "rateLimited") => {
                         let delay = self.context.inference.file_send_delay();
                         if delay > Duration::from_secs(300) {
@@ -1017,7 +1089,7 @@ impl Job {
                             return Err("rateLimited");
                         }
                         let timer = async {
-                            if delay.is_zero() { tokio::time::sleep(Duration::from_millis(5)).await; }
+                            if delay.is_zero() { tokio::time::sleep(Duration::from_millis(20)).await; }
                             else { tokio::time::sleep(delay).await; }
                         };
                         tokio::select! {
@@ -1025,20 +1097,13 @@ impl Job {
                             _ = wait => {},
                             _ = timer => {},
                         }
-                        let read = background_read().await.map_err(|_| "unavailable")?;
-                        let source = self.item.source.clone();
-                        let fresh = tauri::async_runtime::spawn_blocking(move || {
-                            let _read = read;
-                            source.digest().ok()
-                        }).await.map_err(|_| "unavailable")?;
-                        if fresh != Some(digest) { return Err("resourceChanged"); }
+
                     }
                     Err(error) => return Err(error.code),
                 }
             }
         }
         .await;
-        drop(lane);
         let body = match admitted {
             Ok(body) => body,
             Err(code) => {
@@ -1060,24 +1125,35 @@ impl Job {
         let transport_started = Instant::now();
         let outcome = tokio::select! {
             biased;
-            reply = self.context.provider.send(&self.key, body) => Some(reply),
+            reply = super::provider::send_bounded(self.context.provider.as_ref(), key, body, crate::inference::transport::REQUEST_TIMEOUT) => Some(reply),
             _ = self.active.stopped() => None,
         };
-        let (failure, usage, result, status, hint) = match outcome {
+        drop(payload);
+        let (failure, usage, result, status, hint, quota) = match outcome {
             Some(outcome) => (
                 outcome.failure.map(|failure| failure.code),
                 outcome.usage,
                 outcome.semantic,
                 outcome.status,
                 outcome.cooldown,
+                outcome.quota,
             ),
-            None => (Some("cancelled"), None, None, None, None),
+            None => (
+                Some("cancelled"),
+                None,
+                None,
+                None,
+                None,
+                Default::default(),
+            ),
         };
-        if self
-            .context
-            .inference
-            .finish_file_send(status, failure, hint)
-        {
+        if self.context.inference.finish_file_send(
+            status,
+            failure,
+            hint,
+            quota,
+            transport_started.elapsed(),
+        ) {
             self.active.stop_admissions(if status == Some(429) {
                 "rateLimited"
             } else {
@@ -1123,14 +1199,13 @@ impl Job {
         let receipt = settled
             .map_err(|_| "persistenceUnavailable")?
             .ok_or(failure.unwrap_or("unavailable"))?;
-        drop(dispatch);
         let result = result.ok_or("schemaMismatch")?;
         let accepted = self
             .active
             .await_verdict(id, receipt, result.clone())
             .await?;
         let read = background_read().await.map_err(|_| "unavailable")?;
-        let source = self.item.source.clone();
+        let source = source.clone();
         let fresh = tauri::async_runtime::spawn_blocking(move || {
             let _read = read;
             source.digest().ok()
@@ -1154,9 +1229,9 @@ impl Job {
             .store
             .publish_checked(
                 receipt,
-                self.item.ledger.version.clone(),
+                ledger.version.clone(),
                 accepted,
-                Some(self.ledger),
+                Some(ledger_id),
                 move || active.admit(&context, || ()).is_ok(),
             )
             .await
@@ -1216,6 +1291,7 @@ mod tests {
                         semantic: Some(self.semantic.clone()),
                         status: Some(200),
                         cooldown: None,
+                        quota: Default::default(),
                     }
                 })
             }
@@ -1346,6 +1422,254 @@ mod tests {
         });
     }
 
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn mixed_run_dispatches_concurrently_publishes_independently_and_reuses_cache() {
+        use crate::{device::analysis::PreparedFile, inference::Failure};
+        use std::{pin::Pin, sync::atomic::AtomicUsize};
+
+        struct Fake {
+            live: AtomicUsize,
+            peak: AtomicUsize,
+            calls: AtomicUsize,
+            slow: AtomicBool,
+            release_slow: Notify,
+            payload_peak: AtomicUsize,
+        }
+        impl Provider for Fake {
+            fn encode(&self, prepared: &PreparedFile) -> Result<String, Failure> {
+                file::request(prepared)
+            }
+            fn send<'a>(
+                &'a self,
+                _: &'a str,
+                body: String,
+            ) -> Pin<Box<dyn Future<Output = super::super::provider::Outcome> + Send + 'a>>
+            {
+                Box::pin(async move {
+                    self.calls.fetch_add(1, Ordering::Relaxed);
+                    let live = self.live.fetch_add(1, Ordering::Relaxed) + 1;
+                    self.peak.fetch_max(live, Ordering::Relaxed);
+                    self.payload_peak.fetch_max(
+                        128 - crate::device::resources::PAYLOAD.available_permits(),
+                        Ordering::Relaxed,
+                    );
+                    assert!(
+                        !body.contains("private-fixture") && !body.contains("archived members")
+                    );
+                    let slow = body.contains("Slow test marker");
+                    let timeout = body.contains("Timeout test marker");
+                    if slow {
+                        self.slow.store(true, Ordering::Release);
+                    }
+                    if slow {
+                        self.release_slow.notified().await;
+                    } else {
+                        while self.peak.load(Ordering::Acquire) < 8 {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                    }
+                    if slow {
+                        self.slow.store(false, Ordering::Release);
+                    }
+                    self.live.fetch_sub(1, Ordering::Relaxed);
+                    super::super::provider::Outcome {
+                        failure: timeout.then(|| Failure::new("timeout")),
+                        usage: (!timeout).then_some(crate::persistence::runs::Usage {input: 200, output: 40, cached: None, reasoning: None, cost: 40_000, upper_estimate: true}),
+                        semantic: (!timeout).then(|| json!({
+                            "presentation": "document", "semanticType": "fixture", "summary": "Synthetic reply",
+                            "observations": [], "topic": null, "likelyPurpose": null, "tags": [], "entities": [],
+                            "suggestedStem": null, "sensitivity": [], "uncertainty": []
+                        })),
+                        status: (!timeout).then_some(200), cooldown: None, quota: Default::default(),
+                    }
+                })
+            }
+        }
+        tauri::async_runtime::block_on(async {
+            let root = std::fs::canonicalize(std::env::temp_dir())
+                .unwrap()
+                .join(format!("movroot-mixed-{}", Uuid::new_v4()));
+            let folder = root.join("scope");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("a-slow.txt"), "Slow test marker").unwrap();
+            std::fs::write(folder.join("b-timeout.txt"), "Timeout test marker").unwrap();
+            for i in 0..24 {
+                std::fs::write(
+                    folder.join(format!("c-{i:02}.txt")),
+                    "Fast synthetic content",
+                )
+                .unwrap();
+            }
+            std::fs::write(
+                folder.join("d-large.csv"),
+                b"label,value\nfixture,42\n".repeat(400_000),
+            )
+            .unwrap();
+            std::fs::write(
+                folder.join("e-office.docx"),
+                crate::device::archive_fixture(
+                    "word/document.xml",
+                    b"<w:p><w:t>Office sample</w:t></w:p>",
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                folder.join("f-archive.zip"),
+                crate::device::archive_fixture(
+                    "private-fixture.txt",
+                    b"Do not transmit archived members",
+                ),
+            )
+            .unwrap();
+            std::fs::File::create(folder.join("g-large.mp4"))
+                .unwrap()
+                .set_len(128 * 1024 * 1024)
+                .unwrap();
+            std::fs::write(folder.join("h-binary.bin"), [0, 128, 255]).unwrap();
+
+            let store = Store::start(&root.join("store")).unwrap();
+            let device = DeviceState::default();
+            device.page_ready();
+            let selected = device
+                .finish_picker(device.begin_picker().unwrap(), Some(folder))
+                .unwrap();
+            let selection = serde_json::to_value(selected).unwrap();
+            let scope = selection["scope"]["scopeId"].as_str().unwrap().to_owned();
+            let scope_id = Uuid::parse_str(&scope).unwrap();
+            let work = device.start(&scope, 1, None).unwrap().unwrap();
+            let listing = tauri::async_runtime::spawn_blocking({
+                let device = device.clone();
+                let store = store.clone();
+                move || device.discover_and_reconcile(work, Some(&Ok(store)))
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            let generation = listing.generation.unwrap();
+            let ids = device.listing_files(scope_id, generation).unwrap();
+            let (_, sources) = device.scoped_selection(scope_id, generation, &ids).unwrap();
+            let inference = State::default();
+            inference.page_ready();
+            let registry = Registry::default();
+            let binding = Binding {
+                session_id: inference.page_session().unwrap(),
+                scope_id,
+                listing_generation: generation,
+                run_id: Uuid::new_v4(),
+            };
+            let transport = Arc::new(Fake {
+                live: 0.into(),
+                peak: 0.into(),
+                calls: 0.into(),
+                slow: false.into(),
+                release_slow: Notify::new(),
+                payload_peak: 0.into(),
+            });
+            let context = Context {
+                device,
+                inference,
+                provider: transport.clone(),
+                resolve_key: || Ok("synthetic".into()),
+            };
+            let mut published_while_slow = false;
+            for attempt in 1..=2 {
+                let binding = if attempt == 1 {
+                    binding
+                } else {
+                    Binding {
+                        run_id: Uuid::new_v4(),
+                        ..binding
+                    }
+                };
+                let active = registry
+                    .register(binding, attempt, [attempt as u8; 32])
+                    .unwrap()
+                    .0;
+                let scheduled = tauri::async_runtime::spawn(run(
+                    context.clone(),
+                    active.clone(),
+                    store.clone(),
+                    sources.clone(),
+                    ImageMode::Prepared,
+                    0,
+                    None,
+                    Default::default(),
+                ));
+                tokio::time::timeout(Duration::from_secs(12), async {
+                    loop {
+                        let packet = active.updates(0);
+                        assert!(packet.candidates.len() <= 8);
+                        for candidate in packet.candidates {
+                            active.verdict(candidate.receipt, true);
+                        }
+                        if packet.counts.get("succeeded").copied().unwrap_or(0) > 0
+                            && transport.slow.load(Ordering::Acquire)
+                        {
+                            published_while_slow = true;
+                            transport.release_slow.notify_one();
+                        }
+                        if packet.phase == "terminal" {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                scheduled.await.unwrap();
+                let packet = active.updates(0);
+                assert_eq!(
+                    packet
+                        .counts
+                        .get(if attempt == 1 { "succeeded" } else { "reused" }),
+                    Some(&27)
+                );
+                assert_eq!(packet.counts.get("excluded"), Some(&3));
+                assert_eq!(packet.counts.get("failed"), Some(&1));
+                assert!(packet.rows.iter().any(|row| {
+                    row.entry
+                        .as_ref()
+                        .is_some_and(|entry| entry["metadata"]["archiveTypes"]["txt"] == 1)
+                }));
+                assert!(packet.rows.iter().any(|row| {
+                    row.entry
+                        .as_ref()
+                        .is_some_and(|entry| entry["coverage"]["strategy"] == "officeText")
+                }));
+                assert!(
+                    packet
+                        .rows
+                        .iter()
+                        .any(|row| row.entry.as_ref().is_some_and(|entry| {
+                            entry["coverage"]["sourceBytes"].as_u64().unwrap_or(0) > 8 * 1024 * 1024
+                                && entry["coverage"]["coveredBytes"].as_u64().unwrap_or(0)
+                                    <= 32 * 1024
+                        }))
+                );
+            }
+            assert!(published_while_slow);
+            let peak = transport.peak.load(Ordering::Relaxed);
+            eprintln!(
+                "mixed scheduler peak in-flight requests: {peak}, peak reserved payload units: {}",
+                transport.payload_peak.load(Ordering::Relaxed)
+            );
+            assert!(peak >= 8);
+            assert_eq!(
+                transport.calls.load(Ordering::Relaxed),
+                28,
+                "warm cache must not send extra requests"
+            );
+            let usage = serde_json::to_value(store.usage_summary().await.unwrap()).unwrap();
+            assert_eq!(usage["estimated"], 27 * 40_000);
+            assert_eq!(usage["reserved"], super::super::POLICY.reserve);
+            drop(context);
+            drop(store);
+            let _ = std::fs::remove_dir_all(root);
+        });
+    }
+
     #[test]
     fn scheduler_backfills_on_completion_and_bounds_ten_thousand_jobs() {
         tauri::async_runtime::block_on(async {
@@ -1391,6 +1715,36 @@ mod tests {
                 assert_eq!(completed.load(Ordering::Relaxed), 10_000);
             }
         });
+    }
+
+    #[test]
+    fn cancelled_start_cannot_admit_work_and_does_not_cancel_a_successor() {
+        let registry = Registry::default();
+        let binding = Binding {
+            session_id: Uuid::new_v4(),
+            scope_id: Uuid::new_v4(),
+            listing_generation: Uuid::new_v4(),
+            run_id: Uuid::new_v4(),
+        };
+        let cancelled = StartCancellation {
+            session_id: binding.session_id,
+            scope_id: binding.scope_id,
+            listing_generation: binding.listing_generation,
+            start_request_id: 1,
+        };
+        registry.cancel_start(cancelled);
+        assert!(matches!(
+            registry.register(binding, 1, [0; 32]),
+            Err(DeviceError::Cancelled)
+        ));
+        let (active, _) = registry.register(binding, 2, [0; 32]).unwrap();
+        registry.cancel_start(cancelled);
+        assert!(!active.cancelled.load(Ordering::Acquire));
+        registry.cancel_start(StartCancellation {
+            start_request_id: 2,
+            ..cancelled
+        });
+        assert!(active.cancelled.load(Ordering::Acquire));
     }
 
     #[test]

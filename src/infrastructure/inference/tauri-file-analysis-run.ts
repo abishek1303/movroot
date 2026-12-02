@@ -19,8 +19,11 @@ export const tauriFileAnalysisRun: AnalysisRunPort = {
     budgetNanos,
     parentRunId,
     retryIds,
+    wholeSource,
+    signal,
   ) {
     const sessionId = z.uuid().parse(await invoke("file_analysis_session"));
+    if (signal?.aborted) throw "cancelled";
     const request = {
       sessionId,
       scopeId,
@@ -30,10 +33,32 @@ export const tauriFileAnalysisRun: AnalysisRunPort = {
       budgetNanos,
       parentRunId,
       retryIds,
+      wholeSource,
       startRequestId: ++nextStart,
     };
     const start = () => invoke("start_file_analysis_run", { request });
-    return bindingSchema.parse(await start().catch(start));
+    const cancel = () => {
+      void invoke("cancel_file_analysis_run", {
+        start: {
+          sessionId,
+          scopeId,
+          listingGeneration,
+          startRequestId: request.startRequestId,
+        },
+      }).catch(() => undefined);
+    };
+    signal?.addEventListener("abort", cancel, { once: true });
+    try {
+      return bindingSchema.parse(
+        await start().catch((error: unknown) => {
+          if (signal?.aborted) throw "cancelled";
+          if (error === "busy") throw error;
+          return start();
+        }),
+      );
+    } finally {
+      signal?.removeEventListener("abort", cancel);
+    }
   },
   async updates(binding, afterSequence) {
     const packet = packetSchema.parse(

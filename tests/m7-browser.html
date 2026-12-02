@@ -1,0 +1,901 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>M7 Search acceptance</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script>
+      const first = "a242729a-420e-48fb-a14a-06b06476b541";
+      const second = "b8d7fc6e-2b30-4099-8a85-63ad9e7652aa";
+      const generation = "7d335ae1-08a0-41fb-a131-3525f64b5008";
+      const session = "fcf85426-0a59-4584-a291-041660a15382";
+      const scopeId = "fixture-scope";
+      const recordId = "7c6ef9cc-01e0-4ad5-8317-c007b476421c";
+      const fileNames = [
+        "concert-tickets.png",
+        "ticket-confirmation.jpg",
+        "event-receipt.pdf",
+      ];
+      const reasons = [
+        "Screenshot of two admission tickets with seating details.",
+        "Purchase confirmation showing a live music booking.",
+        "Receipt for the sample concert purchase.",
+      ];
+      const ids = fileNames.map(
+        (_, i) => `d2d78aeb-aa17-4041-8a2b-00000000000${i}`,
+      );
+      const previews = {
+        [ids[0]]: "/fixtures/m7-demo/Exhibit/orbital.png",
+        [ids[1]]: "/fixtures/m7-demo/Logistics/weekend.jpg",
+      };
+      const events = [];
+      let discovered = first;
+      let indexed = false;
+      let tracked = true;
+      let cancel;
+      let calls = 0;
+      let analysisDelay = 120;
+      let credentialsConfigured = location.hash.includes("visual");
+      const results = fileNames.map((name, index) => ({
+        id: ids[index],
+        version: generation,
+        result: recordId,
+        workspace: first,
+        workspaceLabel: "Entertainment",
+        name,
+        extension: name.split(".").at(-1),
+        parents: [index === 2 ? "Receipts" : "Concerts"],
+        reason: reasons[index],
+        access: index === 2 ? "indexed" : "verified",
+        summary: reasons[index],
+        category: "Concert booking",
+        tags: ["Concert"],
+        observations: ["Synthetic demo only."],
+      }));
+      const answer = {
+        outcome: "answered",
+        answer:
+          "I found your concert tickets. There’s a screenshot of two tickets, plus a confirmation and receipt from the purchase.",
+        files: results,
+        viaEmber: true,
+        estimatedNanos: 442_000,
+      };
+      const semantic = {
+        presentation: "document",
+        semanticType: "Project notes",
+        summary: "The demo uses a synthetic constellation exhibit.",
+        observations: ["Labels are printed at 18 points."],
+        topic: "Exhibit",
+        likelyPurpose: null,
+        tags: ["demo"],
+        entities: [],
+        suggestedStem: null,
+        sensitivity: [],
+        uncertainty: [],
+      };
+      localStorage.setItem(
+        "movroot.appearance",
+        JSON.stringify({
+          version: 2,
+          mode: "dark",
+          accent: "blue",
+          motion: "reduced",
+        }),
+      );
+      window.__TAURI_INTERNALS__ = {
+        transformCallback: () => 1,
+        unregisterCallback: () => {},
+        invoke: async (command, args = {}) => {
+          const { request } = args;
+          events.push({ command, request });
+          switch (command) {
+            case "register_library_scope":
+              return null;
+            case "workspace_exclusions":
+              return {
+                files: [],
+                folders: [],
+                proposalFiles: [],
+                excludedFiles: [],
+              };
+            case "list_library_sources":
+              return {
+                rows: [
+                  {
+                    id: first,
+                    workspace: first,
+                    label: "Entertainment",
+                    kind: "Folder",
+                    status: "Reconnect to sync",
+                    updated: null,
+                  },
+                ],
+                count: 1,
+              };
+            case "library_changes":
+              return false;
+            case "refresh_library_watch":
+              return null;
+            case "remove_library_source":
+              if (args.sourceId !== first) throw Error("Incorrect source");
+              tracked = false;
+              return null;
+            case "library_file_details":
+              return {
+                summary: reasons[0],
+                category: "Concert",
+                observations: ["Synthetic detail."],
+                tags: [],
+                parents: ["Concerts"],
+                workspace: first,
+              };
+            case "library_file_action":
+              return null;
+            case "reopen_library_file":
+              if (args.fileId !== ids[0]) throw Error("Incorrect rescan file");
+              return {
+                status: "selected",
+                scope: {
+                  scopeId,
+                  label: fileNames[0],
+                  capabilities: ["discover", "read"],
+                },
+              };
+            case "list_library_files": {
+              const catalog = Array.from({ length: 51 }, (_, index) => ({
+                ...results[index % results.length],
+                id:
+                  index < 3
+                    ? ids[index]
+                    : `d2d78aeb-aa17-4041-8a2b-${String(index).padStart(12, "0")}`,
+                name:
+                  fileNames[index % fileNames.length] +
+                  (index < 3 ? "" : ` (${index})`),
+              }));
+              if (indexed)
+                catalog.unshift({
+                  ...results[0],
+                  id: recordId,
+                  name: "notes.txt",
+                  extension: "txt",
+                  workspace: second,
+                  workspaceLabel: "New demo folder",
+                  parents: ["Exhibit"],
+                  summary: semantic.summary,
+                });
+              const filtered = catalog.filter((item) =>
+                item.name.toLowerCase().includes(request.query.toLowerCase()),
+              );
+              return {
+                rows: filtered
+                  .slice(request.offset, request.offset + request.size)
+                  .map((item) => ({
+                    id: item.id,
+                    name: item.name,
+                    parents: [item.workspaceLabel, ...item.parents],
+                    workspace: item.workspace,
+                    version: item.version,
+                    result: item.result,
+                    extension: item.extension,
+                    summary: item.summary.repeat(4),
+                    lastScan: 1_788_000_000_000,
+                    sources: tracked
+                      ? [{ id: first, label: "Entertainment", folder: true }]
+                      : [],
+                    sourceStatus: null,
+                    status: "Indexed",
+                  })),
+                count: filtered.length,
+              };
+            }
+            case "muse_ember_key_status":
+              return {
+                sessionId: session,
+                source: credentialsConfigured ? "secureStore" : "missing",
+                remainingDispatches: 20,
+              };
+            case "validate_muse_ember_key":
+              if (args.sessionId !== session)
+                throw Error("Wrong validation session");
+              return null;
+            case "release_spending_limit":
+              return (
+                args.value ??
+                (location.hash.includes("visual") ? 0 : 10_000_000)
+              );
+            case "set_muse_ember_key":
+              if (request.key !== "LLM_123_fixture")
+                throw { code: "authentication" };
+              credentialsConfigured = true;
+              return null;
+            case "ask_movroot":
+              calls++;
+              if (request.question === "cancel me")
+                return new Promise((resolve, reject) => {
+                  cancel = () => reject({ code: "cancelled" });
+                });
+              if (request.question === "no key")
+                throw { code: "credentialMissing" };
+              if (request.question === "no budget")
+                throw { code: "budgetExceeded" };
+              if (request.question === "invalid result")
+                return { ...answer, files: [results[0], results[0]] };
+              if (request.question === "nothing here")
+                return {
+                  outcome: "noMatches",
+                  answer: "No evidence found.",
+                  files: [],
+                  viaEmber: false,
+                  estimatedNanos: null,
+                };
+              if (request.question === "what was the total")
+                return {
+                  ...answer,
+                  outcome: "insufficientEvidence",
+                  answer: "The saved summary does not include a total.",
+                  files: [results[2]],
+                };
+              if (indexed && request.question === "what do the new notes say")
+                return {
+                  ...answer,
+                  answer: semantic.summary,
+                  files: [
+                    {
+                      ...results[0],
+                      id: recordId,
+                      workspace: second,
+                      workspaceLabel: "New demo folder",
+                      name: "notes.txt",
+                      extension: "txt",
+                      parents: [],
+                      reason: "Contains exhibit notes.",
+                      summary: semantic.summary,
+                    },
+                  ],
+                };
+              return answer;
+            case "cancel_muse_ember_inference":
+              if (args.sessionId !== session || args.requestId !== calls)
+                throw Error("Cancellation did not reuse the request binding");
+              cancel?.();
+              return;
+            case "search_file_action":
+              if (request.action === "preview") {
+                return (await fetch(previews[request.id])).arrayBuffer();
+              }
+              return new ArrayBuffer(0);
+            case "select_device_scope":
+              discovered = request.library ? second : first;
+              return {
+                status: "selected",
+                scope: {
+                  scopeId,
+                  label:
+                    discovered === first ? "Entertainment" : "New demo folder",
+                  capabilities: ["discover", "read"],
+                },
+              };
+            case "discover_device_files":
+              return {
+                status: "complete",
+                examined: 1,
+                unavailable: 0,
+                workspaceId: discovered,
+                generation,
+                files: [
+                  {
+                    fileId: recordId,
+                    displayName: "notes.txt",
+                    extension: "txt",
+                    sizeBytes: 4096,
+                  },
+                ],
+              };
+            case "load_file_analysis_cache":
+              return { entries: [], examined: request.fileIds.length };
+            case "file_analysis_cache_candidates":
+              return [];
+            case "file_analysis_usage":
+              return {
+                input: 0,
+                output: 0,
+                cached: 0,
+                reasoning: 0,
+                estimated: 0,
+                reserved: 0,
+                inFlight: 0,
+                unresolved: 0,
+                ambiguous: 0,
+                upperEstimate: false,
+              };
+            case "file_analysis_session":
+              return session;
+            case "start_file_analysis_run":
+              if (
+                discovered !== second ||
+                request.fileIds.length !== 1 ||
+                request.fileIds[0] !== recordId ||
+                request.budgetNanos !== 10_000_000
+              )
+                throw Error("Unexpected analysis authorization");
+              return {
+                sessionId: session,
+                scopeId,
+                listingGeneration: generation,
+                runId: recordId,
+              };
+            case "cancel_file_analysis_run":
+              return;
+            case "file_analysis_run_updates":
+              await new Promise((resolve) =>
+                setTimeout(resolve, analysisDelay),
+              );
+              indexed = true;
+              return {
+                binding: args.binding,
+                phase: "terminal",
+                reason: null,
+                cursor: 1,
+                highWater: 1,
+                counts: {},
+                finalSequence: 1,
+                candidates: [],
+                rows: [
+                  {
+                    sequence: 1,
+                    fileId: recordId,
+                    state: "succeeded",
+                    entry: null,
+                    error: null,
+                    receipt: recordId,
+                    result: semantic,
+                  },
+                ],
+              };
+            case "read_workspace_history":
+              if (request.query.kind !== "organizationSessions")
+                return { rows: [], next: null };
+              return {
+                rows: [
+                  {
+                    id: request.before ? second : first,
+                    workspaceId: first,
+                    name: request.before
+                      ? "Older workspace"
+                      : "Recent workspace",
+                    at: 100,
+                    status: "failed",
+                    files: 4,
+                    cost: null,
+                    upperEstimate: null,
+                    plan: null,
+                    applyRun: null,
+                    applyAt: null,
+                    stopReason: null,
+                    undoEligible: 0,
+                    needsReview: 0,
+                    recoveryRun: null,
+                    canContinue: 0,
+                  },
+                ],
+                next: request.before || request.search ? null : 42,
+              };
+            default:
+              throw Error("Unexpected IPC " + command);
+          }
+        },
+      };
+
+      (async () => {
+        const $ = (selector) => document.querySelector(selector);
+        const visible = (node) => node && node.getClientRects().length;
+        const button = (text) =>
+          [...document.querySelectorAll("button")].find(
+            (b) => visible(b) && b.textContent.trim() === text,
+          );
+        const nav = (text) =>
+          [...document.querySelectorAll("nav button")].find(
+            (b) => b.textContent.trim() === text,
+          );
+        const wait = async (ready, label) => {
+          for (let i = 0; i < 160; i++) {
+            if (ready()) return;
+            await new Promise((r) => setTimeout(r, 30));
+          }
+          throw Error("Timed out at " + label);
+        };
+        const assert = (condition, label) => {
+          if (!condition) throw Error(label);
+        };
+        const ask = async (value, byEnter = false) => {
+          await new Promise(requestAnimationFrame);
+          const input = $('[aria-label="Ask about your files"]');
+          Object.getOwnPropertyDescriptor(
+            HTMLTextAreaElement.prototype,
+            "value",
+          ).set.call(input, value);
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+          await wait(
+            () =>
+              $('button[aria-label="Ask Movroot"]')?.disabled === false &&
+              input.value === value,
+            "composer ready",
+          );
+          if (byEnter)
+            input.dispatchEvent(
+              new KeyboardEvent("keydown", {
+                key: "Enter",
+                bubbles: true,
+                cancelable: true,
+              }),
+            );
+          else $('button[aria-label="Ask Movroot"]').click();
+        };
+        const addFromLibrary = (label) => {
+          $(".library-add summary").click();
+          button(label).click();
+        };
+        const resultText = () => $(".search-answer")?.textContent;
+        const recorded = (command) =>
+          events.filter((event) => event.command === command);
+        try {
+          await wait(() => button("Choose folder"), "initial organizer");
+          if (!location.hash.includes("visual")) {
+            await wait(
+              () => $("dialog[open] #onboarding-key"),
+              "missing-key onboarding",
+            );
+            const key = $("#onboarding-key");
+            assert(
+              key.type === "password",
+              "Onboarding exposed the entered key",
+            );
+            button("Show key").click();
+            await wait(() => key.type === "text", "reveal entered key");
+            key.value = "invalid_fixture";
+            button("Validate and save").click();
+            await wait(
+              () => $("dialog[open]")?.textContent.includes("Meta rejected"),
+              "rejected key message",
+            );
+            key.value = "LLM_123_fixture";
+            button("Validate and save").click();
+            await wait(
+              () => !$("#onboarding-key") && credentialsConfigured,
+              "onboarding save",
+            );
+            button("Choose folder").click();
+            await wait(
+              () => $('[role="treeitem"][aria-label="notes.txt"]'),
+              "organizer file",
+            );
+            const row = $('[role="treeitem"][aria-label="notes.txt"]');
+            nav("Library").click();
+            await wait(() => visible($(".library-table")), "library table");
+            await wait(
+              () => $(".library-table").textContent.includes(fileNames[0]),
+              "first Library page",
+            );
+            const table = $(".library-table");
+            const pager = $('[aria-label="Library pages"]');
+            assert(
+              table.querySelectorAll("tbody tr").length === 10,
+              "Default page size",
+            );
+            assert(
+              table.scrollHeight > table.clientHeight,
+              "Library table does not scroll",
+            );
+            assert(
+              pager.getBoundingClientRect().bottom <= innerHeight,
+              "Pagination is below the window",
+            );
+            assert(!button("Sources"), "Separate Sources view remains");
+            assert(
+              table.textContent.includes("Entertainment / Concerts"),
+              "Actual parent is missing",
+            );
+            assert(
+              table.querySelector("time")?.dateTime ===
+                new Date(1_788_000_000_000).toISOString(),
+              "Last scan timestamp missing",
+            );
+            await wait(() => visible(button("Read more")), "analysis preview");
+            button("Read more").click();
+            await wait(
+              () =>
+                $("dialog[open]")?.textContent.includes("Synthetic detail."),
+              "shared file details",
+            );
+            button("Show in folder").click();
+            assert(
+              recorded("library_file_action").length === 1,
+              "Show in folder did not invoke the native action",
+            );
+            $('dialog[open] [aria-label="Close file details"]').click();
+            pager.querySelector('[aria-label="Next page"]').click();
+            await wait(
+              () => table.textContent.includes("(10)"),
+              "second Library page",
+            );
+            const pageSize = pager.querySelector("select");
+            pageSize.value = "25";
+            pageSize.dispatchEvent(new Event("change", { bubbles: true }));
+            await wait(
+              () => table.querySelectorAll("tbody tr").length === 25,
+              "updated Library page size",
+            );
+            assert(
+              recorded("list_library_files").at(-1).request.offset === 0,
+              "Page size did not reset the page",
+            );
+            nav("Search").click();
+            await wait(() => visible(button("Add context")), "Add context");
+            assert(
+              !$('[aria-label="Search scope"]'),
+              "Manual Search scope is still present",
+            );
+            assert(
+              !recorded("ask_movroot").length,
+              "Opening search spent credits",
+            );
+            nav("Organize").click();
+            assert(
+              $('[role="treeitem"][aria-label="notes.txt"]') === row,
+              "Organizer tree changed across tabs",
+            );
+          }
+          nav("Search").click();
+          await wait(() => visible($(".search-screen")), "Search");
+          assert(
+            nav("Search").getAttribute("aria-current") === "page",
+            "Search not selected",
+          );
+          await ask("Find the screenshot of my concert tickets", true);
+          await wait(
+            () => document.querySelectorAll(".search-file").length === 3,
+            "grounded result",
+          );
+          assert(
+            resultText().includes("I found your concert tickets") &&
+              $(".search-meta").textContent.includes("$0.00044"),
+            "Answer or estimate missing",
+          );
+          if (location.hash.includes("visual")) {
+            document.body.dataset.movrootSmoke = "passed";
+            return;
+          }
+          $('[aria-label="Details for concert-tickets.png"]').click();
+          await wait(
+            () =>
+              $("dialog[open]")?.textContent.includes("Synthetic demo only"),
+            "details",
+          );
+          $('dialog[open] [aria-label="Close file details"]').click();
+          $('[aria-label="Open file concert-tickets.png"]').click();
+          await wait(
+            () =>
+              recorded("search_file_action").some(
+                (e) => e.request.action === "open",
+              ),
+            "open file",
+          );
+          await wait(
+            () =>
+              !$('[aria-label="Show in folder event-receipt.pdf"]').disabled,
+            "open settled",
+          );
+          $('[aria-label="Show in folder event-receipt.pdf"]').click();
+          await wait(
+            () =>
+              recorded("search_file_action").some(
+                (e) => e.request.action === "reveal",
+              ),
+            "show supporting file in folder",
+          );
+          $('[aria-label="Settings"]').click();
+          await wait(
+            () => visible($("#settings-panel")),
+            "Settings from Search",
+          );
+          await wait(
+            () => $('[aria-label="Edit key"]'),
+            "configured key editor",
+          );
+          assert(
+            $(".key-health-label").textContent.trim() === "Configured",
+            "Status implied validation",
+          );
+          assert(
+            [...document.querySelectorAll("#settings-panel h3")]
+              .map((heading) => heading.textContent.trim())
+              .join(", ") === "Model & API, AI Spending, Appearance",
+            "Settings groups are missing or out of order",
+          );
+          assert($("#masked-meta-key").value === "", "Stored key was exposed");
+          $('[aria-label="Validate key"]').click();
+          await wait(
+            () => $(".key-health-label").textContent.trim() === "Connected",
+            "validated saved key",
+          );
+          $('[aria-label="Edit key"]').click();
+          await wait(() => $("#replacement-meta-key"), "replacement field");
+          assert(
+            $("#replacement-meta-key").value === "",
+            "Stored key appeared in the editor",
+          );
+          $('[aria-label="Show key"]').click();
+          await wait(
+            () => $("#replacement-meta-key").type === "text",
+            "reveal draft",
+          );
+          $('[aria-label="Hide key"]').click();
+          await wait(
+            () => $("#replacement-meta-key").type === "password",
+            "mask draft",
+          );
+          $('[aria-label="Cancel editing"]').click();
+          await wait(() => $('[aria-label="Edit key"]'), "cancel key editor");
+          const motion = $('[role="switch"]');
+          const originalMotion = motion.checked;
+          motion.click();
+          await wait(
+            () => motion.checked !== originalMotion,
+            "motion override",
+          );
+          motion.click();
+          await wait(
+            () => motion.checked === originalMotion,
+            "restore motion preference",
+          );
+          $('#settings-panel [aria-label="Back"]').click();
+          await wait(() => visible($(".search-results")), "retained answer");
+          assert(
+            $('[aria-label="Submitted question"]').textContent.includes(
+              "concert tickets",
+            ),
+            "Question lost through Settings",
+          );
+          nav("History").click();
+          await wait(
+            () => recorded("read_workspace_history").length,
+            "History",
+          );
+          const historyPages = () => $('[aria-label="History pages"]');
+          await wait(
+            () =>
+              historyPages()?.querySelector('[aria-label="Next page"]')
+                ?.disabled === false,
+            "first History page",
+          );
+          historyPages().querySelector('[aria-label="Next page"]').click();
+          await wait(
+            () => $(".history-list")?.textContent.includes("Older workspace"),
+            "next History page",
+          );
+          assert(
+            historyPages().textContent.includes("Page 2"),
+            "History page number did not advance",
+          );
+          assert(
+            historyPages().querySelector('[aria-label="Next page"]').disabled,
+            "Last page still allows Next",
+          );
+          historyPages().querySelector('[aria-label="Previous page"]').click();
+          await wait(
+            () => $(".history-list")?.textContent.includes("Recent workspace"),
+            "previous History page",
+          );
+          historyPages().querySelector('[aria-label="Next page"]').click();
+          await wait(
+            () => $(".history-list")?.textContent.includes("Older workspace"),
+            "second History page before resize",
+          );
+          const size = $(".history-page-size select");
+          size.value = "10";
+          size.dispatchEvent(new Event("change", { bubbles: true }));
+          await wait(
+            () => $(".history-list")?.textContent.includes("Recent workspace"),
+            "first History page after resize",
+          );
+          const resized = recorded("read_workspace_history").at(-1).request;
+          assert(
+            resized.pageSize === 10 && resized.before === undefined,
+            "History page size did not reset the cursor",
+          );
+
+          nav("Search").click();
+          await wait(
+            () => visible($(".search-results")),
+            "Search after History",
+          );
+          assert(calls === 1, "Answer or no-send navigation lost");
+          await ask("what was the total");
+          await wait(
+            () => resultText()?.includes("More evidence needed"),
+            "insufficient evidence",
+          );
+          await ask("nothing here");
+          await wait(
+            () => resultText()?.includes("No evidence found"),
+            "empty results",
+          );
+          await ask("invalid result");
+          await wait(
+            () => resultText()?.includes("couldn’t complete"),
+            "invalid output",
+          );
+          await ask("no budget");
+          await wait(
+            () => resultText()?.includes("allowance"),
+            "budget refusal",
+          );
+          await ask("no key");
+          await wait(() => button("Open Settings"), "credentials recovery");
+          await ask("cancel me");
+          await wait(
+            () => $('[aria-label="Cancel search"]') && cancel,
+            "loading state",
+          );
+          $('[aria-label="Cancel search"]').click();
+          await wait(
+            () => resultText()?.includes("Search cancelled"),
+            "cancellation",
+          );
+          const draft = $('[aria-label="Ask about your files"]');
+          Object.getOwnPropertyDescriptor(
+            HTMLTextAreaElement.prototype,
+            "value",
+          ).set.call(draft, "what do the new notes say");
+          draft.dispatchEvent(new Event("input", { bubbles: true }));
+          await new Promise(requestAnimationFrame);
+          const pickerCalls = recorded("select_device_scope").length;
+          const questionCalls = calls;
+          const previousAnswer = resultText();
+          button("Add context").click();
+          await wait(
+            () => visible($(".library-table")),
+            "Add context routes to Library",
+          );
+          addFromLibrary("Add files");
+          await wait(
+            () => $("dialog[open]")?.textContent.includes("Add files"),
+            "file consent",
+          );
+          assert(
+            recorded("select_device_scope").length === pickerCalls,
+            "Picker opened before consent",
+          );
+          analysisDelay = 550;
+          $("dialog[open] button[type=submit]").click();
+          await wait(
+            () =>
+              button("Background") &&
+              recorded("start_file_analysis_run").length === 1,
+            "automatic file analysis",
+          );
+          const filePicker = recorded("select_device_scope").at(-1).request;
+          assert(
+            filePicker.files === true && filePicker.library === true,
+            "Expected Library file picker",
+          );
+          assert(
+            !$("dialog[open]").matches(":modal"),
+            "Library indexing blocked app navigation",
+          );
+          nav("Search").click();
+          await wait(
+            () => visible($(".search-screen")),
+            "Search during analysis",
+          );
+          assert(
+            draft.value === "what do the new notes say" &&
+              resultText() === previousAnswer,
+            "Draft or conversation changed across tabs",
+          );
+          assert(
+            calls === questionCalls,
+            "Adding files sent a Search question",
+          );
+          await wait(() => indexed, "analysis continued off Library");
+          await ask("what do the new notes say");
+          await wait(
+            () => resultText()?.includes("constellation"),
+            "new files available to Search",
+          );
+          const questionRequest = recorded("ask_movroot").at(-1).request;
+          assert(
+            questionRequest.workspace === null &&
+              questionRequest.allowance === 10_000_000,
+            "Search did not use all eligible files and the configured limit",
+          );
+
+          $('[aria-label="New search"]').click();
+          await wait(() => visible($(".search-intro")), "reset to welcome");
+          const field = $('[aria-label="Ask about your files"]');
+          const height = field.offsetHeight;
+          Object.getOwnPropertyDescriptor(
+            HTMLTextAreaElement.prototype,
+            "value",
+          ).set.call(field, "First line\nSecond line\nThird line");
+          field.dispatchEvent(new Event("input", { bubbles: true }));
+          await wait(() => field.offsetHeight > height, "multiline expansion");
+
+          button("Add context").click();
+          await wait(() => visible($(".library-table")), "return to Library");
+          addFromLibrary("Add folder");
+          await wait(
+            () => $("dialog[open]")?.textContent.includes("Add folder"),
+            "folder consent",
+          );
+          $("dialog[open] button[type=submit]").click();
+          await wait(
+            () =>
+              $("dialog[open] progress") &&
+              recorded("start_file_analysis_run").length === 2,
+            "automatic folder analysis",
+          );
+          const folderPicker = recorded("select_device_scope").at(-1).request;
+          assert(
+            folderPicker.files !== true && folderPicker.library === true,
+            "Expected Library folder picker",
+          );
+          button("Cancel").click();
+          await wait(
+            () => $(".library-feedback")?.textContent.includes("Cancelled."),
+            "cancel folder ingestion",
+          );
+          await wait(
+            () =>
+              !$('button[aria-label="Rescan concert-tickets.png"]')?.disabled &&
+              $('button[aria-label="Rescan concert-tickets.png"]'),
+            "per-file rescan",
+          );
+          $('button[aria-label="Rescan concert-tickets.png"]').click();
+          await wait(
+            () =>
+              recorded("reopen_library_file").length === 1 &&
+              recorded("start_file_analysis_run").length === 3,
+            "existing pipeline rescanned file",
+          );
+          await wait(
+            () =>
+              !$('button[aria-label="Rescan concert-tickets.png"]').disabled,
+            "rescan settled",
+          );
+          button("concert-tickets.png").click();
+          await wait(() => $("dialog[open]"), "inspect tracking");
+          $("dialog[open] .library-tracking summary").click();
+          button("Stop tracking folder: Entertainment").click();
+          await wait(() => !tracked, "remove folder tracking");
+          assert(
+            recorded("register_library_scope").length === 2,
+            "Unexpected source registration",
+          );
+          assert(
+            !recorded("start_organization_run").length &&
+              !recorded("start_organization_execution").length,
+            "Context management organized files",
+          );
+
+          nav("Search").click();
+          await wait(() => visible(field), "Search after tracking changes");
+          assert(
+            field.value.includes("Second line") && calls === questionCalls + 1,
+            "Folder ingestion changed or sent the draft",
+          );
+
+          document.body.dataset.movrootSmoke = "passed";
+          document.title = "PASS · M7 Search acceptance";
+        } catch (error) {
+          document.body.dataset.movrootSmoke = String(error);
+          document.title = "FAIL · M7 Search acceptance";
+        }
+      })();
+    </script>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

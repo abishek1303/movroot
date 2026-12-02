@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import { Check, CircleMinus, Ellipsis, TriangleAlert, X } from "lucide-react";
+import { Check, CircleMinus, Ellipsis, X } from "lucide-react";
 import {
   Camera,
   Code,
@@ -62,21 +62,14 @@ export function AnalyzeSummary({
   settled,
   total,
   success,
-  outcomes,
+  unsupported,
 }: {
   groups: Ranked;
   active?: string;
   filter: (name?: string) => void;
   motion: boolean;
-  outcomes?: string;
-  phase:
-    | "restored"
-    | "unsupported"
-    | "running"
-    | "complete"
-    | "partial"
-    | "failed"
-    | "cancelled";
+  unsupported?: boolean;
+  phase: "running" | "complete" | "failed" | "interrupted";
   settled: number;
   total: number;
   success: number;
@@ -246,7 +239,7 @@ export function AnalyzeSummary({
   }, [ratio, count, total, phase, motion]);
   useGSAP(
     () => {
-      if (!motion || (phase !== "complete" && phase !== "restored")) return;
+      if (!motion || phase !== "complete" || settled !== total) return;
       gsap.fromTo(
         ".analysis-ring-track",
         { rotation: -90 },
@@ -276,29 +269,26 @@ export function AnalyzeSummary({
         ease: "back.out(1.4)",
       });
     },
-    { scope: ring, dependencies: [phase, motion], revertOnUpdate: true },
+    {
+      scope: ring,
+      dependencies: [phase, motion, settled, total],
+      revertOnUpdate: true,
+    },
   );
   const label = {
     running: "Processed",
     complete: "Analyzed",
-    restored: "Restored",
-    unsupported: "No supported files",
-    partial: "Partially analyzed",
-    failed: "Incomplete",
-    cancelled: "Cancelled",
+    failed: unsupported ? "No supported files" : "Failed",
+    interrupted: "Interrupted",
   }[phase];
   const Mark = {
     running: null,
     complete: Check,
-    restored: Check,
-    unsupported: null,
-    partial: TriangleAlert,
     failed: X,
-    cancelled: CircleMinus,
+    interrupted: CircleMinus,
   }[phase];
   return (
     <div className="analyze-summary">
-      {outcomes && phase !== "running" && <p role="status">{outcomes}</p>}
       <div
         className="analysis-ring"
         data-phase={phase}

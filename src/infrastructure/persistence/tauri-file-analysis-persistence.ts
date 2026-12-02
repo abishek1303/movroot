@@ -45,13 +45,13 @@ export const tauriFileAnalysisPersistence = {
   async loadUsage() {
     return usageSchema.parse(await invoke("file_analysis_usage"));
   },
-  async candidates(scopeId, imageMode) {
+  async candidates(scopeId, fileIds, imageMode) {
     return z
       .array(fileIdSchema)
-      .max(10_000)
+      .max(fileIds.length)
       .parse(
         await invoke("file_analysis_cache_candidates", {
-          request: { scopeId, imageMode },
+          request: { scopeId, fileIds, imageMode },
         }),
       );
   },

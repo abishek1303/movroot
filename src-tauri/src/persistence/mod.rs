@@ -1,6 +1,7 @@
 mod attempts;
 pub(crate) mod catalog;
 pub(crate) mod history;
+pub(crate) mod library;
 pub(crate) mod results;
 
 pub(crate) mod runs;
@@ -25,6 +26,13 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0006_relocated_result_refs.sql"),
     include_str!("migrations/0007_execution_dependencies.sql"),
     include_str!("migrations/0008_organization_taxonomy_stage.sql"),
+    include_str!("migrations/0009_filesystem_heads_apply_step.sql"),
+    include_str!("migrations/0010_explicit_organization_intent.sql"),
+    include_str!("migrations/0011_search.sql"),
+    include_str!("migrations/0012_production_policy.sql"),
+    include_str!("migrations/0013_library.sql"),
+    include_str!("migrations/0014_library_scan_history.sql"),
+    include_str!("migrations/0015_workspace_exclusions.sql"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,7 +198,7 @@ fn open(directory: &Path) -> Result<(File, Connection)> {
 fn migrate(connection: &mut Connection, migrations: &[&str]) -> Result<()> {
     loop {
         let version: i32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if matches!(version, 2 | 3 | 7) && migrations.len() > version as usize {
+        if matches!(version, 2 | 3 | 7 | 10 | 11) && migrations.len() > version as usize {
             let application: i32 =
                 connection.pragma_query_value(None, "application_id", |row| row.get(0))?;
             if application != APPLICATION_ID {
@@ -317,13 +325,13 @@ fn recover(connection: &mut Connection) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    pub(super) struct Directory(pub(super) std::path::PathBuf);
+    pub(crate) struct Directory(pub(crate) std::path::PathBuf);
 
     impl Directory {
-        pub(super) fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self(std::env::temp_dir().join(format!("movroot-db-{}", uuid::Uuid::new_v4())))
         }
     }
@@ -799,3 +807,5 @@ mod tests {
 
 pub(crate) mod execution;
 pub(crate) mod organization;
+
+pub(crate) mod search;

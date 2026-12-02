@@ -1,0 +1,1 @@
+CREATE INDEX filesystem_heads_apply_step ON filesystem_file_heads(apply_step_id);

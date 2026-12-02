@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 
 export function Pagination({
@@ -27,12 +28,14 @@ export function Pagination({
 export function PageControls({
   label,
   range,
+  pageSizeControl,
   indicator,
   onPrevious,
   onNext,
 }: {
   label: string;
   range?: string;
+  pageSizeControl?: ReactNode;
   indicator: string;
   onPrevious?: () => void;
   onNext?: () => void;
@@ -40,6 +43,7 @@ export function PageControls({
   return (
     <nav className="collection-pages" aria-label={label}>
       <span>{range}</span>
+      {pageSizeControl}
       <button
         type="button"
         aria-label="Previous page"

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
-import manifest from "../../../../fixtures/organization-v1.json";
+import manifest from "../../../../fixtures/organization-v2.json";
 import { fitsRequest, outputBudget, reserveNanodollars } from "./planning";
 import { organizationWire, validateChoices } from "./wire";
 
@@ -14,7 +14,7 @@ describe("organization requests", () => {
       });
       delete schema.$schema;
       expect(manifest.stages[stage].schema).toEqual(schema);
-      expect(manifest.stages[stage].name).toBe(`org_${stage}_v1`);
+      expect(manifest.stages[stage].name).toBe(`org_${stage}_v2`);
     }
   });
 
@@ -28,10 +28,25 @@ describe("organization requests", () => {
     expect(reserveNanodollars(96 * 1024, 12_000)).toBe(49_948_800);
   });
 
+  it("separates explicit root moves from renaming in the current parent", () => {
+    const choice = { f: "one", d: null, r: "clearName" };
+    for (const [k, n, valid] of [
+      ["root", null, true],
+      ["current", "new-stem", true],
+      ["current", null, false],
+      ["folder", "new-stem", false],
+    ] as const) {
+      expect(
+        organizationWire.assign.safeParse({ choices: [{ ...choice, k, n }] })
+          .success,
+      ).toBe(valid);
+    }
+  });
+
   it("requires one validated disposition for each file and refuses unknown folders", () => {
     const choice = {
       f: "f1",
-      k: "place",
+      k: "folder",
       d: "d1",
       n: null,
       r: "project",

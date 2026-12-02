@@ -19,7 +19,7 @@ export function useExecution(port: ExecutionPort) {
   const [busy, setBusy] = useState(false);
 
   async function start(binding: OrganizationScope, action: ExecutionAction) {
-    if (active.current) return false;
+    if (active.current) return undefined;
     const token: { scopeId: string; id?: string } = {
       scopeId: binding.scopeId,
     };
@@ -45,12 +45,12 @@ export function useExecution(port: ExecutionPort) {
         }
         cursor = next.cursor;
         if (!executionActive(next.phase) && cursor === next.highWater)
-          return !!next.runId;
+          return { ...next, issues: [...issues] };
         await new Promise((resolve) => setTimeout(resolve, 250));
       }
     } catch (error) {
       setError(String(error));
-      return false;
+      return undefined;
     } finally {
       active.current = undefined;
       setBusy(false);

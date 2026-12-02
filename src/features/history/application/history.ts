@@ -54,8 +54,9 @@ export const historyRows = {
   organizationSnapshot: z.strictObject({
     id: cursor,
     folder: z.boolean(),
-    before: z.array(z.string()).max(4).nullable(),
-    after: z.array(z.string()).max(4).nullable(),
+    before: z.array(z.string()).max(33).nullable(),
+    after: z.array(z.string()).max(33).nullable(),
+    verification: z.string().nullable().optional(),
   }),
   filesystemRuns: z.strictObject({
     id: z.uuid(),
@@ -168,6 +169,7 @@ export interface HistoryRepository {
     query: Q,
     before?: number,
     search?: string,
+    pageSize?: HistoryPageSize,
   ): Promise<HistoryPage<Q["kind"]>>;
 }
 
@@ -179,3 +181,6 @@ export type OrganizationIntent = {
   inspectRun?: string;
   closeStep?: number;
 };
+
+export const historyPageSizes = [10, 25, 50] as const;
+export type HistoryPageSize = (typeof historyPageSizes)[number];

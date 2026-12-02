@@ -41,7 +41,8 @@ impl Store {
         query: HistoryQuery,
         before: Option<i64>,
     ) -> Result<HistoryPage> {
-        self.search_history(query, before, String::new()).await
+        self.search_history(query, before, String::new(), None)
+            .await
     }
 
     pub(crate) async fn search_history(
@@ -49,10 +50,11 @@ impl Store {
         query: HistoryQuery,
         before: Option<i64>,
         search: String,
+        page_size: Option<usize>,
     ) -> Result<HistoryPage> {
         self.read(move |db| {
-            // The renderer supplies filters and a cursor. Query text and page size stay native.
-            let page_size = if matches!(&query, HistoryQuery::OrganizationSnapshot { .. }) { 256 } else { PAGE_SIZE };
+            // SQL stays native. The command admits only supported session page sizes.
+            let page_size = if matches!(&query, HistoryQuery::OrganizationSnapshot { .. }) { 256 } else { page_size.unwrap_or(PAGE_SIZE) };
             let (sql, filter) = match query {
                 HistoryQuery::OrganizationSessions => (ORGANIZATION_SESSIONS, String::new()),
                 HistoryQuery::OrganizationSnapshot { run_id } => (ORGANIZATION_SNAPSHOT, run_id.to_string()),
@@ -182,6 +184,7 @@ ORDER BY i.rowid DESC LIMIT ?3";
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ContinuationMember {
+    pub not_prepared: bool,
     pub name: String,
     #[serde(skip)]
     pub object: Vec<u8>,
@@ -201,19 +204,19 @@ impl Store {
     ) -> Result<Vec<ContinuationMember>> {
         self.read(move |db| {
             let mut query = db.prepare(
-                "SELECT coalesce(i.display_name, f.display_name), f.object_key, v.stat_stamp, v.source_sha256, i.representation
+                "SELECT coalesce(i.display_name, f.display_name), f.object_key, v.stat_stamp, v.source_sha256, i.representation, coalesce(i.failure_code='notPrepared',0)
                  FROM analysis_run_items i JOIN analysis_runs r ON r.id = i.run_id
                  JOIN file_versions v ON v.id = i.file_version_id JOIN files f ON f.id = v.file_id
                  JOIN analysis_profiles p ON p.id = r.profile_id
                  WHERE r.id = ?1 AND r.workspace_id = ?2 AND r.state <> 'running'
-                   AND p.provider_key = ?3 AND p.model_key = ?4 AND p.semantic_schema = ?5 AND p.pipeline_revision = ?6
-                 ORDER BY i.ordinal LIMIT 10000",
+                   AND p.provider_key = ?3 AND p.model_key = ?4 AND p.semantic_schema = ?5 AND p.pipeline_revision <= ?6
+                 ORDER BY i.ordinal",
             )?;
             use crate::inference::file;
             let rows = query.query_map(params![parent.to_string(), workspace, file::PROVIDER,
                 file::CONFIG.model, file::CONFIG.name, file::CONFIG.pipeline_revision], |row| {
                 Ok(ContinuationMember { name: row.get(0)?, object: row.get(1)?, stamp: row.get(2)?,
-                    digest: row.get(3)?, representation: row.get(4)? })
+                    digest: row.get(3)?, representation: row.get(4)?, not_prepared: row.get(5)? })
             })?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         }).await
@@ -268,7 +271,8 @@ ORDER BY s.id DESC LIMIT ?3";
 const ORGANIZATION_SESSIONS: &str = "
 SELECT r.rowid, json_object(
   'id',r.id,'workspaceId',w.id,'name',w.label,'at',coalesce(a.authorized_at,r.started_at),
-  'status', CASE WHEN a.id IS NOT NULL THEN a.state WHEN r.state='completed' THEN 'proposed' ELSE r.state END,
+  'status', CASE WHEN a.id IS NOT NULL THEN a.state WHEN r.state='completed' AND d.status='complete' AND EXISTS(SELECT 1 FROM organization_items i WHERE i.plan_id=p.id AND i.disposition IN ('keep','inherited'))
+       AND NOT EXISTS(SELECT 1 FROM organization_items i WHERE i.plan_id=p.id AND i.disposition NOT IN ('keep','inherited','held')) THEN 'noChanges' WHEN r.state='completed' THEN 'proposed' ELSE r.state END,
   'plan',p.id,'applyRun',a.id,'applyAt',a.finished_at,'stopReason',coalesce(a.stop_reason,r.stop_reason),
   'files',(SELECT count(*) FROM organization_members m WHERE m.run_id=r.id),
   'cost',(SELECT sum(ia.estimated_nanos) FROM inference_attempts ia JOIN organization_steps s
@@ -282,6 +286,7 @@ SELECT r.rowid, json_object(
      SELECT 1 FROM filesystem_steps s WHERE s.run_id=u.id AND s.state IN ('intent','needsReview')) ORDER BY u.rowid DESC LIMIT 1),
   'canContinue',a.id IS NULL AND r.state IN ('failed','partial','interrupted','cancelled'))
 FROM organization_runs r JOIN workspaces w ON w.id=r.workspace_id
+LEFT JOIN discovery_runs d ON d.id=r.scan_id
 LEFT JOIN organization_plans p ON p.run_id=r.id
 LEFT JOIN filesystem_runs a ON a.plan_id=p.id AND a.kind='apply'
 WHERE ?1='' AND r.rowid < coalesce(?2,9223372036854775807)
@@ -293,22 +298,26 @@ SELECT id,row FROM (
   SELECT m.ordinal+1 AS id, json_object('id',m.ordinal+1,'folder',json('false'),
     'before',json(coalesce(s.from_path_json,m.location_json)),
     'after',json(CASE
+      WHEN a.id IS NULL AND d.status='complete' AND EXISTS(SELECT 1 FROM organization_items i WHERE i.plan_id=p.id AND i.disposition IN ('keep','inherited'))
+       AND NOT EXISTS(SELECT 1 FROM organization_items i WHERE i.plan_id=p.id AND i.disposition NOT IN ('keep','inherited','held')) THEN m.location_json
       WHEN a.finished_at IS NULL THEN NULL
       WHEN s.id IS NULL OR s.state='queued' THEN m.location_json
-      WHEN s.state='done' AND s.verification='verified' THEN s.to_path_json
-    END)) AS row
+      WHEN s.state='done' AND (s.verification='verified' OR (s.settled_at IS NOT NULL AND s.evidence_origin IS NOT NULL)) THEN s.to_path_json
+    END),'verification',s.verification) AS row
   FROM organization_members m
+  LEFT JOIN organization_runs r ON r.id=m.run_id
+  LEFT JOIN discovery_runs d ON d.id=r.scan_id
   LEFT JOIN organization_plans p ON p.run_id=m.run_id
   LEFT JOIN filesystem_runs a ON a.plan_id=p.id AND a.kind='apply'
   LEFT JOIN filesystem_steps s ON s.run_id=a.id AND s.file_id=m.file_id
   WHERE m.run_id=?1
   UNION ALL
   SELECT s.ordinal+10001 AS id, json_object('id',s.ordinal+10001,'folder',json('true'),
-    'before',NULL,'after',json(s.to_path_json)) AS row
+    'before',NULL,'after',json(s.to_path_json),'verification',s.verification) AS row
   FROM filesystem_steps s JOIN filesystem_runs a ON s.run_id=a.id
   JOIN organization_plans p ON p.id=a.plan_id
   WHERE p.run_id=?1 AND a.kind='apply' AND a.finished_at IS NOT NULL
-    AND s.kind='mkdir' AND s.state='done' AND s.verification='verified'
+    AND s.kind='mkdir' AND s.state='done' AND (s.verification='verified' OR (s.settled_at IS NOT NULL AND s.evidence_origin IS NOT NULL))
 ) WHERE id < coalesce(?2,9223372036854775807)
 ORDER BY id DESC LIMIT ?3";
 
@@ -322,27 +331,32 @@ mod tests {
         db.execute_batch(
             r#"
             CREATE TABLE workspaces(id,label);
-            CREATE TABLE organization_runs(id,workspace_id,started_at,state,stop_reason);
+            CREATE TABLE organization_runs(id,workspace_id,started_at,state,stop_reason,scan_id);
+            CREATE TABLE discovery_runs(id,status);
+            INSERT INTO discovery_runs VALUES (1,'complete');
             CREATE TABLE organization_plans(id,run_id);
             CREATE TABLE organization_members(run_id,ordinal,file_id,location_json);
+            CREATE TABLE organization_items(plan_id,disposition);
             CREATE TABLE organization_steps(id,run_id);
             CREATE TABLE inference_attempts(organization_step_id,estimated_nanos,accounting_state,upper_estimate);
             CREATE TABLE filesystem_runs(id,plan_id,apply_run_id,kind,state,authorized_at,finished_at,stop_reason);
-            CREATE TABLE filesystem_steps(id,run_id,ordinal,file_id,from_path_json,to_path_json,kind,state,verification);
+            CREATE TABLE filesystem_steps(id,run_id,ordinal,file_id,from_path_json,to_path_json,kind,state,verification,settled_at,evidence_origin);
             CREATE TABLE filesystem_file_heads(apply_step_id,expected_version_id);
             CREATE TABLE file_versions(id,superseded_at);
             INSERT INTO workspaces VALUES ('workspace','Synthetic workspace');
-            INSERT INTO organization_runs VALUES ('applied','workspace',1,'completed',NULL), ('draft','workspace',2,'completed',NULL);
-            INSERT INTO organization_plans VALUES ('plan','applied'), ('draft-plan','draft');
+            INSERT INTO organization_runs VALUES ('applied','workspace',1,'completed',NULL,1), ('draft','workspace',2,'completed',NULL,1), ('keep-run','workspace',0,'completed',NULL,1);
+            INSERT INTO organization_plans VALUES ('plan','applied'), ('draft-plan','draft'), ('keep-plan','keep-run');
+            INSERT INTO organization_items VALUES ('keep-plan','keep');
             INSERT INTO organization_members VALUES
               ('applied',0,'moved','["Old","receipt.txt"]'),
               ('applied',1,'uncertain','["notes.txt"]'),
               ('applied',2,'untouched','["reference.txt"]');
+            INSERT INTO organization_members VALUES ('keep-run',0,'kept','["kept.txt"]');
             INSERT INTO filesystem_runs VALUES ('apply','plan',NULL,'apply','partial',3,4,NULL);
             INSERT INTO filesystem_steps VALUES
-              (10,'apply',0,NULL,NULL,'["Receipts"]','mkdir','done','verified'),
-              (11,'apply',1,'moved','["Old","receipt.txt"]','["Receipts","receipt.txt"]','move','done','verified'),
-              (12,'apply',2,'uncertain','["notes.txt"]','["Receipts","notes.txt"]','move','needsReview','uncertain');
+              (10,'apply',0,NULL,NULL,'["Receipts"]','mkdir','done','changed',4,'live'),
+              (11,'apply',1,'moved','["Old","receipt.txt"]','["Receipts","receipt.txt"]','move','done','changed',4,'live'),
+              (12,'apply',2,'uncertain','["notes.txt"]','["Receipts","notes.txt"]','move','needsReview','uncertain',4,'live');
             INSERT INTO organization_steps VALUES ('step','applied');
             INSERT INTO inference_attempts VALUES ('step',230,'reconciled',0), ('step',NULL,'outstanding',1);
             "#,
@@ -359,10 +373,13 @@ mod tests {
                 .unwrap()
         };
         let sessions = read(ORGANIZATION_SESSIONS, "");
-        assert_eq!(sessions[0]["status"], "proposed");
-        assert_eq!(sessions[1]["status"], "partial");
-        assert_eq!(sessions[1]["cost"], 230);
-        assert_eq!(sessions[1]["needsReview"], 1);
+        assert_eq!(sessions[0]["status"], "noChanges");
+        assert_eq!(sessions[2]["status"], "partial");
+        assert_eq!(sessions[1]["status"], "proposed");
+        let unchanged = read(ORGANIZATION_SNAPSHOT, "keep-run");
+        assert_eq!(unchanged[0]["before"], unchanged[0]["after"]);
+        assert_eq!(sessions[2]["cost"], 230);
+        assert_eq!(sessions[2]["needsReview"], 1);
         let snapshot = read(ORGANIZATION_SNAPSHOT, "applied");
         assert_eq!(snapshot[0]["after"], serde_json::json!(["Receipts"]));
         assert_eq!(snapshot[1]["after"], serde_json::json!(["reference.txt"]));

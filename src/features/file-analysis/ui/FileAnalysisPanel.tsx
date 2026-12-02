@@ -1,3 +1,4 @@
+import { FileDetailsContent } from "./FileDetailsContent";
 import {
   FolderExplorer,
   folderPath,
@@ -8,13 +9,13 @@ import { AnalyzeSummary, rankCategories } from "./AnalyzeSummary";
 import { Pagination } from "../../../components/Pagination";
 import type { Plan } from "../../organization/application/organization";
 import type { ExecutionStatus } from "../../organization/application/execution";
-import { summarizeAnalysis, unsupportedOutcome } from "../application/outcomes";
+import { summarizeAnalysis } from "../application/outcomes";
 import type { ExecutionAction } from "../../organization/application/execution";
 import type { OrganizationIntent } from "../../history/application/history";
 import type { OrganizationPort } from "../../organization/application/organization";
 import { createAnalysisController, needsKey } from "../application/controller";
 import { projectSemanticCategories } from "../application/semantic-category";
-import { Info, Layers, ArrowRight, X } from "lucide-react";
+import { Info, Layers, ArrowRight, LoaderCircle, X } from "lucide-react";
 import { AnalyzeExcerpt, AnalyzeStatus } from "./AnalyzeFileRow";
 import {
   FilesystemBrowser,
@@ -22,20 +23,16 @@ import {
   FileTypeIcon,
   rowPageSize,
 } from "./FilesystemBrowser";
-import { fileVisualKind } from "../../../components/motion/Artwork";
 import type { Failure } from "../../inference/application/contracts";
+import { fileVisualKind } from "../../../components/motion/Artwork";
 import { Flip, gsap, useGSAP } from "../../../components/motion/engine";
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type {
   Discovery,
+  DiscoveryBatch,
+  ExclusionChange,
   FileId,
+  WorkspaceExclusions,
   ScopeId,
 } from "../../discovery/application/contracts";
 import type {
@@ -75,21 +72,71 @@ function failureMessage(code: Failure["code"]) {
     case "accessDenied":
       return "This project does not have access to the analysis model.";
     case "rateLimited":
-      return "Meta is limiting requests. Try again shortly.";
+      return "Meta is limiting requests.";
     case "timeout":
       return "Meta did not respond in time.";
     case "persistenceUnavailable":
-      return "Local persistence is unavailable. File analysis has stopped.";
+      return "Analysis results could not be saved.";
     case "budgetExceeded":
-      return "The session budget was reached. Go back and analyze fewer files at a time, or organize the available results.";
+      return "The spending limit was reached.";
     case "staleSession":
     case "busy":
-      return "Analysis is temporarily unavailable. Try again.";
-    case "cancelled":
-      return "Analysis was cancelled.";
+      return "Analysis could not start.";
+
     default:
-      return "A file could not be analyzed. See file details.";
+      return "Analysis could not finish. Check the file statuses below.";
   }
+}
+
+function fileIconTone(extension?: string) {
+  const suffix = extension?.toLowerCase() ?? "";
+  if (/^(mp4|mov|mkv|webm|avi)$/.test(suffix)) return "video";
+  if (/^(mp3|wav|m4a|flac|ogg)$/.test(suffix)) return "audio";
+  if (/^(zip|7z|rar|tar|gz)$/.test(suffix)) return "archive";
+  return fileVisualKind(extension);
+}
+
+// Group filename metadata for Discover only. Analysis has its own format checks.
+const discoverTypes = [
+  {
+    name: "Media",
+    tone: "image",
+    extensions:
+      /^(apng|avif|bmp|gif|heic|heif|ico|jpe?g|png|raw|svg|tiff?|webp|aac|aiff?|flac|m4a|mp3|oga|ogg|opus|wav|wma|avi|m4v|mkv|mov|mp4|mpeg|mpg|ogv|webm|wmv)$/,
+  },
+  {
+    name: "Documents",
+    tone: "text",
+    extensions:
+      /^(doc[mx]?|dot[xm]?|log|md|markdown|od[pt]|pages|pdf|ppt[mx]?|rtf|tex|text|txt)$/,
+  },
+  {
+    name: "Data",
+    tone: "data",
+    extensions:
+      /^(arrow|avro|csv|db|feather|geojson|json[cl]?|ndjson|numbers|ods|parquet|sas7bdat|sqlite3?|tsv|xls[bmx]?|xml)$/,
+  },
+  {
+    name: "Code",
+    tone: "code",
+    extensions:
+      /^(asm|bash|bat|c|cc|cfg|clj|cmd|conf|config|cpp|cs|css|dart|fish|go|graphql|h|hpp|hs|html?|ini|java|js|jsx|kt|kts|lua|mjs|php|pl|ps1|py|rb|rs|sass|scala|scss|sh|sql|svelte|swift|toml|ts|tsx|vue|yaml|yml|zsh)$/,
+  },
+] as const;
+const otherType = { name: "Other", tone: "other" } as const;
+
+function discoverType({ extension, displayName }: Discovery["files"][number]) {
+  const suffix = extension?.toLowerCase() ?? "";
+  if (suffix === "txt" && /^cmakelists\.txt$/i.test(displayName))
+    return discoverTypes[3];
+  return (
+    discoverTypes.find(({ extensions }) => extensions.test(suffix)) ??
+    (/^(?:dockerfile|makefile|\.env(?:\..+)?|\.editorconfig|\.gitignore|\.gitattributes|\.npmrc)$/i.test(
+      displayName,
+    )
+      ? discoverTypes[3]
+      : otherType)
+  );
 }
 
 export function FileAnalysisPanel({
@@ -104,11 +151,17 @@ export function FileAnalysisPanel({
   onConfigure,
   scope,
   files,
+  scanView,
+  scanning,
+  discoveryReady,
+  exclusions,
+  onExclusionChange,
+  directories,
   generation,
-  parentRunId,
   deviceBusy,
   review,
   onReview,
+  onOrganizationDone,
   onBusy,
   resetSignal,
   motionEnabled,
@@ -117,6 +170,8 @@ export function FileAnalysisPanel({
   folder,
   configuredImageMode,
   budget,
+  onBudgetChange,
+  onRegisterSource,
   onPreview,
   preview,
   onPreviewError,
@@ -137,12 +192,18 @@ export function FileAnalysisPanel({
   footerHost: HTMLElement | null;
   onExecute?: (action: ExecutionAction) => Promise<void>;
   generation?: string;
-  parentRunId?: string;
   onConfigure: () => void;
   scope: ScopeId;
   files: Discovery["files"];
+  scanView?: DiscoveryBatch;
+  scanning: boolean;
+  discoveryReady: boolean;
+  exclusions?: WorkspaceExclusions;
+  onExclusionChange: (change: ExclusionChange) => Promise<void>;
+  directories?: Discovery["directories"];
   deviceBusy: boolean;
   review: boolean;
+  onOrganizationDone: () => void;
   onReview: (review: boolean) => void;
   onBusy: (busy: boolean) => void;
   resetSignal: AbortSignal;
@@ -151,48 +212,43 @@ export function FileAnalysisPanel({
   discovering: boolean;
   configuredImageMode: ImageMode;
   budget: number;
+  onBudgetChange?: (budget: number) => void;
+  onRegisterSource?: (scope: ScopeId) => Promise<void>;
   folder: string;
   onPreview: (id: FileId, name: string) => void;
   preview?: { url: string; fileId: FileId };
   onPreviewError: () => void;
   onPreviewLoad: () => void;
 }) {
-  const [selected, setSelection] = useState<Set<FileId>>(
-    () =>
-      new Set(
-        files.length <= fileAnalysisPolicy.selection
-          ? files.map(({ fileId }) => fileId)
-          : [],
-      ),
+  const excludedFiles = useMemo(
+    () => new Set(exclusions?.excludedFiles),
+    [exclusions],
   );
-  const selection = useMemo(
-    () =>
-      files
-        .filter((file) => selected.has(file.fileId))
-        .map((file) => file.fileId),
-    [files, selected],
+  const proposalExclusions = useMemo(
+    () => new Set(exclusions?.proposalFiles),
+    [exclusions],
   );
   const discoverStage = useRef<HTMLDivElement>(null);
-  const changedSelection = useRef<FileId | undefined>(undefined);
-  useGSAP(
-    () => {
-      const id = changedSelection.current;
-      changedSelection.current = undefined;
-      if (!id || !discovering || !motionEnabled) return;
-      const box = Array.from(
-        discoverStage.current?.querySelectorAll<HTMLInputElement>(
-          "[data-selection-id]",
-        ) ?? [],
-      ).find((input) => input.dataset.selectionId === id);
-      if (box)
-        gsap.from(box, { scale: 0.84, duration: 0.17, ease: "power2.out" });
-    },
-    {
-      scope: discoverStage,
-      dependencies: [selection, discovering, motionEnabled],
-      revertOnUpdate: true,
-    },
-  );
+  const [savingExclusion, setSavingExclusion] = useState(false);
+  const [exclusionError, setExclusionError] = useState("");
+  const exclusionWrite = useRef(false);
+
+  async function updateExclusion(change: ExclusionChange) {
+    if (exclusionWrite.current) return;
+    exclusionWrite.current = true;
+    setSavingExclusion(true);
+    setExclusionError("");
+    try {
+      await onExclusionChange(change);
+    } catch {
+      setExclusionError(
+        "Could not save the exclusion. Try again after the current operation.",
+      );
+    } finally {
+      exclusionWrite.current = false;
+      setSavingExclusion(false);
+    }
+  }
   const [entries, setEntries] = useState<Entry[]>([]);
   const [progress, setProgress] = useState<
     Partial<Record<FileId, FileProgress>>
@@ -206,12 +262,15 @@ export function FileAnalysisPanel({
     () => createAnalysisController(analysis),
     [analysis],
   );
-  const [cancelling, setCancelling] = useState(false);
   const analysisVisual = useRef<HTMLDivElement>(null);
   const flipState = useRef<ReturnType<typeof Flip.getState> | undefined>(
     undefined,
   );
   const [openedReview, setOpenedReview] = useState(false);
+  const [organizationRequest, requestOrganization] = useState<{
+    selected: FileId[];
+    excluded?: ReadonlySet<FileId>;
+  }>();
   const reviewContent = useRef<HTMLDivElement>(null);
   const reviewButton = useRef<HTMLButtonElement>(null);
   const lastReview = useRef(false);
@@ -236,73 +295,7 @@ export function FileAnalysisPanel({
     },
     { dependencies: [review, motionEnabled], revertOnUpdate: true },
   );
-  const [batch, setBatch] = useState<FileId[]>([]);
-  const restoration = useRef<AbortController | undefined>(undefined);
   const [, refreshUsageView] = useState(0);
-  const [hydrationPass, resumeHydration] = useState(0);
-  const [restoredIds, setRestoredIds] = useState<FileId[]>([]);
-  const restore = useCallback(
-    (
-      items: Entry[],
-      results: Map<FileId, SemanticFileAnalysis>,
-      receipts?: Map<FileId, string>,
-    ) => {
-      setEntries((previous) => {
-        const incoming = new Set(items.map((item) => item.fileId));
-        return [
-          ...previous.filter((item) => !incoming.has(item.fileId)),
-          ...items,
-        ];
-      });
-      setProgress((previous) => {
-        const next = { ...previous };
-        for (const [id, result] of results) {
-          const current = previous[id];
-          if (
-            current?.state === "finished" &&
-            "result" in current.attempt &&
-            current.attempt.dispatch === "dispatched"
-          )
-            continue;
-          next[id] = {
-            state: "finished",
-            attempt: { dispatch: "local", result, receipt: receipts?.get(id) },
-          };
-        }
-        return next;
-      });
-      setRestoredIds((previous) => [
-        ...new Set([...previous, ...results.keys()]),
-      ]);
-    },
-    [],
-  );
-  useEffect(() => {
-    if (resetSignal.aborted) return;
-    const abort = new AbortController();
-    const stop = () => abort.abort();
-    resetSignal.addEventListener("abort", stop, { once: true });
-    restoration.current = abort;
-    void controller
-      .restore(scope, files, imageMode, abort.signal, restore)
-      .catch(() => {
-        if (!abort.signal.aborted)
-          setMessage("Could not restore saved analysis.");
-      });
-    return () => {
-      resetSignal.removeEventListener("abort", stop);
-      stop();
-    };
-  }, [
-    controller,
-    files,
-    hydrationPass,
-    imageMode,
-    resetSignal,
-    restore,
-    scope,
-  ]);
-
   useEffect(() => {
     let active = true;
     void controller
@@ -319,70 +312,67 @@ export function FileAnalysisPanel({
     };
   }, [controller]);
 
-  const [continuation, setContinuation] = useState<{
-    eligible: FileId[];
-    unavailable: number;
-  }>();
-  useEffect(() => {
-    if (!parentRunId || !generation || !analysis.scheduler) return;
-    const scheduler = analysis.scheduler;
-    let attached = true;
-    async function load() {
-      const eligible: FileId[] = [];
-      let unavailable = 0;
-      let cursor: number | undefined;
-      do {
-        const page = await scheduler.continuation(
-          scope,
-          generation!,
-          parentRunId!,
-          cursor,
+  const selection = useMemo(
+    () =>
+      files.map(({ fileId }) => fileId).filter((id) => !excludedFiles.has(id)),
+    [excludedFiles, files],
+  );
+  const [interrupted, setInterrupted] = useState(false);
+  const [paidRetry, setPaidRetry] = useState<FileId[]>();
+
+  const [authorizing, setAuthorizing] = useState(false);
+  const authorization = useRef(false);
+
+  async function analyzeFolder() {
+    if (
+      !discoveryReady ||
+      !exclusions ||
+      authorization.current ||
+      exclusionWrite.current
+    )
+      return;
+    authorization.current = true;
+    setAuthorizing(true);
+    try {
+      if (onRegisterSource) await onRegisterSource(scope);
+      if (resetSignal.aborted) return;
+      await startAnalysis(
+        pendingSelection,
+        [],
+        pendingSelection.length === selection.length,
+      );
+    } catch {
+      if (!resetSignal.aborted)
+        setMessage(
+          "Could not authorize this folder for Library sync. Try again.",
         );
-        if (!attached) return;
-        for (const row of page.rows) {
-          if (row.fileId) eligible.push(row.fileId);
-          else unavailable++;
-        }
-        cursor = page.next ?? undefined;
-      } while (cursor !== undefined);
-      setContinuation({ eligible, unavailable });
-      setSelection(new Set(eligible));
+    } finally {
+      authorization.current = false;
+      setAuthorizing(false);
     }
-    void load().catch(() => {
-      if (attached)
-        setMessage("Could not match the previous run to this folder.");
-    });
-    return () => {
-      attached = false;
-    };
-  }, [analysis.scheduler, generation, parentRunId, scope]);
+  }
 
-  const [paidRetries, setPaidRetries] = useState(new Set<FileId>());
-  const [retryPage, setRetryPage] = useState(0);
-
-  async function startAnalysis(ids = selection, cohort = ids) {
-    if (parentRunId && !continuation) return;
-    if (continuation) {
-      const allowed = new Set(continuation.eligible);
-      ids = ids.filter((id) => allowed.has(id));
-    }
+  async function startAnalysis(
+    ids: readonly FileId[],
+    retryIds: FileId[] = [],
+    wholeSource = false,
+  ) {
     if (!ids.length) {
-      setBatch(cohort);
+      setQuery("");
       setAnalysisFilter(undefined);
       setPage(0);
-      setFailure(undefined);
       setMessage("");
       onAnalysisStarted();
       return;
     }
-    restoration.current?.abort();
+    const submitted = new Set(ids);
     await controller.start(
       {
         scope,
         generation,
-        parentRunId,
-        retryIds: ids.filter((id) => paidRetries.has(id)),
-        ids,
+        retryIds,
+        ids: wholeSource ? [] : [...ids],
+        wholeSource,
         imageMode,
         budget,
         resetSignal,
@@ -391,61 +381,54 @@ export function FileAnalysisPanel({
         started() {
           setSubmittedMode(imageMode);
           onBusy(true);
-          setBatch(cohort);
-          onAnalysisStarted();
-          setCancelling(false);
+          setQuery("");
+          setAnalysisFilter(undefined);
+          setPage(0);
           setMessage("");
           setFailure(undefined);
-          setRetryPage(0);
+          setInterrupted(false);
+          setProgress((previous) =>
+            Object.fromEntries(
+              Object.entries(previous).filter(
+                ([id]) => !submitted.has(id as FileId),
+              ),
+            ),
+          );
+          onAnalysisStarted();
         },
         stage: setStage,
         usage: () => refreshUsageView((value) => value + 1),
-        restored: restore,
         prepared(items) {
-          const updated = new Set(items.map((item) => item.fileId));
-          setEntries((previous) => [
-            ...previous.filter((entry) => !updated.has(entry.fileId)),
-            ...items,
-          ]);
+          const accepted = items.filter((item) => submitted.has(item.fileId));
+          const updated = new Set(accepted.map((item) => item.fileId));
+          if (updated.size)
+            setEntries((previous) => [
+              ...previous.filter((entry) => !updated.has(entry.fileId)),
+              ...accepted,
+            ]);
         },
-        running(ids) {
-          setAnalysisFilter(undefined);
-          setPage(0);
-          onAnalysisStarted();
-          setBatch(cohort);
-          setProgress((previous) => ({
-            ...previous,
-            ...Object.fromEntries(
-              ids.map((id) => {
-                const prior = previous[id];
-                return [
-                  id,
-                  prior?.state === "finished" && "result" in prior.attempt
-                    ? prior
-                    : { state: "queued" },
-                ];
-              }),
-            ),
-          }));
+        running() {},
+        progress(file, value) {
+          if (submitted.has(file))
+            setProgress((previous) => ({ ...previous, [file]: value }));
         },
-        progress: (file, value) =>
-          setProgress((previous) => ({ ...previous, [file]: value })),
         progressBatch(updates) {
-          setProgress((previous) => ({
-            ...previous,
-            ...Object.fromEntries(updates),
-          }));
+          const accepted = updates.filter(([id]) => submitted.has(id));
+          if (accepted.length)
+            setProgress((previous) => ({
+              ...previous,
+              ...Object.fromEntries(accepted),
+            }));
         },
         finished(outcome) {
-          if ("failure" in outcome && outcome.failure) {
-            setFailure(outcome.failure);
-            setMessage(failureMessage(outcome.failure));
-          } else {
-            setMessage(outcome.message);
-          }
+          setInterrupted(
+            Boolean(
+              outcome.interrupted || outcome.failure === "budgetExceeded",
+            ),
+          );
+          setFailure(outcome.failure);
         },
         idle() {
-          if (!resetSignal.aborted) resumeHydration((value) => value + 1);
           setStage(undefined);
           onBusy(false);
         },
@@ -453,44 +436,32 @@ export function FileAnalysisPanel({
     );
   }
 
-  function updateSelection(ids: FileId[], checked: boolean) {
-    changedSelection.current = ids.length === 1 ? ids[0] : undefined;
-    setSelection((previous) => {
-      const next = new Set(previous);
-      for (const id of ids) {
-        if (checked) next.add(id);
-        else next.delete(id);
-      }
-      return next;
-    });
-  }
-
   const usage = analysis.usage();
-  const outcomes = batch.map((id) => progress[id]);
-  const { total, unsupported, restored, success } = summarizeAnalysis(outcomes);
-  const failed = outcomes.filter(
-    (item) =>
-      item?.state === "finished" &&
-      "error" in item.attempt &&
-      item.attempt.error.code !== "cancelled",
-  ).length;
-  const cancelled = outcomes.filter(
-    (item) =>
-      item?.state === "cancelled" ||
-      (item?.state === "finished" &&
-        "error" in item.attempt &&
-        item.attempt.error.code === "cancelled"),
-  ).length;
-  const skipped = outcomes.filter((item) => item?.state === "skipped").length;
-  const hasResults = Object.values(progress).some(
-    (item) => item?.state === "finished" && "result" in item.attempt,
+  const {
+    total,
+    unsupported,
+    success,
+    settled,
+    pendingSelection,
+    retryRequiredIds,
+  } = useMemo(
+    () => summarizeAnalysis(selection, progress),
+    [selection, progress],
   );
-  const canReview = hasResults && !stage && !deviceBusy;
+  const proposalSelection = useMemo(
+    () => selection.filter((id) => !proposalExclusions.has(id)),
+    [selection, proposalExclusions],
+  );
+  const canReview =
+    !!exclusions &&
+    proposalSelection.some((id) => {
+      const item = progress[id];
+      return item?.state === "finished" && "result" in item.attempt;
+    }) &&
+    !stage &&
+    !deviceBusy &&
+    !savingExclusion;
   const running = stage === "running";
-  const settled = success + failed + skipped + cancelled;
-  const processing = outcomes.filter(
-    (item) => item?.state === "analyzing",
-  ).length;
   const [query, setQuery] = useState("");
   const [discoverFilter, setDiscoverFilter] = useState<string>();
   const [analysisFilter, setAnalysisFilter] = useState<string>();
@@ -506,7 +477,9 @@ export function FileAnalysisPanel({
   const [inspected, setInspected] = useState<FileId>();
   const fileDialog = useRef<HTMLDialogElement>(null);
   const detailTrigger = useRef<HTMLElement | null>(null);
-  const selectedFile = files.find(({ fileId }) => fileId === inspected);
+  const selectedFile = inspected
+    ? files.find(({ fileId }) => fileId === inspected)
+    : undefined;
   function inspect(id: FileId) {
     detailTrigger.current =
       document.activeElement instanceof HTMLElement
@@ -587,97 +560,108 @@ export function FileAnalysisPanel({
     "result" in inspectedAttempt.attempt
       ? inspectedAttempt.attempt.result
       : undefined);
-  const visibleAnalysisIds = [...new Set([...batch, ...restoredIds])];
-  const activeBatch = new Set(visibleAnalysisIds);
-  const { categories, classifications, unclassified, withCaveats } =
-    projectSemanticCategories(visibleAnalysisIds, progress);
-  const typeOf = (extension?: string) => {
-    const suffix = extension?.toLowerCase() ?? "";
-    if (/^(mp4|mov|mkv|webm|avi)$/.test(suffix))
-      return { name: "Videos", tone: "video" };
-    if (/^(mp3|wav|m4a|flac|ogg)$/.test(suffix))
-      return { name: "Audio", tone: "audio" };
-    if (/^(zip|7z|rar|tar|gz)$/.test(suffix))
-      return { name: "Archives", tone: "archive" };
-    const tone = fileVisualKind(extension);
-    return {
-      tone,
-      name: {
-        image: "Images",
-        pdf: "PDFs",
-        text: "Documents",
-        data: "Spreadsheets & data",
-        other: "Other",
-      }[tone],
-    };
-  };
-  const groups = new Map<
-    string,
-    { name: string; count: number; tone?: string }
-  >();
-  const stageFiles = discovering
-    ? files
-    : files.filter(({ fileId }) => activeBatch.has(fileId));
-  for (const file of stageFiles) {
-    const kind = typeOf(file.extension);
-    const name = discovering ? kind.name : categories.get(file.fileId);
-    if (name)
-      groups.set(name, {
-        name,
-        count: (groups.get(name)?.count ?? 0) + 1,
-        tone: discovering ? kind.tone : undefined,
-      });
-  }
-  const summaries = new Map(
-    stageFiles.flatMap(({ fileId }) => {
-      if (discovering) return [];
-      const value = progress[fileId];
-      return value?.state === "finished" && "result" in value.attempt
-        ? [[fileId, value.attempt.result.summary] as const]
-        : [];
-    }),
+  const { categories, classifications } = useMemo(
+    () => projectSemanticCategories(selection, progress),
+    [selection, progress],
   );
+  const stageFiles = useMemo(() => {
+    if (discovering) return scanView?.files ?? files;
+    const active = new Set(selection);
+    return files.filter(({ fileId }) => active.has(fileId));
+  }, [discovering, files, scanView, selection]);
+  const groups = useMemo(() => {
+    const counts = new Map<
+      string,
+      { name: string; count: number; tone?: string }
+    >();
+    for (const file of stageFiles) {
+      const kind = discovering ? discoverType(file) : undefined;
+      const name = kind?.name ?? categories.get(file.fileId);
+      if (!name) continue;
+      const group = counts.get(name);
+      if (group) group.count++;
+      else counts.set(name, { name, count: 1, tone: kind?.tone });
+    }
+    return counts;
+  }, [categories, discovering, stageFiles]);
+  const summaries = useMemo(() => {
+    const result = new Map<FileId, string>();
+    if (!discovering)
+      for (const { fileId } of stageFiles) {
+        const value = progress[fileId];
+        if (value?.state === "finished" && "result" in value.attempt)
+          result.set(fileId, value.attempt.result.summary);
+      }
+    return result;
+  }, [discovering, stageFiles, progress]);
   const searchTerm = query.trim().toLocaleLowerCase();
-  const visibleFiles = stageFiles.filter(
-    (file) =>
-      [
-        file.displayName,
-        (file.parentPath ?? []).join("/"),
-        discovering && folder,
-        !discovering && summaries.get(file.fileId),
-      ].some(
-        (text) =>
-          typeof text === "string" &&
-          text.toLocaleLowerCase().includes(searchTerm),
-      ) &&
-      (!filter ||
-        filter ===
-          (discovering
-            ? typeOf(file.extension).name
-            : categories.get(file.fileId))),
-  );
   const activeSort = discovering ? "name" : sort;
   const direction = !discovering && descending ? -1 : 1;
-  visibleFiles.sort((a, b) => {
-    let comparison = 0;
-    switch (activeSort) {
-      case "summary":
-        comparison = (summaries.get(a.fileId) ?? "").localeCompare(
+  const visibleFiles = useMemo(() => {
+    const matchesRoot =
+      discovering && folder.toLocaleLowerCase().includes(searchTerm);
+    const result =
+      searchTerm || filter
+        ? stageFiles.filter(
+            (file) =>
+              (!searchTerm ||
+                matchesRoot ||
+                file.displayName.toLocaleLowerCase().includes(searchTerm) ||
+                file.parentPath?.some((part) =>
+                  part.toLocaleLowerCase().includes(searchTerm),
+                ) ||
+                (file.parentPath &&
+                  file.parentPath.length > 1 &&
+                  file.parentPath
+                    .join("/")
+                    .toLocaleLowerCase()
+                    .includes(searchTerm)) ||
+                (!discovering &&
+                  summaries
+                    .get(file.fileId)
+                    ?.toLocaleLowerCase()
+                    .includes(searchTerm))) &&
+              (!filter ||
+                filter ===
+                  (discovering
+                    ? discoverType(file).name
+                    : categories.get(file.fileId))),
+          )
+        : stageFiles;
+    // Retain arrival order during discovery so visible rows settle in place.
+    if (discovering && scanning) return result;
+    const compare = new Intl.Collator().compare;
+    return [...result].sort((a, b) => {
+      let comparison = 0;
+      if (activeSort === "summary")
+        comparison = compare(
+          summaries.get(a.fileId) ?? "",
           summaries.get(b.fileId) ?? "",
         );
-        break;
-      case "status":
-        comparison = (progress[a.fileId]?.state ?? "queued").localeCompare(
+      if (activeSort === "status")
+        comparison = compare(
+          progress[a.fileId]?.state ?? "queued",
           progress[b.fileId]?.state ?? "queued",
         );
-        break;
-    }
-    return (
-      (comparison ||
-        a.displayName.localeCompare(b.displayName) ||
-        a.fileId.localeCompare(b.fileId)) * direction
-    );
-  });
+      return (
+        (comparison ||
+          compare(a.displayName, b.displayName) ||
+          compare(a.fileId, b.fileId)) * direction
+      );
+    });
+  }, [
+    activeSort,
+    categories,
+    direction,
+    discovering,
+    filter,
+    folder,
+    progress,
+    scanning,
+    searchTerm,
+    stageFiles,
+    summaries,
+  ]);
   function sortHeader(key: typeof sort, label: string) {
     const selectedSort = activeSort === key;
     return (
@@ -702,33 +686,68 @@ export function FileAnalysisPanel({
       </button>
     );
   }
-  const root: ExplorerFolder = { id: "", name: folder, folders: [], files: [] };
-  const descendants = new Map<string, FileId[]>();
-  const locations = new Map<string, ExplorerFolder>();
-  const matchingIds = discovering
-    ? visibleFiles.map(({ fileId }) => fileId)
-    : [];
-  const allMatchingSelected =
-    matchingIds.length > 0 && matchingIds.every((id) => selected.has(id));
-  if (discovering) {
-    const allowed = continuation ? new Set(continuation.eligible) : undefined;
-    for (const file of files) {
-      if (allowed && !allowed.has(file.fileId)) continue;
-      let path = "";
-      for (const part of ["", ...(file.parentPath ?? [])]) {
-        if (part) path = path ? path + "/" + part : part;
-        const id = path ? "current:" + path : "";
-        const ids = descendants.get(id);
-        if (ids) ids.push(file.fileId);
-        else descendants.set(id, [file.fileId]);
+  const discoverDirectories = scanView?.directories ?? directories;
+  const root = useMemo(() => {
+    const root: ExplorerFolder = {
+      id: "",
+      name: folder,
+      folders: [],
+      files: [],
+    };
+    const locations = new Map<string, ExplorerFolder>();
+    if (discovering) {
+      if (discoverDirectories?.length) {
+        const nodes = new Map(
+          discoverDirectories.map((dir) => [
+            dir.id,
+            dir.parentId
+              ? ({
+                  id: dir.id,
+                  name: dir.name,
+                  folders: [],
+                  files: [],
+                  canExclude: dir.selectable,
+                } satisfies ExplorerFolder)
+              : root,
+          ]),
+        );
+        for (const dir of discoverDirectories) {
+          if (!dir.parentId) continue;
+          const node = nodes.get(dir.id);
+          if (node) nodes.get(dir.parentId)?.folders.push(node);
+        }
+        for (const file of visibleFiles) {
+          const node = file.parentId ? nodes.get(file.parentId) : root;
+          node?.files.push({ file, name: file.displayName });
+        }
+        if (searchTerm || filter) {
+          function matches(branch: ExplorerFolder): boolean {
+            branch.folders = branch.folders.filter(matches);
+            return Boolean(
+              branch.files.length ||
+              branch.folders.length ||
+              (!filter && branch.name.toLocaleLowerCase().includes(searchTerm)),
+            );
+          }
+          root.folders = root.folders.filter(matches);
+        }
+      } else {
+        for (const file of visibleFiles)
+          folderPath(root, locations, file.parentPath ?? []).files.push({
+            file,
+            name: file.displayName,
+          });
       }
     }
-    for (const file of visibleFiles)
-      folderPath(root, locations, file.parentPath ?? []).files.push({
-        file,
-        name: file.displayName,
-      });
-  }
+    return root;
+  }, [
+    discoverDirectories,
+    discovering,
+    filter,
+    folder,
+    searchTerm,
+    visibleFiles,
+  ]);
 
   const pageIndex = Math.min(
     page,
@@ -738,30 +757,33 @@ export function FileAnalysisPanel({
     pageIndex * pageSize,
     (pageIndex + 1) * pageSize,
   );
-  const retryIds = batch.filter((id) => {
-    const item = progress[id];
-    return (
-      item &&
-      (item.state === "cancelled" ||
-        item.state === "skipped" ||
-        (item.state === "excluded" && !unsupportedOutcome(item)) ||
-        (item.state === "finished" && "error" in item.attempt))
-    );
-  });
-  const retryRequiredIds = retryIds.filter((id) => {
-    const row = progress[id];
-    return (
-      row?.state === "finished" &&
-      "error" in row.attempt &&
-      row.attempt.error.code === "retryRequired"
-    );
-  });
-  const pendingSelection = selection.filter((id) => {
-    const item = progress[id];
-    return item?.state !== "finished" || !("result" in item.attempt);
-  });
+  function retryAnalysis() {
+    if (retryRequiredIds.length) {
+      setPaidRetry([...retryRequiredIds]);
+      chargesDialog.current?.showModal();
+    } else {
+      void startAnalysis(pendingSelection);
+    }
+  }
+
   const configure = !stage && needsKey(failure);
   const budgetReached = !stage && failure === "budgetExceeded";
+  const phase = stage
+    ? "running"
+    : interrupted
+      ? "interrupted"
+      : success
+        ? "complete"
+        : "failed";
+  const notice = discovering
+    ? message
+    : !stage &&
+        failure &&
+        (configure ||
+          budgetReached ||
+          (!success && failure !== "retryRequired" && !interrupted))
+      ? failureMessage(failure)
+      : "";
   const usageDetails = (
     <details className="usage-details">
       <summary>
@@ -771,25 +793,25 @@ export function FileAnalysisPanel({
         </span>
       </summary>
       <p>
-        File analysis session · {usage.input} input / {usage.output} output
-        tokens · {usage.cached} cached · {usage.reasoning} reasoning ·{" "}
+        AI session · {usage.input} input / {usage.output} output tokens ·{" "}
+        {usage.cached} cached · {usage.reasoning} reasoning ·{" "}
         {usage.upperEstimate ? "includes upper estimates" : "estimated"}{" "}
         {money(usage.estimated)}.
       </p>
       <p>
-        Provisional reserves {money(usage.reserved + usage.inFlight)} ·{" "}
-        {usage.unresolved} unreconciled sends · {usage.ambiguous} ambiguous
-        attempts. The threshold is a local control and provider charges can
-        differ.
+        Active reserves {money(usage.inFlight)} · Unknown exposure{" "}
+        {money(usage.reserved)} · {usage.unresolved} unreconciled sends ·{" "}
+        {usage.ambiguous} ambiguous attempts. The threshold is a local control
+        and provider charges can differ.
       </p>
     </details>
   );
   const actionGroup = useRef<HTMLDivElement>(null);
   useGSAP(
     () => {
-      if (!motionEnabled || discovering || review || !actionGroup.current)
-        return;
-      gsap.from(".analysis-primary-action", {
+      const action = reviewButton.current;
+      if (!motionEnabled || discovering || review || !action) return;
+      gsap.from(action, {
         opacity: 0,
         y: 4,
         duration: 0.2,
@@ -801,24 +823,6 @@ export function FileAnalysisPanel({
       revertOnUpdate: true,
     },
   );
-  useGSAP(
-    () => {
-      if (!motionEnabled || !discovering || review) return;
-      gsap.from(".browser-row", {
-        opacity: 0,
-        y: 4,
-        stagger: { amount: 0.15 },
-        duration: 0.22,
-        ease: "power2.out",
-        clearProps: "transform,opacity",
-      });
-    },
-    {
-      scope: discoverStage,
-      dependencies: [files, discovering, review, motionEnabled],
-      revertOnUpdate: true,
-    },
-  );
   const actions = (
     <div
       className={
@@ -826,7 +830,7 @@ export function FileAnalysisPanel({
       }
       ref={actionGroup}
     >
-      {!stage && (discovering || canReview) && (
+      {!stage && !discovering && canReview && (
         <div className="charges-disclaimer">
           <button
             ref={chargesTrigger}
@@ -845,62 +849,27 @@ export function FileAnalysisPanel({
           <span>AI charges may apply</span>
         </div>
       )}
-      <div className="analysis-actions" hidden={!stage}>
-        {stage && (
-          <button
-            className="footer-back"
-            disabled={cancelling}
-            onClick={() => {
-              setCancelling(true);
-              controller.cancel();
-              setMessage("Cancelling…");
-            }}
-          >
-            {running ? "Cancel analysis" : "Cancel"}
-          </button>
-        )}
-      </div>
-      {!budgetReached &&
-        (discovering
-          ? message || (stage && !running)
-          : cancelling || configure || (!running && !success && message)) && (
-          <p
-            className={
-              configure ? "analysis-notice recovery" : "analysis-notice"
-            }
-            role="status"
-          >
-            {message ||
-              (stage === "checking"
-                ? "Preparing selected files…"
-                : "Authorizing submission…")}
-          </p>
-        )}
-      {configure && (
-        <div className="recovery-actions">
-          <button className="primary" onClick={onConfigure}>
-            Configure API key
-          </button>
-          <button
-            onClick={() =>
-              void startAnalysis(retryIds.length ? retryIds : selection)
-            }
-            disabled={deviceBusy || (!retryIds.length && !selection.length)}
-          >
-            Try again
+      {stage && (
+        <div className="analysis-actions">
+          <button className="footer-back" onClick={() => controller.cancel()}>
+            Cancel analysis
           </button>
         </div>
       )}
-      {parentRunId && continuation && (
-        <p role="status">
-          {continuation.eligible.length} matching files ·{" "}
-          {continuation.unavailable} changed or missing
+      {notice && (
+        <p className="analysis-notice" role="status">
+          {notice}
         </p>
+      )}
+      {!discovering && (configure || budgetReached) && (
+        <button onClick={onConfigure}>
+          {configure ? "Configure API key" : "Open Settings"}
+        </button>
       )}
       {canReview && !discovering && (
         <button
           className={
-            configure
+            interrupted
               ? "analysis-primary-action"
               : "primary analysis-primary-action"
           }
@@ -914,6 +883,10 @@ export function FileAnalysisPanel({
                 flipState.current = undefined;
               }
             }
+            requestOrganization({
+              selected: proposalSelection,
+              excluded: new Set([...excludedFiles, ...proposalExclusions]),
+            });
             setOpenedReview(true);
             onReview(true);
           }}
@@ -928,26 +901,37 @@ export function FileAnalysisPanel({
             <div className="analysis-cta">
               <button
                 className="primary"
-                disabled={deviceBusy || !selection.length}
-                onClick={() => void startAnalysis(pendingSelection, selection)}
+                disabled={
+                  deviceBusy ||
+                  !discoveryReady ||
+                  savingExclusion ||
+                  authorizing ||
+                  !exclusions ||
+                  !selection.length
+                }
+                onClick={() => void analyzeFolder()}
+                title="Analyze this folder and sync it with Library"
+                aria-busy={scanning || undefined}
               >
-                Analyze <span aria-hidden="true">→</span>
+                {scanning && (
+                  <LoaderCircle
+                    className="workflow-spinner"
+                    aria-hidden="true"
+                  />
+                )}
+                Analyze {!scanning && <span aria-hidden="true">→</span>}
               </button>
             </div>
           )}
-          {!discovering &&
-            batch.length > 0 &&
-            retryIds.length > 0 &&
-            !configure &&
-            !budgetReached && (
-              <button
-                className={canReview ? undefined : "primary"}
-                disabled={deviceBusy}
-                onClick={() => void startAnalysis(retryIds)}
-              >
-                Retry remaining files
-              </button>
-            )}
+          {!discovering && pendingSelection.length > 0 && (
+            <button
+              className={canReview && !interrupted ? undefined : "primary"}
+              disabled={deviceBusy}
+              onClick={retryAnalysis}
+            >
+              {interrupted ? "Resume analysis" : "Retry analysis"}
+            </button>
+          )}
         </div>
       )}
     </div>
@@ -959,45 +943,87 @@ export function FileAnalysisPanel({
         ref={chargesDialog}
         className="workflow-dialog"
         aria-labelledby="ai-charges-title"
-        onClose={() => chargesTrigger.current?.focus()}
+        onClose={() => {
+          setPaidRetry(undefined);
+          chargesTrigger.current?.focus();
+        }}
       >
-        <h2 id="ai-charges-title">AI charges</h2>
-        <p>
-          {discovering
-            ? "Supported files are processed by Meta Model API."
-            : "Saved summary excerpts are processed by Meta Model API when proposals are generated."}{" "}
-          Charges may apply.
-        </p>
-        <p>
-          Estimated session cost <b>{displayMoney(usage.estimated)}</b>
-        </p>
-        {!discovering &&
-          (restored > 0 ||
-            unsupported > 0 ||
-            failed > 0 ||
-            skipped > 0 ||
-            cancelled > 0 ||
-            unclassified > 0 ||
-            withCaveats > 0 ||
-            processing > 0) && (
-            <ul className="analysis-outcomes">
-              {restored > 0 && <li>{restored} restored</li>}
-              {unsupported > 0 && <li>{unsupported} unsupported</li>}
-              {failed > 0 && <li>{failed} failed</li>}
-              {skipped > 0 && <li>{skipped} skipped</li>}
-              {cancelled > 0 && <li>{cancelled} cancelled</li>}
-              {unclassified > 0 && <li>{unclassified} unclassified</li>}
-              {withCaveats > 0 && <li>{withCaveats} with analysis caveats</li>}
-            </ul>
-          )}
-        {usageDetails}
-        <button
-          type="button"
-          autoFocus
-          onClick={() => chargesDialog.current?.close()}
-        >
-          Close
-        </button>
+        {paidRetry ? (
+          <>
+            <h2 id="ai-charges-title">Retry analysis</h2>
+            <p>
+              Some files may already have incurred charges. Retrying may incur
+              another charge.
+            </p>
+            <button
+              type="button"
+              onClick={() => chargesDialog.current?.close()}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="primary"
+              onClick={() => {
+                chargesDialog.current?.close();
+                void startAnalysis(pendingSelection, paidRetry);
+              }}
+            >
+              Retry analysis
+            </button>
+          </>
+        ) : (
+          <>
+            <h2 id="ai-charges-title">AI charges</h2>
+            <p>
+              {discovering
+                ? "Supported files are processed by Meta Model API."
+                : "Selected eligible summaries, permitted filename cues, and folder labels are sent to Meta Model API to generate proposals."}{" "}
+              Charges may apply.
+            </p>
+            <p>
+              Estimated session cost <b>{displayMoney(usage.estimated)}</b>
+            </p>
+            {onRegisterSource && (
+              <p>
+                Syncing a folder sends supported new and changed files from the
+                entire folder to Ember while Movroot is open.
+              </p>
+            )}
+            {pendingSelection.length > 0 && (
+              <p>
+                Estimated processing if all remaining files need analysis{" "}
+                {displayMoney(pendingSelection.length * 350_000)}.
+              </p>
+            )}
+            {onBudgetChange && (
+              <label>
+                Analysis allowance{" "}
+                <select
+                  value={budget}
+                  disabled={Boolean(stage)}
+                  onChange={(event) =>
+                    onBudgetChange(Number(event.target.value))
+                  }
+                >
+                  {fileAnalysisPolicy.budgets.map((preset) => (
+                    <option key={preset} value={preset}>
+                      {money(preset)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+            {usageDetails}
+            <button
+              type="button"
+              autoFocus
+              onClick={() => chargesDialog.current?.close()}
+            >
+              Close
+            </button>
+          </>
+        )}
       </dialog>
       <dialog
         ref={fileDialog}
@@ -1009,7 +1035,7 @@ export function FileAnalysisPanel({
         }}
       >
         <div className="file-details-heading">
-          <FileTypeIcon tone={typeOf(selectedFile?.extension).tone} />
+          <FileTypeIcon tone={fileIconTone(selectedFile?.extension)} />
           <h2 id="file-details-title">{selectedFile?.displayName}</h2>
           <button
             type="button"
@@ -1045,31 +1071,36 @@ export function FileAnalysisPanel({
               )
             )}
             {detailResult && (
-              <>
-                <p className="file-details-summary">{detailResult.summary}</p>
-                <p className="file-details-category">
-                  {categories.get(selectedFile.fileId) ??
-                    detailResult.semanticType}
-                </p>
-                {detailResult.tags.length > 0 && (
-                  <ul className="file-details-tags" aria-label="Tags">
-                    {detailResult.tags.map((tag, index) => (
-                      <li key={index}>{tag}</li>
-                    ))}
-                  </ul>
-                )}
-                {detailResult.observations.length > 0 && (
-                  <section className="file-details-observations">
-                    <h3>Observations</h3>
-                    <ul>
-                      {detailResult.observations.map((observation, index) => (
-                        <li key={index}>{observation}</li>
-                      ))}
-                    </ul>
-                  </section>
-                )}
-              </>
+              <FileDetailsContent
+                summary={detailResult.summary}
+                category={
+                  categories.get(selectedFile.fileId) ??
+                  detailResult.semanticType
+                }
+                tags={detailResult.tags}
+                observations={detailResult.observations}
+              />
             )}
+            {!discovering && detailResult && (
+              <button
+                type="button"
+                disabled={
+                  deviceBusy || !!stage || savingExclusion || !exclusions
+                }
+                onClick={() =>
+                  void updateExclusion({
+                    kind: "proposalFile",
+                    id: selectedFile.fileId,
+                    excluded: !proposalExclusions.has(selectedFile.fileId),
+                  })
+                }
+              >
+                {proposalExclusions.has(selectedFile.fileId)
+                  ? "Include in proposal"
+                  : "Exclude from proposal"}
+              </button>
+            )}
+            {exclusionError && <p role="alert">{exclusionError}</p>}
             {inspectedAttempt?.state === "finished" &&
               "error" in inspectedAttempt.attempt && (
                 <p role="status">
@@ -1089,9 +1120,12 @@ export function FileAnalysisPanel({
           <ReviewPreview
             files={files}
             organization={organization}
+            request={organizationRequest}
+            onOrganizationBusy={onBusy}
             progress={progress}
             intent={organizationIntent}
             onExecute={onExecute}
+            onDone={onOrganizationDone}
             footerHost={footerHost}
             motionEnabled={motionEnabled}
             onRescanPlan={onRescanPlan}
@@ -1100,6 +1134,7 @@ export function FileAnalysisPanel({
             scope={{ scopeId: scope, listingGeneration: generation }}
             originalImages={imageMode === "original"}
             visible={review}
+            resetSignal={resetSignal}
             folder={folder}
             busy={deviceBusy}
             onPreview={onPreview}
@@ -1122,7 +1157,11 @@ export function FileAnalysisPanel({
           {discovering ? (
             <DistributionBreakdown
               label="File types"
-              groups={[...groups.values()]}
+              groups={[...discoverTypes, otherType].map(({ name, tone }) => ({
+                name,
+                tone,
+                count: groups.get(name)?.count ?? 0,
+              }))}
               active={filter}
               motion={motionEnabled && !review}
               onFilter={(name) => {
@@ -1131,7 +1170,7 @@ export function FileAnalysisPanel({
               }}
             />
           ) : (
-            visibleAnalysisIds.length > 0 &&
+            selection.length > 0 &&
             !review && (
               <AnalyzeSummary
                 groups={rankCategories(classifications)}
@@ -1141,21 +1180,8 @@ export function FileAnalysisPanel({
                   setPage(0);
                 }}
                 motion={motionEnabled}
-                phase={
-                  stage
-                    ? "running"
-                    : !total
-                      ? "unsupported"
-                      : success === total
-                        ? restored === success
-                          ? "restored"
-                          : "complete"
-                        : success
-                          ? "partial"
-                          : cancelled
-                            ? "cancelled"
-                            : "failed"
-                }
+                phase={phase}
+                unsupported={total > 0 && unsupported === total}
                 settled={settled}
                 total={total}
                 success={success}
@@ -1163,11 +1189,6 @@ export function FileAnalysisPanel({
             )
           )}
         </div>
-        {budgetReached && (
-          <p className="workflow-notice" data-severity="warning" role="status">
-            {message}
-          </p>
-        )}
         <FilesystemBrowser
           title="Files"
           query={query}
@@ -1208,50 +1229,36 @@ export function FileAnalysisPanel({
           embedded={discovering}
         >
           {discovering ? (
-            visibleFiles.length ? (
+            <>
               <FolderExplorer
                 root={root}
                 searching={Boolean(searchTerm || filter)}
-                selection={{
-                  selected,
-                  descendants,
-                  disabled:
-                    Boolean(stage) || deviceBusy || Boolean(continuation),
-                  update: updateSelection,
-                }}
-                inspected={inspected}
-                onInspect={inspect}
-                header={
-                  <div className="explorer-header">
-                    <input
-                      type="checkbox"
-                      id="select-matching-files"
-                      checked={allMatchingSelected}
-                      ref={(box) => {
-                        if (box)
-                          box.indeterminate =
-                            matchingIds.some((id) => selected.has(id)) &&
-                            !allMatchingSelected;
-                      }}
-                      disabled={
-                        Boolean(stage) || deviceBusy || Boolean(continuation)
-                      }
-                      onChange={(event) =>
-                        updateSelection(
-                          matchingIds,
-                          event.currentTarget.checked,
-                        )
-                      }
-                    />
-                    <label htmlFor="select-matching-files">
-                      Select matching files
-                    </label>
-                  </div>
+                showSizes
+                layout={scanView ?? files}
+                animation={motionEnabled ? (scanView ?? files) : undefined}
+                exclusions={
+                  exclusions && {
+                    files: excludedFiles,
+                    explicitFiles: new Set(exclusions.files),
+                    folders: new Set(exclusions.folders),
+                    disabled:
+                      Boolean(stage) ||
+                      savingExclusion ||
+                      authorizing ||
+                      deviceBusy,
+                    update: updateExclusion,
+                  }
                 }
+                inspected={inspected}
+                onInspect={scanning ? undefined : inspect}
               />
-            ) : (
-              <p className="collection-empty">No matching files</p>
-            )
+              {!scanning &&
+                !visibleFiles.length &&
+                !root.folders.length &&
+                (searchTerm || filter) && (
+                  <p className="collection-empty">No matching files</p>
+                )}
+            </>
           ) : (
             <div>
               {!discovering && (
@@ -1291,16 +1298,20 @@ export function FileAnalysisPanel({
                                         outcome?.state === "excluded" ||
                                         entry?.status === "excluded"
                                       ? "skipped"
-                                      : outcome?.state === "analyzing"
-                                        ? "processing"
-                                        : "queued"
+                                      : !stage
+                                        ? interrupted
+                                          ? "cancelled"
+                                          : "skipped"
+                                        : outcome?.state === "analyzing"
+                                          ? "processing"
+                                          : "queued"
                             }
                             motion={motionEnabled && !review}
                           />
                           <div className="analysis-file-identity">
                             <span
                               className="analysis-format"
-                              data-tone={typeOf(file.extension).tone}
+                              data-tone={fileIconTone(file.extension)}
                             >
                               {preview?.fileId === id ? (
                                 <img
@@ -1311,7 +1322,7 @@ export function FileAnalysisPanel({
                                 />
                               ) : (
                                 <FileTypeIcon
-                                  tone={typeOf(file.extension).tone}
+                                  tone={fileIconTone(file.extension)}
                                 />
                               )}
                             </span>
@@ -1344,73 +1355,13 @@ export function FileAnalysisPanel({
           )}
         </FilesystemBrowser>
         <div className="collection-auxiliary">
-          {discovering && !stage && (
-            <div className="selection-actions">
-              <span>
-                {selected.size.toLocaleString()} selected
-                {visibleFiles.length !== files.length &&
-                  (() => {
-                    const hidden =
-                      selected.size -
-                      visibleFiles.filter(({ fileId }) => selected.has(fileId))
-                        .length;
-                    return hidden > 0
-                      ? ` · ${hidden.toLocaleString()} outside this filter`
-                      : "";
-                  })()}
-              </span>
-            </div>
+          {discovering && !scanning && generation && !exclusions && (
+            <p role="status">
+              Could not load folder exclusions. Refresh the folder to try again.
+            </p>
           )}
-          {!stage && retryRequiredIds.length > 0 && (
-            <details>
-              <summary>Choose previously sent files to retry</summary>
-              {retryRequiredIds
-                .slice(retryPage * 80, (retryPage + 1) * 80)
-                .map((id) => (
-                  <label key={id}>
-                    <input
-                      type="checkbox"
-                      checked={paidRetries.has(id)}
-                      onChange={(event) => {
-                        const checked = event.currentTarget.checked;
-                        setPaidRetries((previous) => {
-                          const next = new Set(previous);
-                          if (checked) next.add(id);
-                          else next.delete(id);
-                          return next;
-                        });
-                      }}
-                    />
-                    {files.find((file) => file.fileId === id)?.displayName}
-                  </label>
-                ))}
-              {retryRequiredIds.length > 80 && (
-                <nav aria-label="Paid retry pages">
-                  <button
-                    type="button"
-                    disabled={retryPage === 0}
-                    onClick={() => setRetryPage(retryPage - 1)}
-                  >
-                    Previous
-                  </button>
-                  <span>Page {retryPage + 1}</span>
-                  <button
-                    type="button"
-                    disabled={(retryPage + 1) * 80 >= retryRequiredIds.length}
-                    onClick={() => setRetryPage(retryPage + 1)}
-                  >
-                    Next
-                  </button>
-                </nav>
-              )}
-              <button
-                type="button"
-                disabled={!paidRetries.size || deviceBusy}
-                onClick={() => void startAnalysis([...paidRetries])}
-              >
-                Review paid retries
-              </button>
-            </details>
+          {discovering && exclusionError && (
+            <p role="alert">{exclusionError}</p>
           )}
         </div>
         {!review && footerHost && createPortal(actions, footerHost)}

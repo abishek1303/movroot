@@ -1,5 +1,6 @@
 import type {
   Discovery,
+  DiscoveryBatch,
   FileId,
   Result,
   ScopeId,
@@ -7,8 +8,17 @@ import type {
 } from "./contracts";
 
 export interface DeviceAdapter {
-  selectScope(): Promise<Result<ScopeSelection>>;
-  discover(scopeId: ScopeId, signal: AbortSignal): Promise<Result<Discovery>>;
+  selectScope(
+    workspaceId?: string,
+    files?: boolean,
+    library?: boolean,
+  ): Promise<Result<ScopeSelection>>;
+  discover(
+    scopeId: ScopeId,
+    signal: AbortSignal,
+    overviewOnly?: boolean,
+    onProgress?: (batch: DiscoveryBatch) => void,
+  ): Promise<Result<Discovery>>;
   readFile(
     scopeId: ScopeId,
     fileId: FileId,

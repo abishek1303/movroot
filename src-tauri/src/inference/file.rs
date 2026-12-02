@@ -76,6 +76,9 @@ struct Format<'a> {
 pub fn request(prepared: &PreparedFile) -> Result<String, Failure> {
     let hint = match prepared.coverage {
         AnalysisCoverage::Original { .. } => "Analyze the supplied content.",
+        AnalysisCoverage::Sample { .. } => {
+            "Only a bounded local text sample is supplied. Describe only the supplied text and do not infer unseen contents."
+        }
         AnalysisCoverage::Text {
             source_bytes,
             covered_bytes,

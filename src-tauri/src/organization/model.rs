@@ -27,7 +27,7 @@ struct Spec {
     schema: Value,
 }
 static CONFIG: LazyLock<Config> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("../../../fixtures/organization-v1.json"))
+    serde_json::from_str(include_str!("../../../fixtures/organization-v2.json"))
         .expect("bundled organization configuration")
 });
 
@@ -213,13 +213,15 @@ pub fn validate_folders(
         let id = folder["id"].as_str().ok_or("proposalFolderShape")?;
         let mut next = *ids.get(id).ok_or("proposalFolderShape")?;
         let mut ancestors = HashSet::new();
+        let mut new_depth = usize::from(!locked.iter().any(|node| node["id"] == id));
         while let Some(key) = next {
             if !ancestors.insert(key) {
                 return Err("proposalFolderCycle");
             }
+            new_depth += usize::from(!locked.iter().any(|node| node["id"] == key));
             next = *ids.get(key).ok_or("proposalFolderParent")?;
         }
-        if ancestors.len() > 2 {
+        if ancestors.len() >= 16 || new_depth > 3 {
             return Err("proposalFolderDepth");
         }
     }
@@ -252,7 +254,7 @@ pub fn assign_folder_ids(output: &mut Value, locked: &[Value]) -> Result<(), &'s
         rewrite(&mut folder["id"], &aliases);
         rewrite(&mut folder["parent"], &aliases);
     }
-    if let Some(choices) = output["choices"].as_array_mut() {
+    if let Some(choices) = output.get_mut("choices").and_then(Value::as_array_mut) {
         for row in choices {
             rewrite(&mut row["d"], &aliases);
         }
@@ -275,7 +277,7 @@ pub fn validate_choices(
         let stem = item["n"].as_str();
         if let Some(stem) = stem {
             stems += 1;
-            if stem.len() > 80 || stems > 24 {
+            if stem.len() > 80 || stems > 24 || !valid_component(stem) {
                 return false;
             }
         }
@@ -287,12 +289,14 @@ pub fn validate_choices(
                     destination.is_none() && stem.is_none()
                 }
                 (
-                    Some("place"),
+                    Some("current" | "root" | "folder"),
                     Some("project" | "activity" | "record" | "existingFit" | "clearName"),
-                ) => {
-                    (destination.is_some() || stem.is_some())
-                        && destination.is_none_or(|id| destinations.contains(id))
-                }
+                ) => match item["k"].as_str() {
+                    Some("current") => destination.is_none() && stem.is_some(),
+                    Some("root") => destination.is_none(),
+                    Some("folder") => destination.is_some_and(|id| destinations.contains(id)),
+                    _ => false,
+                },
                 _ => false,
             }
     }) && seen.len() == aliases.len()
@@ -301,6 +305,20 @@ pub fn validate_choices(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn taxonomy_rewrites_folder_aliases_without_adding_choices() {
+        let mut taxonomy = json!({
+            "folders": [
+                {"id":"archive","parent":null,"name":"Archive","rule":"Records","why":"Group records","evidence":["f1"]},
+                {"id":"paid","parent":"archive","name":"Paid","rule":"Paid records","why":"Group paid records","evidence":["f1"]}
+            ]
+        });
+        assign_folder_ids(&mut taxonomy, &[]).unwrap();
+        assert_eq!(taxonomy["folders"][0]["id"], "g1");
+        assert_eq!(taxonomy["folders"][1]["parent"], "g1");
+        assert!(taxonomy.get("choices").is_none());
+    }
 
     #[test]
     fn rewrites_aliases_and_leaves_locked_references_intact() {
@@ -312,9 +330,9 @@ mod tests {
                 {"id":"folder_02","parent":"receipts-2026","name":"Paid","rule":"paid receipts","why":"project","evidence":["f2"]}
             ],
             "choices": [
-                {"f":"f1","d":"receipts-2026","k":"place","n":null,"r":"record"},
-                {"f":"f2","d":"folder_02","k":"place","n":null,"r":"record"},
-                {"f":"f3","d":"g1","k":"place","n":null,"r":"existingFit"}
+                {"f":"f1","d":"receipts-2026","k":"folder","n":null,"r":"record"},
+                {"f":"f2","d":"folder_02","k":"folder","n":null,"r":"record"},
+                {"f":"f3","d":"g1","k":"folder","n":null,"r":"existingFit"}
             ]
         });
         assert_eq!(
@@ -384,7 +402,7 @@ mod tests {
         let answer = json!({"folders": [], "choices": [
             {"f":"f1","k":"keep","d":null,"n":null,"r":"unrelated"},
             {"f":"f3","k":"review","d":null,"n":null,"r":"lowEvidence"},
-            {"f":"f4","k":"place","d":null,"n":"launch","r":"clearName"}
+            {"f":"f4","k":"current","d":null,"n":"launch","r":"clearName"}
         ]});
         let text = answer.to_string();
         let envelope = json!({"model":file::CONFIG.model,"status":"completed",
@@ -425,7 +443,7 @@ mod tests {
     fn rejects_unknown_folders_and_incomplete_dispositions() {
         let aliases = HashSet::from(["f1", "f2"]);
         let destinations = HashSet::from(["g1"]);
-        let choice = json!({"f":"f1","k":"place","d":"g1","n":null,"r":"project"});
+        let choice = json!({"f":"f1","k":"folder","d":"g1","n":null,"r":"project"});
         assert!(!validate_choices(
             &[choice.clone()],
             &aliases,

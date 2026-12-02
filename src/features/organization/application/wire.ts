@@ -10,23 +10,37 @@ const folder = z.strictObject({
   why: z.string(),
   evidence: z.array(fileRef),
 });
-const choice = z.strictObject({
-  f: fileRef,
-  k: z.enum(["keep", "place", "review"]),
-  d: folderRef.nullable(),
-  n: z.string().nullable(),
-  r: z.enum([
-    "project",
-    "activity",
-    "record",
-    "existingFit",
-    "clearName",
-    "unrelated",
-    "lowEvidence",
-    "overlap",
-    "novel",
-  ]),
-});
+const choice = z
+  .strictObject({
+    f: fileRef,
+    k: z.enum(["keep", "review", "current", "root", "folder"]),
+    d: folderRef.nullable(),
+    n: z.string().nullable(),
+    r: z.enum([
+      "project",
+      "activity",
+      "record",
+      "existingFit",
+      "clearName",
+      "unrelated",
+      "lowEvidence",
+      "overlap",
+      "novel",
+    ]),
+  })
+  .refine(({ k, d, n }) => {
+    switch (k) {
+      case "keep":
+      case "review":
+        return d === null && n === null;
+      case "current":
+        return d === null && n !== null;
+      case "root":
+        return d === null;
+      case "folder":
+        return d !== null;
+    }
+  }, "Invalid destination and name combination");
 
 export const organizationWire = {
   direct: z.strictObject({
@@ -79,8 +93,10 @@ export function validateChoices(
     )
       return false;
     if (
-      k === "place" &&
-      ((d === null && n === null) ||
+      !["keep", "review"].includes(k) &&
+      ((k === "current" && (d !== null || n === null)) ||
+        (k === "root" && d !== null) ||
+        (k === "folder" && d === null) ||
         !["project", "activity", "record", "existingFit", "clearName"].includes(
           r,
         ))

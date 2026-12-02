@@ -1,6 +1,7 @@
+import type { FileId } from "../../discovery/application/contracts";
 import type { FileProgress } from "./run";
 
-export function unsupportedOutcome(outcome: FileProgress | undefined): boolean {
+function unsupportedOutcome(outcome: FileProgress | undefined): boolean {
   return (
     outcome?.state === "excluded" &&
     [
@@ -13,22 +14,43 @@ export function unsupportedOutcome(outcome: FileProgress | undefined): boolean {
 }
 
 export function summarizeAnalysis(
-  outcomes: readonly (FileProgress | undefined)[],
+  cohort: readonly FileId[],
+  progress: Partial<Record<FileId, FileProgress>>,
 ) {
   let unsupported = 0;
-  let restored = 0;
   let success = 0;
-  for (const outcome of outcomes) {
-    if (unsupportedOutcome(outcome)) unsupported++;
+  let settled = 0;
+  const pendingSelection: FileId[] = [];
+  const retryRequiredIds: FileId[] = [];
+  for (const id of cohort) {
+    const outcome = progress[id];
+    if (
+      outcome?.state === "finished" ||
+      outcome?.state === "excluded" ||
+      outcome?.state === "skipped" ||
+      outcome?.state === "cancelled"
+    )
+      settled++;
     if (outcome?.state === "finished" && "result" in outcome.attempt) {
       success++;
-      if (outcome.attempt.dispatch === "local") restored++;
+    } else if (unsupportedOutcome(outcome)) {
+      unsupported++;
+    } else {
+      pendingSelection.push(id);
+      if (
+        outcome?.state === "finished" &&
+        "error" in outcome.attempt &&
+        outcome.attempt.error.code === "retryRequired"
+      )
+        retryRequiredIds.push(id);
     }
   }
   return {
+    total: cohort.length,
     unsupported,
-    restored,
     success,
-    total: outcomes.length - unsupported,
+    settled,
+    pendingSelection,
+    retryRequiredIds,
   };
 }

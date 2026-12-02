@@ -86,6 +86,7 @@ export const executionReasons: Readonly<Record<string, string>> = {
   approvalChanged: "The approval or a source revision has changed.",
   validationFailed: "Some placements need attention. No files moved.",
   sourceChanged: "A file has moved or changed since it was approved.",
+  excludedFromWorkflow: "A file or folder is excluded from this workflow.",
   targetOccupied: "A destination is occupied. Choose a vacant destination.",
   directoryChanged: "A destination folder was replaced, moved, or is occupied.",
   dependencyFailed: "A destination folder could not be created.",

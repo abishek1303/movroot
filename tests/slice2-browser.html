@@ -93,6 +93,8 @@
           pending[name] = resolve;
         });
       window.__TAURI_INTERNALS__ = {
+        transformCallback: () => 1,
+        unregisterCallback: () => {},
         invoke: async (command, payload) => {
           calls.push(command);
           switch (command) {
@@ -138,7 +140,11 @@
               return nativeSession;
             case "start_file_analysis_run": {
               const { scopeId, listingGeneration, fileIds } = payload.request;
-              preparedSelections.push(fileIds);
+              preparedSelections.push(
+                payload.request.wholeSource
+                  ? listedFiles.map(({ fileId }) => fileId)
+                  : fileIds,
+              );
               scheduled = {
                 phase: "preflight",
                 changes: [],

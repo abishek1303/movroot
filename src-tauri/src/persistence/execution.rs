@@ -16,7 +16,7 @@ fn path(path: &str) -> String {
 fn leaf(json: &str) -> Result<String> {
     let parts: Vec<String> = serde_json::from_str(json).map_err(|_| Error::Unavailable)?;
     let joined = parts.join("/");
-    if crate::device::mutation::components(&joined)
+    if crate::device::mutation::existing_components(&joined)
         .map_err(|_| Error::Unavailable)?
         .len()
         != parts.len()
@@ -181,7 +181,7 @@ impl Store {
                             None=>operation.target_name,
                         };
                         if hex!=operation.source_sha256 || raw!=raw_name(&display)
-                           || crate::device::mutation::components(&from).is_err()
+                           || crate::device::mutation::existing_components(&from).is_err()
                            || suffix(&from)!=suffix(&to)
                            || archived.as_ref().map_or(parts.len()!=1,|entry|entry!=&path(&from))
                            || (parent_path(&from)==parent_path(&to) && crate::organization::model::name_key(name(&from))==crate::organization::model::name_key(name(&to))) {
@@ -528,7 +528,7 @@ impl Store {
                  WHERE w.root_key=?1 AND r.state='interrupted' AND s.kind='move'
                    AND s.state IN ('intent','needsReview') AND s.error_code IS NOT 'unexpectedMutation'
                    AND s.from_parents_json IS NOT NULL AND s.to_parents_json IS NOT NULL
-                 ORDER BY r.authorized_at,s.ordinal LIMIT 10000",
+                 ORDER BY r.authorized_at,s.ordinal",
             )?;
             let mut rows=statement.query([root])?;
             let mut pending=Vec::new();
@@ -772,6 +772,69 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(armed, 16);
+
+            // Seed the settled state directly to exercise the catalog writer at scale
+            // without performing 10,000 physical file moves in a unit test.
+            store
+                .write(|db| {
+                    db.execute_batch(
+                        "UPDATE filesystem_steps SET state='done', verification='verified',
+                        result_version_id=source_version_id, settled_at=2, evidence_origin='live';
+                     INSERT INTO filesystem_file_heads(file_id,apply_step_id,expected_version_id)
+                        SELECT file_id,id,source_version_id FROM filesystem_steps;
+                     UPDATE filesystem_runs SET state='completed', finished_at=2;",
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let scan = |status, missing: bool| super::super::catalog::Scan {
+                root_key: vec![0xaa],
+                label: "Fixture".into(),
+                started_at: 3,
+                examined: 10_000,
+                unavailable: 0,
+                status,
+                files: (1..=10_000)
+                    .filter(|&n| !missing || n != 1)
+                    .map(|n| {
+                        let name = format!("{n}.txt");
+                        super::super::catalog::Observation {
+                            object_key: n.to_string().into_bytes(),
+                            name_key: raw_name(&name),
+                            display_name: name,
+                            extension: Some("txt".into()),
+                            size: None,
+                            stamp: vec![1],
+                            preparation_suffix: "txt".into(),
+                            parents: vec![],
+                            parent_proofs: vec![],
+                            exact_leaf: None,
+                        }
+                    })
+                    .collect(),
+                missing_tracked: vec![],
+            };
+            let started = std::time::Instant::now();
+            store.reconcile(scan("complete", false)).await.unwrap();
+            eprintln!(
+                "10,000-head catalog reconciliation: {:?}",
+                started.elapsed()
+            );
+            let changed = || {
+                store.read(|db| {
+                    Ok(db.query_row(
+                        "SELECT count(*) FROM filesystem_steps WHERE verification='changed'",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )?)
+                })
+            };
+            assert_eq!(changed().await.unwrap(), 0);
+            store.reconcile(scan("partial", true)).await.unwrap();
+            assert_eq!(changed().await.unwrap(), 0);
+            store.reconcile(scan("complete", true)).await.unwrap();
+            assert_eq!(changed().await.unwrap(), 1);
         });
     }
 }
