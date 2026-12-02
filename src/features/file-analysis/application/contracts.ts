@@ -25,6 +25,12 @@ export const coverageSchema = z.discriminatedUnion("kind", [
     lineEndingsNormalized: z.boolean(),
   }),
   z.strictObject({
+    kind: z.literal("sample"),
+    sourceBytes: bytes,
+    transmittedBytes: bytes,
+    strategy: z.enum(["officeText", "pdfText"]),
+  }),
+  z.strictObject({
     kind: z.literal("image"),
     original: dimensions,
     transmitted: dimensions,
@@ -46,6 +52,27 @@ export const entrySchema = z.discriminatedUnion("status", [
     ...entry,
     status: z.literal("excluded"),
     error: deviceErrorSchema,
+    metadata: z
+      .strictObject({
+        kind: z.enum([
+          "archive",
+          "audio",
+          "video",
+          "binary",
+          "image",
+          "pdf",
+          "executable",
+          "data",
+          "text",
+        ]),
+        sourceBytes: bytes,
+        entries: bytes.optional(),
+        examinedEntries: bytes.optional(),
+        archiveTypes: z.record(z.string(), bytes).optional(),
+        channels: bytes.optional(),
+        sampleRateHz: bytes.optional(),
+      })
+      .optional(),
   }),
 ]);
 export type Entry = z.infer<typeof entrySchema>;

@@ -27,14 +27,14 @@
       const ids = fileNames.map(
         (_, i) => `d2d78aeb-aa17-4041-8a2b-00000000000${i}`,
       );
-      const workspaces = [{ id: first, label: "Entertainment" }];
       const previews = {
         [ids[0]]: "/fixtures/m7-demo/Exhibit/orbital.png",
         [ids[1]]: "/fixtures/m7-demo/Logistics/weekend.jpg",
       };
       const events = [];
       let discovered = first;
-      let scopeRestored = false;
+      let indexed = false;
+      let tracked = true;
       let cancel;
       let calls = 0;
       let analysisDelay = 120;
@@ -86,12 +86,21 @@
         }),
       );
       window.__TAURI_INTERNALS__ = {
+        transformCallback: () => 1,
+        unregisterCallback: () => {},
         invoke: async (command, args = {}) => {
           const { request } = args;
           events.push({ command, request });
           switch (command) {
             case "register_library_scope":
               return null;
+            case "workspace_exclusions":
+              return {
+                files: [],
+                folders: [],
+                proposalFiles: [],
+                excludedFiles: [],
+              };
             case "list_library_sources":
               return {
                 rows: [
@@ -106,31 +115,97 @@
                 ],
                 count: 1,
               };
-            case "list_library_files":
+            case "library_changes":
+              return false;
+            case "refresh_library_watch":
+              return null;
+            case "remove_library_source":
+              if (args.sourceId !== first) throw Error("Incorrect source");
+              tracked = false;
+              return null;
+            case "library_file_details":
               return {
-                rows: (request.offset
-                  ? results.slice(1, 2)
-                  : results.slice(0, 1)
-                ).map((item) => ({
-                  id: item.id,
-                  name: item.name,
-                  source: item.workspaceLabel,
-                  workspace: item.workspace,
-                  version: item.version,
-                  result: item.result,
-                  updated: 1,
-                  status: "Indexed",
-                })),
-                count: 51,
+                summary: reasons[0],
+                category: "Concert",
+                observations: ["Synthetic detail."],
+                tags: [],
+                parents: ["Concerts"],
+                workspace: first,
               };
-            case "search_workspaces":
-              return workspaces;
+            case "library_file_action":
+              return null;
+            case "reopen_library_file":
+              if (args.fileId !== ids[0]) throw Error("Incorrect rescan file");
+              return {
+                status: "selected",
+                scope: {
+                  scopeId,
+                  label: fileNames[0],
+                  capabilities: ["discover", "read"],
+                },
+              };
+            case "list_library_files": {
+              const catalog = Array.from({ length: 51 }, (_, index) => ({
+                ...results[index % results.length],
+                id:
+                  index < 3
+                    ? ids[index]
+                    : `d2d78aeb-aa17-4041-8a2b-${String(index).padStart(12, "0")}`,
+                name:
+                  fileNames[index % fileNames.length] +
+                  (index < 3 ? "" : ` (${index})`),
+              }));
+              if (indexed)
+                catalog.unshift({
+                  ...results[0],
+                  id: recordId,
+                  name: "notes.txt",
+                  extension: "txt",
+                  workspace: second,
+                  workspaceLabel: "New demo folder",
+                  parents: ["Exhibit"],
+                  summary: semantic.summary,
+                });
+              const filtered = catalog.filter((item) =>
+                item.name.toLowerCase().includes(request.query.toLowerCase()),
+              );
+              return {
+                rows: filtered
+                  .slice(request.offset, request.offset + request.size)
+                  .map((item) => ({
+                    id: item.id,
+                    name: item.name,
+                    parents: [item.workspaceLabel, ...item.parents],
+                    workspace: item.workspace,
+                    version: item.version,
+                    result: item.result,
+                    extension: item.extension,
+                    summary: item.summary.repeat(4),
+                    lastScan: 1_788_000_000_000,
+                    sources: tracked
+                      ? [{ id: first, label: "Entertainment", folder: true }]
+                      : [],
+                    sourceStatus: null,
+                    status: "Indexed",
+                  })),
+                count: filtered.length,
+              };
+            }
             case "muse_ember_key_status":
               return {
                 sessionId: session,
                 source: credentialsConfigured ? "secureStore" : "missing",
                 remainingDispatches: 20,
               };
+            case "validate_muse_ember_key":
+              if (args.sessionId !== session)
+                throw Error("Wrong validation session");
+              return null;
+            case "release_spending_limit":
+              return (
+                args.value ??
+                (location.hash.includes("visual") ? 0 : 10_000_000)
+              );
             case "set_muse_ember_key":
               if (request.key !== "LLM_123_fixture")
                 throw { code: "authentication" };
@@ -163,7 +238,7 @@
                   answer: "The saved summary does not include a total.",
                   files: [results[2]],
                 };
-              if (request.workspace === second)
+              if (indexed && request.question === "what do the new notes say")
                 return {
                   ...answer,
                   answer: semantic.summary,
@@ -191,22 +266,9 @@
               if (request.action === "preview") {
                 return (await fetch(previews[request.id])).arrayBuffer();
               }
-              if (request.id === ids[2] && !scopeRestored)
-                throw "scopeInactive";
               return new ArrayBuffer(0);
             case "select_device_scope":
-              if (request.workspaceId) {
-                if (request.workspaceId !== first)
-                  throw Error("Wrong restore scope");
-                scopeRestored = true;
-                discovered = first;
-              } else if (
-                events.filter(
-                  (e) => e.command === command && !e.request.workspaceId,
-                ).length > 1
-              ) {
-                discovered = second;
-              }
+              discovered = request.library ? second : first;
               return {
                 status: "selected",
                 scope: {
@@ -271,8 +333,7 @@
               await new Promise((resolve) =>
                 setTimeout(resolve, analysisDelay),
               );
-              if (!workspaces.some(({ id }) => id === second))
-                workspaces.push({ id: second, label: "New demo folder" });
+              indexed = true;
               return {
                 binding: args.binding,
                 phase: "terminal",
@@ -373,10 +434,9 @@
             );
           else $('button[aria-label="Ask Movroot"]').click();
         };
-        const choose = (value) => {
-          const scope = $('[aria-label="Search scope"]');
-          scope.value = value;
-          scope.dispatchEvent(new Event("change", { bubbles: true }));
+        const addFromLibrary = (label) => {
+          $(".library-add summary").click();
+          button(label).click();
         };
         const resultText = () => $(".search-answer")?.textContent;
         const recorded = (command) =>
@@ -409,37 +469,74 @@
             );
             button("Choose folder").click();
             await wait(
-              () => $('[aria-label="notes.txt"] input'),
+              () => $('[role="treeitem"][aria-label="notes.txt"]'),
               "organizer file",
             );
-            const checked = $('[aria-label="notes.txt"] input').checked;
+            const row = $('[role="treeitem"][aria-label="notes.txt"]');
             nav("Library").click();
             await wait(() => visible($(".library-table")), "library table");
             await wait(
               () => $(".library-table").textContent.includes(fileNames[0]),
               "first Library page",
             );
+            const table = $(".library-table");
+            const pager = $('[aria-label="Library pages"]');
             assert(
-              $(".library-controls button").getAttribute("aria-pressed") ===
-                "true",
-              "Library did not default to Files",
+              table.querySelectorAll("tbody tr").length === 10,
+              "Default page size",
             );
-            $('.library-table [aria-label="Next page"]').click();
+            assert(
+              table.scrollHeight > table.clientHeight,
+              "Library table does not scroll",
+            );
+            assert(
+              pager.getBoundingClientRect().bottom <= innerHeight,
+              "Pagination is below the window",
+            );
+            assert(!button("Sources"), "Separate Sources view remains");
+            assert(
+              table.textContent.includes("Entertainment / Concerts"),
+              "Actual parent is missing",
+            );
+            assert(
+              table.querySelector("time")?.dateTime ===
+                new Date(1_788_000_000_000).toISOString(),
+              "Last scan timestamp missing",
+            );
+            await wait(() => visible(button("Read more")), "analysis preview");
+            button("Read more").click();
             await wait(
-              () => $(".library-table").textContent.includes(fileNames[1]),
+              () =>
+                $("dialog[open]")?.textContent.includes("Synthetic detail."),
+              "shared file details",
+            );
+            button("Show in folder").click();
+            assert(
+              recorded("library_file_action").length === 1,
+              "Show in folder did not invoke the native action",
+            );
+            $('dialog[open] [aria-label="Close file details"]').click();
+            pager.querySelector('[aria-label="Next page"]').click();
+            await wait(
+              () => table.textContent.includes("(10)"),
               "second Library page",
             );
-            button("Sources").click();
+            const pageSize = pager.querySelector("select");
+            pageSize.value = "25";
+            pageSize.dispatchEvent(new Event("change", { bubbles: true }));
             await wait(
-              () =>
-                $(".library-table").textContent.includes("Reconnect to sync"),
-              "source status",
+              () => table.querySelectorAll("tbody tr").length === 25,
+              "updated Library page size",
+            );
+            assert(
+              recorded("list_library_files").at(-1).request.offset === 0,
+              "Page size did not reset the page",
             );
             nav("Search").click();
-            await wait(
-              () =>
-                $('[aria-label="Search scope"] option[value="' + first + '"]'),
-              "saved scope",
+            await wait(() => visible(button("Add context")), "Add context");
+            assert(
+              !$('[aria-label="Search scope"]'),
+              "Manual Search scope is still present",
             );
             assert(
               !recorded("ask_movroot").length,
@@ -447,8 +544,8 @@
             );
             nav("Organize").click();
             assert(
-              $('[aria-label="notes.txt"] input').checked === checked,
-              "Organizer selection changed across tabs",
+              $('[role="treeitem"][aria-label="notes.txt"]') === row,
+              "Organizer tree changed across tabs",
             );
           }
           nav("Search").click();
@@ -477,7 +574,7 @@
               $("dialog[open]")?.textContent.includes("Synthetic demo only"),
             "details",
           );
-          $('[aria-label="Close file details"]').click();
+          $('dialog[open] [aria-label="Close file details"]').click();
           $('[aria-label="Open file concert-tickets.png"]').click();
           await wait(
             () =>
@@ -494,16 +591,10 @@
           $('[aria-label="Show in folder event-receipt.pdf"]').click();
           await wait(
             () =>
-              recorded("search_file_action").filter(
+              recorded("search_file_action").some(
                 (e) => e.request.action === "reveal",
-              ).length === 2,
-            "restore and reveal",
-          );
-          assert(
-            recorded("select_device_scope").some(
-              (e) => e.request.workspaceId === first,
-            ),
-            "Picker was not bound to original root",
+              ),
+            "show supporting file in folder",
           );
           $('[aria-label="Settings"]').click();
           await wait(
@@ -517,6 +608,18 @@
           assert(
             $(".key-health-label").textContent.trim() === "Configured",
             "Status implied validation",
+          );
+          assert(
+            [...document.querySelectorAll("#settings-panel h3")]
+              .map((heading) => heading.textContent.trim())
+              .join(", ") === "Model & API, AI Spending, Appearance",
+            "Settings groups are missing or out of order",
+          );
+          assert($("#masked-meta-key").value === "", "Stored key was exposed");
+          $('[aria-label="Validate key"]').click();
+          await wait(
+            () => $(".key-health-label").textContent.trim() === "Connected",
+            "validated saved key",
           );
           $('[aria-label="Edit key"]').click();
           await wait(() => $("#replacement-meta-key"), "replacement field");
@@ -610,7 +713,6 @@
             "Search after History",
           );
           assert(calls === 1, "Answer or no-send navigation lost");
-          choose(first);
           await ask("what was the total");
           await wait(
             () => resultText()?.includes("More evidence needed"),
@@ -651,62 +753,66 @@
           draft.dispatchEvent(new Event("input", { bubbles: true }));
           await new Promise(requestAnimationFrame);
           const pickerCalls = recorded("select_device_scope").length;
-          choose("add-files");
+          const questionCalls = calls;
+          const previousAnswer = resultText();
+          button("Add context").click();
           await wait(
-            () =>
-              $("dialog[open]")?.textContent.includes(
-                "You can remove the source from Library",
-              ),
-            "pre-picker disclosure",
+            () => visible($(".library-table")),
+            "Add context routes to Library",
+          );
+          addFromLibrary("Add files");
+          await wait(
+            () => $("dialog[open]")?.textContent.includes("Add files"),
+            "file consent",
           );
           assert(
             recorded("select_device_scope").length === pickerCalls,
-            "Picker opened before disclosure",
+            "Picker opened before consent",
           );
-          assert(
-            !recorded("start_file_analysis_run").length,
-            "Analysis started before picker",
-          );
-          const consent = $("dialog[open]");
-          assert(
-            consent.querySelector('[name="continueQuestion"]').checked,
-            "Draft continuation was not disclosed",
-          );
-          consent.querySelector('button[type="submit"]').click();
-          await wait(
-            () => visible($("dialog[open] .search-ingestion-progress")),
-            "automatic analysis overlay",
-          );
-          assert(
-            visible($(".search-screen")) && !visible($(".workspace")),
-            "Ingestion left Search",
-          );
-          assert(
-            recorded("select_device_scope").at(-1).request.files === true,
-            "File picker was not requested",
-          );
+          analysisDelay = 550;
+          $("dialog[open] button[type=submit]").click();
           await wait(
             () =>
-              !$(".search-ingestion-dialog") &&
-              $('[aria-label="Search scope"]').value === second &&
-              resultText()?.includes("constellation"),
-            "new scope and automatic draft search",
+              button("Background") &&
+              recorded("start_file_analysis_run").length === 1,
+            "automatic file analysis",
           );
-          const continuation = recorded("ask_movroot").at(-1).request;
+          const filePicker = recorded("select_device_scope").at(-1).request;
           assert(
-            continuation.workspace === second &&
-              continuation.allowance === 10_000_000,
-            "Continuation escaped the selected scope or allowance",
+            filePicker.files === true && filePicker.library === true,
+            "Expected Library file picker",
           );
           assert(
-            recorded("start_file_analysis_run").length === 1,
-            "Search resubmitted original files",
+            !$("dialog[open]").matches(":modal"),
+            "Library indexing blocked app navigation",
+          );
+          nav("Search").click();
+          await wait(
+            () => visible($(".search-screen")),
+            "Search during analysis",
           );
           assert(
-            !recorded("start_organization_run").length &&
-              !recorded("start_organization_execution").length,
-            "Search touched organization or execution",
+            draft.value === "what do the new notes say" &&
+              resultText() === previousAnswer,
+            "Draft or conversation changed across tabs",
           );
+          assert(
+            calls === questionCalls,
+            "Adding files sent a Search question",
+          );
+          await wait(() => indexed, "analysis continued off Library");
+          await ask("what do the new notes say");
+          await wait(
+            () => resultText()?.includes("constellation"),
+            "new files available to Search",
+          );
+          const questionRequest = recorded("ask_movroot").at(-1).request;
+          assert(
+            questionRequest.workspace === null &&
+              questionRequest.allowance === 10_000_000,
+            "Search did not use all eligible files and the configured limit",
+          );
+
           $('[aria-label="New search"]').click();
           await wait(() => visible($(".search-intro")), "reset to welcome");
           const field = $('[aria-label="Ask about your files"]');
@@ -717,50 +823,69 @@
           ).set.call(field, "First line\nSecond line\nThird line");
           field.dispatchEvent(new Event("input", { bubbles: true }));
           await wait(() => field.offsetHeight > height, "multiline expansion");
-          assert(
-            recorded("ask_movroot").at(-1).request.question ===
-              "what do the new notes say",
-            "Editing submitted an extra question",
-          );
-          assert(
-            $('[aria-label="Search scope"]').value === second,
-            "Reset changed the selected scope",
-          );
-          analysisDelay = 400;
-          choose("add-folder");
+
+          button("Add context").click();
+          await wait(() => visible($(".library-table")), "return to Library");
+          addFromLibrary("Add folder");
           await wait(
             () => $("dialog[open]")?.textContent.includes("Add folder"),
-            "folder disclosure",
+            "folder consent",
           );
-          const folderConsent = $("dialog[open]");
-          folderConsent.querySelector('[name="continueQuestion"]').click();
-          folderConsent.querySelector('button[type="submit"]').click();
+          $("dialog[open] button[type=submit]").click();
           await wait(
             () =>
               $("dialog[open] progress") &&
               recorded("start_file_analysis_run").length === 2,
-            "folder analysis started automatically",
+            "automatic folder analysis",
           );
-          Array.from(
-            document.querySelectorAll(
-              "dialog[open] .search-ingestion-progress button",
-            ),
-          )
-            .find((button) => button.textContent.trim() === "Cancel")
-            .click();
+          const folderPicker = recorded("select_device_scope").at(-1).request;
+          assert(
+            folderPicker.files !== true && folderPicker.library === true,
+            "Expected Library folder picker",
+          );
+          button("Cancel").click();
           await wait(
-            () =>
-              $(".search-notice")?.textContent.includes("Analysis cancelled"),
+            () => $(".library-feedback")?.textContent.includes("Cancelled."),
             "cancel folder ingestion",
           );
+          await wait(
+            () =>
+              !$('button[aria-label="Rescan concert-tickets.png"]')?.disabled &&
+              $('button[aria-label="Rescan concert-tickets.png"]'),
+            "per-file rescan",
+          );
+          $('button[aria-label="Rescan concert-tickets.png"]').click();
+          await wait(
+            () =>
+              recorded("reopen_library_file").length === 1 &&
+              recorded("start_file_analysis_run").length === 3,
+            "existing pipeline rescanned file",
+          );
+          await wait(
+            () =>
+              !$('button[aria-label="Rescan concert-tickets.png"]').disabled,
+            "rescan settled",
+          );
+          button("concert-tickets.png").click();
+          await wait(() => $("dialog[open]"), "inspect tracking");
+          $("dialog[open] .library-tracking summary").click();
+          button("Stop tracking folder: Entertainment").click();
+          await wait(() => !tracked, "remove folder tracking");
           assert(
-            recorded("ask_movroot").at(-1).request.question ===
-              "what do the new notes say",
-            "Cancelled ingestion submitted a draft",
+            recorded("register_library_scope").length === 2,
+            "Unexpected source registration",
           );
           assert(
-            field.value.includes("Second line"),
-            "Cancelled ingestion lost the draft",
+            !recorded("start_organization_run").length &&
+              !recorded("start_organization_execution").length,
+            "Context management organized files",
+          );
+
+          nav("Search").click();
+          await wait(() => visible(field), "Search after tracking changes");
+          assert(
+            field.value.includes("Second line") && calls === questionCalls + 1,
+            "Folder ingestion changed or sent the draft",
           );
 
           document.body.dataset.movrootSmoke = "passed";

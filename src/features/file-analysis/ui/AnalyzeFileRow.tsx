@@ -92,7 +92,7 @@ export function AnalyzeExcerpt({
   onInspect,
 }: {
   summary: string;
-  onInspect(): void;
+  onInspect(button: HTMLButtonElement): void;
 }) {
   const measure = useRef<HTMLSpanElement>(null);
   const region = useRef<HTMLDivElement>(null);
@@ -124,7 +124,11 @@ export function AnalyzeExcerpt({
       </span>
       <span className="analysis-excerpt-text">{summary}</span>
       {truncated && (
-        <button type="button" aria-haspopup="dialog" onClick={onInspect}>
+        <button
+          type="button"
+          aria-haspopup="dialog"
+          onClick={(event) => onInspect(event.currentTarget)}
+        >
           Read more
         </button>
       )}

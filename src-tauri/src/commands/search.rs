@@ -45,7 +45,7 @@ pub(crate) async fn ask_movroot(
 ) -> Result<search::Reply, Failure> {
     authorized(&window)?;
     let state = window.state::<State>();
-    let (lease, cancel) = state.begin(request.session_id, request.request_id)?;
+    let (lease, cancel) = state.begin_search(request.session_id, request.request_id)?;
     if request.allowance.is_some_and(|value| value < 0) {
         return Err(Failure::new("invalidRequest"));
     }

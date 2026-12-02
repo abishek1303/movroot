@@ -2,7 +2,12 @@ import { expect, test } from "vitest";
 import { z } from "zod";
 import config from "../../../../fixtures/file-semantic-v1.json";
 import { fileIdSchema } from "../../discovery/application/contracts";
-import { semanticAnalysis, semanticShape, suggestedName } from "./contracts";
+import {
+  entrySchema,
+  semanticAnalysis,
+  semanticShape,
+  suggestedName,
+} from "./contracts";
 
 const receipt = {
   presentation: "screenshot",
@@ -194,4 +199,37 @@ test("accepts allowlisted icon hints and ignores invalid or absent hints", () =>
     expect(semanticAnalysis.parse({ ...receipt, categoryIcon })).toEqual(
       semanticAnalysis.parse(receipt),
     );
+});
+
+test("keeps local archive metadata separate from sampled content evidence", () => {
+  const archive = {
+    fileId: first,
+    name: "archive.zip",
+    extension: "zip",
+    status: "excluded",
+    error: "unsupportedResource",
+    metadata: {
+      kind: "archive",
+      sourceBytes: 2000,
+      entries: 300,
+      examinedEntries: 256,
+      archiveTypes: { xml: 250 },
+    },
+  };
+  expect(entrySchema.parse(archive)).toEqual(archive);
+  const document = {
+    ...item,
+    format: "text",
+    coverage: {
+      kind: "sample",
+      strategy: "officeText",
+      sourceBytes: 4000,
+      transmittedBytes: 120,
+    },
+  };
+  expect(entrySchema.parse(document)).toEqual(document);
+  expect(
+    entrySchema.safeParse({ ...archive, status: "ready", format: "text" })
+      .success,
+  ).toBe(false);
 });

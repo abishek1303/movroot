@@ -1,6 +1,8 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import {
   deviceErrorSchema,
+  type DiscoveryBatch,
+  discoveryBatchSchema,
   discoveryStartSchema,
   listingPageSchema,
   fileIdSchema,
@@ -68,7 +70,7 @@ export const tauriDevice: DeviceAdapter = {
     }
   },
 
-  async discover(scopeId, signal, overviewOnly) {
+  async discover(scopeId, signal, overviewOnly, onProgress) {
     if (signal.aborted) return { ok: false, error: "cancelled" };
     const activeScope = scopes.get(scopeId);
     if (!activeScope) return { ok: false, error: "scopeInactive" };
@@ -79,15 +81,48 @@ export const tauriDevice: DeviceAdapter = {
       );
     };
     signal.addEventListener("abort", cancel, { once: true });
+    let channel: Channel<unknown> | undefined;
+    const streamed: DiscoveryBatch = { files: [], directories: [] };
     try {
+      if (onProgress) {
+        channel = new Channel((packet) => {
+          if (signal.aborted) return;
+          const batch = discoveryBatchSchema.safeParse(packet);
+          if (batch.success) {
+            streamed.files.push(...batch.data.files);
+            streamed.directories.push(...batch.data.directories);
+            onProgress(batch.data);
+          }
+        });
+      }
       const response = discoveryStartSchema.parse(
-        await invoke("discover_device_files", { request }),
+        await invoke("discover_device_files", {
+          request,
+          ...(channel && { onProgress: channel }),
+        }),
       );
-      const { generation, nextOffset, ...listing } = response;
+      const { generation, nextOffset, streamedDirectoryCount, ...listing } =
+        response;
+      if (signal.aborted) return { ok: false, error: "cancelled" };
       if (overviewOnly && listing.fileCount !== undefined) {
         return { ok: true, value: { ...listing, generation } };
       }
       let next = nextOffset;
+      // A complete native scan only reorders streamed entries. Partial scans
+      // can discard duplicates and always read the committed listing pages.
+      if (
+        generation &&
+        listing.status === "complete" &&
+        streamed.files.length === listing.fileCount &&
+        streamed.directories.length === streamedDirectoryCount
+      ) {
+        listing.files = streamed.files;
+        listing.directories = streamed.directories;
+        next = undefined;
+      } else {
+        streamed.files.length = 0;
+        streamed.directories.length = 0;
+      }
       while (next !== undefined) {
         if (signal.aborted) return { ok: false, error: "cancelled" };
         if (
@@ -133,13 +168,14 @@ export const tauriDevice: DeviceAdapter = {
             parent = node.parentId;
           }
         }
-        if (
-          listing.files.some(
-            (file) =>
-              !file.parentId || !directoryById.get(file.parentId)?.selectable,
-          )
-        )
-          return { ok: false, error: "transportError" };
+        for (const [index, file] of listing.files.entries()) {
+          if (!file.parentId || !directoryById.get(file.parentId)?.selectable)
+            return { ok: false, error: "transportError" };
+          if (index > 0 && index % 8192 === 0) {
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            if (signal.aborted) return { ok: false, error: "cancelled" };
+          }
+        }
       }
       return {
         ok: true,
@@ -148,6 +184,7 @@ export const tauriDevice: DeviceAdapter = {
     } catch (error) {
       return { ok: false, error: normalizeError(error) };
     } finally {
+      if (channel) channel.onmessage = () => {};
       signal.removeEventListener("abort", cancel);
     }
   },

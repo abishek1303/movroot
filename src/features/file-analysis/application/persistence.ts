@@ -31,7 +31,11 @@ export const emptyTotals = {
 export type FileAnalysisUsage = typeof emptyTotals;
 
 export interface FileAnalysisRepository {
-  candidates?(scope: ScopeId, mode: ImageMode): Promise<FileId[]>;
+  candidates?(
+    scope: ScopeId,
+    files: FileId[],
+    mode: ImageMode,
+  ): Promise<FileId[]>;
   loadUsage(): Promise<FileAnalysisUsage>;
   cached?(
     scope: ScopeId,

@@ -1,5 +1,8 @@
 import { z } from "zod";
-import type { FileId } from "../../discovery/application/contracts";
+import {
+  fileIdSchema,
+  type FileId,
+} from "../../discovery/application/contracts";
 
 export const organizationPlan = z.strictObject({
   id: z.uuid(),
@@ -64,6 +67,33 @@ export type Edit = {
   stem: string | null;
   decision: Decision;
 };
+const previewFolders = z
+  .array(
+    z.strictObject({
+      id: z.string(),
+      parent: z.string().nullable(),
+      name: z.string(),
+      proposed: z.boolean(),
+    }),
+  )
+  .max(128);
+const previewAssignments = z
+  .array(
+    z.strictObject({
+      fileId: fileIdSchema,
+      folder: z.string().nullable(),
+    }),
+  )
+  .max(150);
+export const proposalUpdate = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("folders"), folders: previewFolders }),
+  z.strictObject({
+    kind: z.literal("assignments"),
+    assignments: previewAssignments,
+  }),
+]);
+export type ProposalUpdate = z.infer<typeof proposalUpdate>;
+
 export interface OrganizationPort {
   generate(
     scope: OrganizationScope,
@@ -72,6 +102,8 @@ export interface OrganizationPort {
     base?: string,
     selected?: string[],
     retryPossible?: boolean,
+    onPreview?: (updates: ProposalUpdate[]) => void,
+    signal?: AbortSignal,
   ): Promise<string>;
   bindCurrentFolder?(
     scope: OrganizationScope,

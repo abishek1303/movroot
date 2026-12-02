@@ -25,15 +25,18 @@ struct Checked {
 }
 
 fn leaf(item: &Evidence) -> Result<String, DeviceError> {
+    file_leaf(&item.name_key)
+}
+
+pub(crate) fn file_leaf(name_key: &[u8]) -> Result<String, DeviceError> {
     #[cfg(not(windows))]
-    let name = String::from_utf8(item.name_key.clone()).ok();
+    let name = String::from_utf8(name_key.to_vec()).ok();
     #[cfg(windows)]
-    let name = item
-        .name_key
+    let name = name_key
         .len()
         .is_multiple_of(2)
         .then(|| {
-            item.name_key
+            name_key
                 .chunks_exact(2)
                 .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
                 .collect::<Vec<_>>()
@@ -248,7 +251,7 @@ fn enact(
             Ok(thumbnail)
         };
     }
-    if read::content_digest(parent, &verified.resource, cancel, start)? != item.digest {
+    if read::analysis_content_digest(parent, &verified.resource, cancel, start)? != item.digest {
         return Err(DeviceError::ResourceChanged);
     }
     // The desktop shell needs a filesystem path. Rewalk the picker path and

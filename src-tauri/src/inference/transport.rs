@@ -15,7 +15,7 @@ pub const MAX_RESPONSE: usize = 256 * 1024;
 #[cfg(dev)]
 const MAX_IMAGE: usize = 64 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[cfg(dev)]
 static FIXTURES: LazyLock<Value> = LazyLock::new(|| {
@@ -152,6 +152,8 @@ pub struct Reply {
     pub(crate) body: String,
     #[serde(skip)]
     pub(crate) cooldown: Option<u32>,
+    #[serde(skip)]
+    pub(crate) quota: super::governor::Quota,
 }
 
 fn network_error(error: reqwest::Error) -> Failure {
@@ -282,22 +284,20 @@ async fn send_inner(
     } else {
         None
     };
-    let zero_quota = [
-        "x-ratelimit-remaining-requests",
-        "x-ratelimit-remaining-tokens",
-    ]
-    .iter()
-    .any(|name| {
+    let number = |name| {
         response
             .headers()
-            .get(*name)
-            .is_some_and(|value| value.as_bytes() == b"0")
-    });
-    let cooldown = if zero_quota {
-        Some(retry.unwrap_or_default().max(60))
-    } else {
-        retry
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse().ok())
     };
+    let quota = super::governor::Quota {
+        requests: number("x-ratelimit-limit-requests"),
+        tokens: number("x-ratelimit-limit-tokens"),
+        remaining_requests: number("x-ratelimit-remaining-requests"),
+        remaining_tokens: number("x-ratelimit-remaining-tokens"),
+    };
+    let cooldown = retry;
     if status != StatusCode::OK && !include_http_errors {
         return Err(http_failure(status.as_u16(), cooldown));
     }
@@ -336,6 +336,7 @@ async fn send_inner(
         http_status: status.as_u16(),
         body,
         cooldown,
+        quota,
     })
 }
 

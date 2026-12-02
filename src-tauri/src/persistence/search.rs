@@ -177,6 +177,103 @@ fn match_expression(question: &str) -> String {
         .join(" OR ")
 }
 
+// Recognize concrete metadata in the question locally. Ordinary content
+// phrases still use the lexical and semantic evidence ranking.
+const CONTEXT_FILTER: &str = "AND (?5 IS NULL AND ?6 IS NULL AND ?7 IS NULL OR file_id IN (
+    SELECT f.id FROM files f JOIN workspaces w ON w.id=f.workspace_id
+    WHERE (?5 IS NULL OR lower(f.display_name)=?5)
+      AND (?6 IS NULL OR lower(f.extension) IN (SELECT value FROM json_each(?6)))
+      AND (?7 IS NULL OR lower(w.label)=?7 OR EXISTS (
+        SELECT 1 FROM json_each(f.parent_path_json) p WHERE lower(p.value)=?7
+      ))
+))";
+
+fn folder_context(words: &[&str]) -> Option<(String, bool)> {
+    let marker = words
+        .iter()
+        .rposition(|word| matches!(*word, "in" | "inside" | "from" | "under"))?;
+    let suffix = &words[marker + 1..];
+    let end = suffix
+        .iter()
+        .rposition(|word| word.trim_matches(|ch: char| !ch.is_alphabetic()) == "folder");
+    let names = &suffix[..end.unwrap_or(suffix.len())];
+    let names = match names {
+        ["my" | "the", rest @ ..] => rest,
+        names => names,
+    };
+    let label = names.join(" ");
+    let label = label.trim_matches(['"', '\'', '“', '”', '.', '?', '!', ',']);
+    let explicit = end.is_some();
+    (!label.is_empty()
+        && label.len() <= 255
+        && (explicit || (words[marker] != "from" && names.len() <= 4)))
+        .then(|| (label.to_owned(), explicit))
+}
+
+struct QuestionContext {
+    filename: Option<String>,
+    types: Option<String>,
+    folder: Option<(String, bool)>,
+}
+
+fn question_context(question: &str) -> QuestionContext {
+    const TYPES: &[(&[&str], &[&str])] = &[
+        (&["pdf", "pdfs"], &["pdf"]),
+        (&["jpg", "jpeg", "jpegs"], &["jpg", "jpeg"]),
+        (&["png", "pngs"], &["png"]),
+        (&["csv", "csvs"], &["csv"]),
+        (&["xls"], &["xls"]),
+        (&["ods"], &["ods"]),
+        (&["txt"], &["txt"]),
+        (&["xlsx"], &["xlsx"]),
+        (
+            &["spreadsheet", "spreadsheets"],
+            &["csv", "xls", "xlsx", "ods"],
+        ),
+        (&["docx"], &["docx"]),
+        (&["pptx"], &["pptx"]),
+        (&["markdown"], &["md", "markdown"]),
+        (&["webp"], &["webp"]),
+        (&["gif", "gifs"], &["gif"]),
+        (&["mp4"], &["mp4"]),
+        (&["mp3"], &["mp3"]),
+    ];
+    let question = question.to_lowercase();
+    let words: Vec<&str> = question.split_whitespace().collect();
+    let filename = question
+        .split(['"', '“', '”'])
+        .enumerate()
+        .filter(|(index, _)| index % 2 == 1)
+        .map(|(_, quote)| quote.trim())
+        .chain(words.iter().map(|word| {
+            word.trim_matches(|ch: char| !ch.is_alphanumeric() && ch != '.')
+                .trim_end_matches('.')
+        }))
+        .find(|name| {
+            name.rsplit_once('.').is_some_and(|(base, suffix)| {
+                !base.is_empty()
+                    && TYPES
+                        .iter()
+                        .any(|(_, extensions)| extensions.contains(&suffix))
+            })
+        });
+    let types: Vec<&str> = question
+        .split(|ch: char| !ch.is_alphanumeric())
+        .flat_map(|word| {
+            TYPES
+                .iter()
+                .filter(move |(aliases, _)| aliases.contains(&word))
+        })
+        .flat_map(|(_, extensions)| extensions.iter().copied())
+        .collect();
+    QuestionContext {
+        filename: filename.map(str::to_owned),
+        types: (!types.is_empty() && filename.is_none())
+            .then(|| serde_json::json!(types).to_string()),
+        folder: folder_context(&words),
+    }
+}
+
 fn rebuild(db: &rusqlite::Connection) -> Result<()> {
     if !db.query_row("SELECT dirty FROM search_index_stamp", [], |row| {
         row.get::<_, bool>(0)
@@ -185,7 +282,7 @@ fn rebuild(db: &rusqlite::Connection) -> Result<()> {
     }
     db.execute("DELETE FROM search_catalog", [])?;
     db.execute(&format!("INSERT INTO search_catalog(file_id,workspace_id,name,location,evidence)
-        SELECT f.id,w.id,f.display_name,f.parent_path_json,
+        SELECT f.id,w.id,f.display_name,concat_ws(' ',w.label,f.parent_path_json,f.extension),
           concat_ws(' ', json_extract(a.semantic_json,'$.semanticType'), json_extract(a.semantic_json,'$.summary'),
             json_extract(a.semantic_json,'$.topic'), json_extract(a.semantic_json,'$.likelyPurpose'),
             json_extract(a.semantic_json,'$.tags'), json_extract(a.semantic_json,'$.observations'),
@@ -254,17 +351,36 @@ impl Store {
     ) -> Result<Vec<Evidence>> {
         let picked = picked_objects.map(|keys| serde_json::json!(keys).to_string());
         let expression = match_expression(question);
+        let QuestionContext {
+            filename,
+            types,
+            folder,
+        } = question_context(question);
         let scope = workspace.map(|id| id.to_string());
         self.write(move |db| {
             rebuild(db)?;
-            let mut small = db.prepare(
-                "SELECT file_id FROM search_catalog WHERE (?1 IS NULL OR workspace_id=?1)
-                 AND (?3 IS NULL OR file_id IN (
-                    SELECT id FROM files WHERE workspace_id=?1 AND hex(object_key) IN (SELECT value FROM json_each(?3))
-                 )) LIMIT ?2",
-            )?;
+            let folder = match folder {
+                Some((label, false)) => {
+                    let known: bool = db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM workspaces WHERE lower(label)=?1)
+                             OR EXISTS(SELECT 1 FROM files f, json_each(f.parent_path_json) p
+                                       WHERE f.removed_at IS NULL AND lower(p.value)=?1)",
+                        [&label],
+                        |row| row.get(0),
+                    )?;
+                    known.then_some(label)
+                }
+                other => other.map(|(label, _)| label),
+            };
+            let filter = format!("(?2 IS NULL OR workspace_id=?2)
+                AND (?4 IS NULL OR file_id IN (
+                    SELECT id FROM files WHERE workspace_id=?2 AND hex(object_key) IN (SELECT value FROM json_each(?4))
+                )) {CONTEXT_FILTER}");
+            let mut small = db.prepare(&format!(
+                "SELECT file_id FROM search_catalog WHERE ?1 IS NOT NULL AND {filter} LIMIT ?3"
+            ))?;
             let mut ids = small
-                .query_map(params![scope, (COMPLETE_LIMIT + 1) as i64, picked], |row| {
+                .query_map(params![expression, scope, (COMPLETE_LIMIT + 1) as i64, picked, filename, types, folder], |row| {
                     row.get::<_, String>(0)
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -272,16 +388,12 @@ impl Store {
                 if expression.is_empty() {
                     return Ok(Vec::new());
                 }
-                let mut ranked = db.prepare(
-                    "SELECT file_id FROM search_catalog WHERE search_catalog MATCH ?1
-                    AND (?2 IS NULL OR workspace_id=?2)
-                    AND (?4 IS NULL OR file_id IN (
-                        SELECT id FROM files WHERE workspace_id=?2 AND hex(object_key) IN (SELECT value FROM json_each(?4))
-                    ))
+                let mut ranked = db.prepare(&format!(
+                    "SELECT file_id FROM search_catalog WHERE search_catalog MATCH ?1 AND {filter}
                     ORDER BY bm25(search_catalog,0,0,2,1,4),rowid LIMIT ?3",
-                )?;
+                ))?;
                 ids = ranked
-                    .query_map(params![expression, scope, CANDIDATE_LIMIT as i64, picked], |row| {
+                    .query_map(params![expression, scope, CANDIDATE_LIMIT as i64, picked, filename, types, folder], |row| {
                         row.get(0)
                     })?
                     .collect::<rusqlite::Result<_>>()?;
@@ -486,6 +598,50 @@ pub(crate) mod tests {
         }
         db.commit().unwrap();
         (workspaces[0], workspaces[1])
+    }
+
+    #[test]
+    fn natural_context_narrows_even_a_small_catalog() {
+        tauri::async_runtime::block_on(async {
+            let directory = Directory::new();
+            populated_v10(&directory.0, 8, Vec::new());
+            let store = Store::start(&directory.0).unwrap();
+            store.write(|db| {
+                db.execute("UPDATE files SET display_name='Quarterly report.pdf', extension='pdf' WHERE display_name='record-00001.txt'", [])?;
+                Ok(())
+            }).await.unwrap();
+
+            for question in [
+                "Summarize “Quarterly report.pdf”.",
+                "Show the PDFs in my Folder 1 folder",
+                "Show the PDF in Folder 1?",
+            ] {
+                let found = store.search_candidates(None, question).await.unwrap();
+                assert_eq!(found.len(), 1, "{question}");
+                assert_eq!(found[0].name, "Quarterly report.pdf");
+            }
+            let folder = store
+                .search_candidates(None, "Find notes inside the Workspace 0 folder")
+                .await
+                .unwrap();
+            assert_eq!(folder.len(), 4);
+            assert!(folder.iter().all(|file| file.label == "Workspace 0"));
+            assert!(
+                store
+                    .search_candidates(None, "Find PDFs in my Folder 0 folder")
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                store
+                    .search_candidates(None, "Summarize project notes")
+                    .await
+                    .unwrap()
+                    .len(),
+                8
+            );
+        });
     }
 
     #[test]

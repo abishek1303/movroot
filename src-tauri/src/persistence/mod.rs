@@ -31,6 +31,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0011_search.sql"),
     include_str!("migrations/0012_production_policy.sql"),
     include_str!("migrations/0013_library.sql"),
+    include_str!("migrations/0014_library_scan_history.sql"),
+    include_str!("migrations/0015_workspace_exclusions.sql"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

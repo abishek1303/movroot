@@ -1,10 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import { z } from "zod";
 import {
-  fileIdSchema,
+  workspaceExclusionState,
+  type ExclusionChange,
   selectionSchema,
   type ScopeId,
-  type FileId,
 } from "../../features/discovery/application/contracts";
 import {
   fileDetails,
@@ -26,10 +26,10 @@ const sourcesPage = z.strictObject({
 });
 
 export const tauriLibrary: LibraryPort = {
-  async files(query, offset, workspace) {
+  async files(query, offset, size) {
     return filesPage.parse(
       await invoke("list_library_files", {
-        request: { query, offset, workspace },
+        request: { query, offset, size },
       }),
     );
   },
@@ -53,6 +53,15 @@ export const tauriLibrary: LibraryPort = {
   },
   async recordSync(sourceId, outcome) {
     await invoke("record_library_sync", { sourceId, outcome });
+  },
+  async reopenFile(fileId) {
+    const response = selectionSchema.parse(
+      await invoke("reopen_library_file", { fileId }),
+    );
+    if (response.status !== "selected")
+      throw new Error("Could not verify the file.");
+    trackScope(response.scope.scopeId, true);
+    return response.scope;
   },
   async reopen(sourceId) {
     const response = selectionSchema.parse(
@@ -81,47 +90,14 @@ export async function releaseSpendingLimit(value?: number) {
   return count.parse(await invoke("release_spending_limit", { value }));
 }
 
-const checkpointSchema = z
-  .strictObject({
-    checkpoint: z.strictObject({
-      workspace: z.uuid(),
-      analysis: z.uuid().nullable(),
-      plan: z.uuid().nullable(),
-      proposal: z.uuid().nullable(),
-      resumeAnalysis: z.boolean(),
-    }),
-    selection: selectionSchema.nullable(),
-  })
-  .nullable();
-
-export async function restoreActiveWorkspace() {
-  const restored = checkpointSchema.parse(
-    await invoke("restore_active_workspace"),
-  );
-  if (restored?.selection?.status === "selected") {
-    trackScope(restored.selection.scope.scopeId, false);
-  }
-  if (!restored) return undefined;
-  return {
-    ...restored.checkpoint,
-    scope:
-      restored.selection?.status === "selected"
-        ? restored.selection.scope
-        : undefined,
-  };
-}
-
-export async function workflowSelection(
+export async function workflowExclusions(
   scopeId: ScopeId,
   generation: string,
-  selected?: FileId[],
+  change?: ExclusionChange,
 ) {
-  return z
-    .array(fileIdSchema)
-    .nullable()
-    .parse(
-      await invoke("workspace_selection", {
-        request: { scopeId, generation, selected },
-      }),
-    );
+  return workspaceExclusionState.parse(
+    await invoke("workspace_exclusions", {
+      request: { scopeId, generation, change },
+    }),
+  );
 }

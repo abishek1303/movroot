@@ -26,7 +26,7 @@ export type IngestionOutcome = {
     | "unavailable";
 };
 
-export function createSearchIngestion(
+export function createLibraryIngestion(
   device: DeviceAdapter,
   analysis: FileAnalysis,
 ) {
@@ -55,8 +55,10 @@ export function createSearchIngestion(
         return { workspace, ready: 0, issue: "unavailable" };
       }
     }
+    if (signal.aborted) return { workspace, ready: 0, issue: "cancelled" };
     const wholeSource = overviewOnly && listing.fileCount !== undefined;
-    const total = listing.fileCount ?? listing.files.length;
+    const total =
+      listing.eligibleFileCount ?? listing.fileCount ?? listing.files.length;
     if (!total)
       return {
         workspace,
@@ -73,7 +75,9 @@ export function createSearchIngestion(
     function record(id: FileId, state: FileProgress) {
       if (state.state === "finished" && "result" in state.attempt)
         saved.add(id);
-      if (state.state === "finished" || state.state === "excluded")
+      if (
+        ["finished", "excluded", "skipped", "cancelled"].includes(state.state)
+      )
         completed.add(id);
     }
 
@@ -92,7 +96,6 @@ export function createSearchIngestion(
         stage() {},
         prepared() {},
         running() {},
-        restored() {},
         progress(id, state) {
           record(id, state);
           onProgress({ total, completed: completed.size });
@@ -104,7 +107,7 @@ export function createSearchIngestion(
         finished(outcome) {
           cancelled = outcome.cancelled;
           failure = outcome.failure;
-          interrupted = !!outcome.message;
+          interrupted = outcome.interrupted || !!outcome.message;
         },
         idle() {},
       },

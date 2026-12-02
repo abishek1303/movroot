@@ -189,13 +189,21 @@ pub async fn infer_muse_ember(
     if dispatched {
         match &result {
             Ok(reply) => {
-                binding.finish_file_send(Some(reply.http_status), None, reply.cooldown);
+                binding.finish_file_send(
+                    Some(reply.http_status),
+                    None,
+                    reply.cooldown,
+                    reply.quota,
+                    std::time::Duration::ZERO,
+                );
             }
             Err(failure) => {
                 binding.finish_file_send(
                     failure.http_status,
                     Some(failure.code),
                     failure.retry_after_seconds,
+                    Default::default(),
+                    std::time::Duration::ZERO,
                 );
             }
         }

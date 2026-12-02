@@ -17,7 +17,7 @@ use std::sync::{
 use tauri::{Manager, WebviewWindow};
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Binding {
     session_id: Uuid,
@@ -26,7 +26,7 @@ pub struct Binding {
 }
 
 #[derive(Default)]
-pub struct Registry(Mutex<Option<Active>>);
+pub struct Registry(Mutex<Option<Active>>, Mutex<Option<(Binding, Uuid)>>);
 
 impl Registry {
     pub(crate) fn is_running(&self) -> bool {
@@ -37,6 +37,7 @@ impl Registry {
 struct Active {
     scope: Uuid,
     listing: Uuid,
+    request: Option<Uuid>,
     cancelled: Arc<AtomicBool>,
     gate: Arc<crate::organization::verdict::Gate>,
 }
@@ -93,6 +94,7 @@ fn snapshot(scope: &Scope) -> Result<(String, Vec<crate::device::CatalogResource
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Generate {
     binding: Binding,
+    request_id: Option<Uuid>,
     original_images: bool,
     parent: Option<Uuid>,
     base: Option<Uuid>,
@@ -109,6 +111,7 @@ pub async fn start_organization_run(
 ) -> Result<Uuid, &'static str> {
     let Generate {
         binding,
+        request_id,
         original_images,
         parent,
         base,
@@ -123,13 +126,20 @@ pub async fn start_organization_run(
     let cancel = Arc::new(AtomicBool::new(false));
     let scope = Arc::new(bound(&window, binding, cancel.clone())?);
     {
+        let _slot = super::file_analysis::ReviewSlot::acquire().map_err(|_| "busy")?;
         let mut active = registry.0.lock().unwrap();
+        let mut pending = registry.1.lock().unwrap();
+        if request_id.is_some_and(|id| *pending == Some((binding, id))) {
+            pending.take();
+            return Err("cancelled");
+        }
         if active.is_some() {
             return Err("busy");
         }
         *active = Some(Active {
             scope: binding.scope_id,
             listing: binding.listing_generation,
+            request: request_id,
             cancelled: cancel,
             gate: scope.gate.clone(),
         });
@@ -144,7 +154,7 @@ pub async fn start_organization_run(
         .device
         .organization_scan(scope.scope, scope.listing)
         .map_err(|_| "scopeInactive")?;
-    let (sources, excluded) = if let Some(parent) = parent {
+    let (sources, mut excluded) = if let Some(parent) = parent {
         if !selected.is_empty() {
             return Err("continuationChanged");
         }
@@ -191,6 +201,19 @@ pub async fn start_organization_run(
             .map_err(|_| "unknownFile")?;
         (sources, std::collections::HashSet::new())
     };
+    let exclusions = store
+        .exclusions(workspace.clone())
+        .await
+        .map_err(|_| "persistenceUnavailable")?;
+    excluded.extend(
+        sources
+            .iter()
+            .filter(|source| {
+                exclusions.blocks_analysis(source)
+                    || exclusions.proposal_files.contains(&source.object)
+            })
+            .map(|source| source.file_id()),
+    );
     let mut prepared = run::prepare(&store, &scope, sources, original_images, &excluded).await?;
     let base = match parent {
         Some(parent) => store
@@ -209,7 +232,14 @@ pub async fn start_organization_run(
         scope
             .device
             .organization_directories(scope.scope, scope.listing)
-            .map_err(|_| "scopeInactive")?,
+            .map_err(|_| "scopeInactive")?
+            .into_iter()
+            .filter(|(_, proofs)| {
+                !proofs
+                    .iter()
+                    .any(|proof| exclusions.folders.contains(proof))
+            })
+            .collect(),
     );
     let graph = Graph::choose(&prepared);
     let (strategy, budget, requests) = graph.consent(prepared.count());
@@ -299,15 +329,24 @@ pub async fn start_organization_run(
 }
 
 #[tauri::command]
-pub fn cancel_organization_run(window: WebviewWindow, binding: Binding) -> Result<(), DeviceError> {
+pub fn cancel_organization_run(
+    window: WebviewWindow,
+    binding: Binding,
+    request_id: Option<Uuid>,
+) -> Result<(), DeviceError> {
     if file_analysis_session(window.clone())? != binding.session_id {
         return Err(DeviceError::ScopeInactive);
     }
     let registry = window.state::<Registry>();
-    if let Some(active) = registry.0.lock().unwrap().as_ref().filter(|active| {
-        active.scope == binding.scope_id && active.listing == binding.listing_generation
+    let active = registry.0.lock().unwrap();
+    if let Some(active) = active.as_ref().filter(|active| {
+        active.scope == binding.scope_id
+            && active.listing == binding.listing_generation
+            && request_id.is_none_or(|id| active.request == Some(id))
     }) {
         active.cancelled.store(true, Ordering::Release);
+    } else if let Some(id) = request_id {
+        *registry.1.lock().unwrap() = Some((binding, id));
     }
     Ok(())
 }
@@ -515,6 +554,10 @@ pub(super) async fn organization_approval_data(
     }
     let rows = draft["rows"].as_array().ok_or("invalidPlan")?;
     let sources = lease.catalog_sources().map_err(|_| "scopeInactive")?;
+    let exclusions = store
+        .exclusions(workspace.clone())
+        .await
+        .map_err(|_| "persistenceUnavailable")?;
     let proofs = store
         .organization_proofs(plan)
         .await
@@ -535,6 +578,12 @@ pub(super) async fn organization_approval_data(
         }
         if let Some((file, version)) = entry {
             if let Some((wanted, hash)) = proofs.get(&file) {
+                if exclusions.blocks_analysis(&source)
+                    || exclusions.proposal_files.contains(&source.object)
+                {
+                    changed.insert(file, "excludedFromWorkflow");
+                    continue;
+                }
                 let mut path = source.relative_parents().to_vec();
                 if let Some(name) = source.exact_name() {
                     path.push(name);
@@ -604,7 +653,10 @@ pub(super) async fn organization_approval_data(
             let observed = source
                 .probe_destination(&path[..=position])
                 .map_err(|_| "destinationUnverified")?;
-            let expected = if node.kind == "existing" {
+            if matches!(&observed, Destination::Directory(proof) if exclusions.folders.contains(proof)) {
+            return Err("excludedFromWorkflow");
+        }
+        let expected = if node.kind == "existing" {
                 let proof = store
                     .organization_folder_identity(plan, node.id.into())
                     .await
@@ -706,7 +758,8 @@ fn hex(bytes: [u8; 32]) -> String {
 pub fn organization_run_updates(
     window: WebviewWindow,
     binding: Binding,
-) -> Result<Option<crate::organization::verdict::Candidate>, &'static str> {
+    cursor: usize,
+) -> Result<crate::organization::verdict::Updates, &'static str> {
     bound(&window, binding, Default::default())?;
     let registry = window.state::<Registry>();
     let active = registry.0.lock().unwrap();
@@ -717,7 +770,8 @@ pub fn organization_run_updates(
                 && active.listing == binding.listing_generation
                 && !active.cancelled.load(Ordering::Acquire)
         })
-        .and_then(|active| active.gate.candidate()))
+        .map(|active| active.gate.updates(cursor))
+        .unwrap_or_default())
 }
 
 #[tauri::command]

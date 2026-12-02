@@ -8,13 +8,11 @@ export type IngestionView =
       name: string;
       total?: number;
       completed: number;
-      cancelling?: boolean;
     };
 
 export function IngestionDialog({
   view,
   allowance,
-  hasQuestion,
   motion,
   onProceed,
   onCancel,
@@ -22,9 +20,8 @@ export function IngestionDialog({
 }: {
   view: IngestionView;
   allowance: number;
-  hasQuestion: boolean;
   motion: boolean;
-  onProceed: (ask: boolean) => void;
+  onProceed: () => void;
   onCancel: () => void;
   onBackground?: () => void;
 }) {
@@ -33,9 +30,10 @@ export function IngestionDialog({
   const running = view.phase === "progress";
   useLayoutEffect(() => {
     const element = dialog.current;
-    element?.showModal();
+    if (running) element?.show();
+    else element?.showModal();
     return () => element?.close();
-  }, []);
+  }, [running]);
 
   useGSAP(
     () => {
@@ -68,6 +66,7 @@ export function IngestionDialog({
     <dialog
       className="workflow-dialog search-ingestion-dialog"
       ref={dialog}
+      data-running={running || undefined}
       aria-labelledby="search-ingestion-title"
       onCancel={(event) => {
         event.preventDefault();
@@ -78,8 +77,7 @@ export function IngestionDialog({
         <form
           onSubmit={(event) => {
             event.preventDefault();
-            const form = new FormData(event.currentTarget);
-            onProceed(form.has("continueQuestion"));
+            onProceed();
           }}
         >
           <h2 id="search-ingestion-title">
@@ -101,13 +99,6 @@ export function IngestionDialog({
               </>
             )}
           </p>
-          {hasQuestion && (
-            <label className="ingestion-question-option">
-              <input type="checkbox" name="continueQuestion" defaultChecked />{" "}
-              Ask Ember my draft question using saved evidence after analysis,
-              within the same allowance
-            </label>
-          )}
           <div className="ingestion-consent-actions">
             <button type="button" onClick={onCancel}>
               Cancel
@@ -217,8 +208,8 @@ export function IngestionDialog({
               Background
             </button>
           )}
-          <button type="button" disabled={view.cancelling} onClick={onCancel}>
-            {view.cancelling ? "Cancelling…" : "Cancel"}
+          <button type="button" onClick={onCancel}>
+            Cancel
           </button>
         </div>
       )}

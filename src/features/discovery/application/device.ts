@@ -1,5 +1,6 @@
 import type {
   Discovery,
+  DiscoveryBatch,
   FileId,
   Result,
   ScopeId,
@@ -16,6 +17,7 @@ export interface DeviceAdapter {
     scopeId: ScopeId,
     signal: AbortSignal,
     overviewOnly?: boolean,
+    onProgress?: (batch: DiscoveryBatch) => void,
   ): Promise<Result<Discovery>>;
   readFile(
     scopeId: ScopeId,

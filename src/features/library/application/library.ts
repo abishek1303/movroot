@@ -7,11 +7,17 @@ const id = z.uuid();
 export const fileRow = z.strictObject({
   id,
   name: z.string(),
-  source: z.string(),
+  parents: z.array(z.string()),
+  extension: z.string().nullable(),
+  summary: z.string().nullable(),
+  sources: z.array(
+    z.strictObject({ id, label: z.string(), folder: z.boolean() }),
+  ),
   workspace: id,
   version: id.nullable(),
   result: id.nullable(),
-  updated: z.number().int().nonnegative(),
+  lastScan: z.number().int().nonnegative().nullable(),
+  sourceStatus: z.string().nullable(),
   status: z.string(),
 });
 export const sourceRow = z.strictObject({
@@ -35,14 +41,11 @@ export type FileRow = z.infer<typeof fileRow>;
 export type SourceRow = z.infer<typeof sourceRow>;
 export type FileDetails = z.infer<typeof fileDetails>;
 export type Page<T> = { rows: T[]; count: number };
-export const libraryPageSize = 50;
+export const libraryPageSizes = [10, 25, 50] as const;
+export const libraryPageSize = libraryPageSizes[2];
 
 export interface LibraryPort {
-  files(
-    query: string,
-    offset: number,
-    workspace?: string,
-  ): Promise<Page<FileRow>>;
+  files(query: string, offset: number, size: number): Promise<Page<FileRow>>;
   sources(query: string, offset: number): Promise<Page<SourceRow>>;
   details(file: FileRow): Promise<FileDetails>;
   fileAction(file: FileRow, action: FileAction): Promise<void>;
@@ -50,6 +53,7 @@ export interface LibraryPort {
     sourceId: string,
     outcome: "synced" | "partial" | "unavailable" | "needsAttention",
   ): Promise<void>;
+  reopenFile(fileId: string): Promise<DeviceScope>;
   reopen(sourceId: string): Promise<DeviceScope>;
   remove(sourceId: string): Promise<void>;
   refreshWatch(): Promise<void>;

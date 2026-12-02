@@ -1,6 +1,10 @@
-import { ProposalLoading } from "./ProposalLoading";
-import { Check, FolderInput, Pencil, RefreshCw } from "lucide-react";
-import { gsap, useGSAP } from "../../../components/motion/engine";
+import {
+  Check,
+  FolderInput,
+  LoaderCircle,
+  Pencil,
+  RefreshCw,
+} from "lucide-react";
 import { useRef } from "react";
 import { createPortal } from "react-dom";
 import { Pagination } from "../../../components/Pagination";
@@ -15,6 +19,7 @@ import type {
   OrganizationPort,
   OrganizationScope,
   Plan,
+  ProposalUpdate,
 } from "../../organization/application/organization";
 import {
   FolderExplorer,
@@ -24,6 +29,11 @@ import {
 import { FilesystemBrowser, rowPageSize } from "./FilesystemBrowser";
 
 import { proposalResponseMessages } from "../../organization/application/organization";
+
+type ProposalPreview = {
+  folders: Extract<ProposalUpdate, { kind: "folders" }>["folders"];
+  assignments: Map<FileId, string | null>;
+};
 
 type File = Discovery["files"][number];
 
@@ -79,9 +89,10 @@ export function ReviewPreview({
   onPreviewError,
   onPreviewLoad,
   visible,
+  resetSignal,
 }: {
   organization: OrganizationPort;
-  request?: { selected: FileId[] };
+  request?: { selected: FileId[]; excluded?: ReadonlySet<FileId> };
   onOrganizationBusy: (busy: boolean) => void;
   intent?: OrganizationIntent;
   scope: OrganizationScope;
@@ -108,6 +119,7 @@ export function ReviewPreview({
   onPreviewError: () => void;
   onPreviewLoad: () => void;
   visible: boolean;
+  resetSignal: AbortSignal;
 }) {
   const [hasContinued, setHasContinued] = useState(false);
   const continuation = hasContinued ? undefined : intent?.parent;
@@ -116,6 +128,10 @@ export function ReviewPreview({
   const busy =
     externalBusy || (intent?.plan !== undefined && plan?.current === false);
   const [generating, setGenerating] = useState(false);
+  const [revealGenerated, setRevealGenerated] = useState(false);
+  const [draftPreview, setDraftPreview] = useState<ProposalPreview>();
+  const generatingRun = useRef<AbortController | null>(null);
+  useEffect(() => () => generatingRun.current?.abort(), []);
   const [message, setMessage] = useState("");
   const [noNewChanges, setNoNewChanges] = useState(false);
   const [retryPossible, allowRetry] = useState(false);
@@ -130,26 +146,6 @@ export function ReviewPreview({
 
   const inspector = useRef<HTMLDialogElement>(null);
   const [editMessage, setEditMessage] = useState("");
-  const previewRoot = useRef<HTMLElement>(null);
-  const planId = plan?.id;
-  useGSAP(
-    () => {
-      if (!visible || !motionEnabled || !planId) return;
-      gsap.from(".folder-explorer", {
-        opacity: 0,
-        y: 5,
-        duration: 0.25,
-        ease: "power2.out",
-        clearProps: "transform,opacity",
-      });
-    },
-    {
-      scope: previewRoot,
-      dependencies: [visible, motionEnabled, planId],
-      revertOnUpdate: true,
-    },
-  );
-
   function isNoChange(saved: Plan) {
     return (
       !saved.partial &&
@@ -163,6 +159,21 @@ export function ReviewPreview({
     );
   }
 
+  function omittedRows(
+    saved: Plan | null,
+    omitted: ReadonlySet<FileId> | undefined,
+  ) {
+    return saved && !saved.applyRun && omitted
+      ? saved.rows.filter(
+          (row) =>
+            row.included &&
+            row.listingFile &&
+            omitted.has(row.listingFile as FileId),
+        )
+      : [];
+  }
+
+  const currentProposal = useEffectEvent(() => plan?.id);
   const consumed = useRef<typeof request>(undefined);
   const initial = useEffectEvent((saved: Plan | null) => {
     if (request && consumed.current !== request && !intent) {
@@ -176,8 +187,35 @@ export function ReviewPreview({
   useEffect(() => {
     if (!visible) return;
     let live = true;
-    void organization.read({ scopeId, listingGeneration }, intent?.plan).then(
-      (saved) => {
+    const binding = { scopeId, listingGeneration };
+    async function load() {
+      try {
+        let saved = await organization.read(binding, intent?.plan);
+        if (!live) return;
+        if (
+          !intent &&
+          saved &&
+          !saved.applyRun &&
+          saved.id !== currentProposal()
+        )
+          saved = null;
+        const omitted = intent ? [] : omittedRows(saved, request?.excluded);
+        if (saved && omitted.length) {
+          if (saved.approved) {
+            // Approved plans are immutable. A new proposal uses the revised cohort.
+            saved = null;
+          } else {
+            const id = saved.id;
+            await organization.repair(
+              binding,
+              id,
+              saved.revision,
+              omitted.map((row) => row.file),
+            );
+            if (!live) return;
+            saved = await organization.read(binding, id);
+          }
+        }
         if (!live) return;
         setPlan((current) =>
           current &&
@@ -188,22 +226,15 @@ export function ReviewPreview({
             : saved,
         );
         initial(saved);
-      },
-      () => {
+      } catch {
         if (live) setMessage("Could not open saved proposals.");
-      },
-    );
+      }
+    }
+    void load();
     return () => {
       live = false;
     };
-  }, [
-    visible,
-    organization,
-    scopeId,
-    listingGeneration,
-    intent?.plan,
-    request,
-  ]);
+  }, [visible, organization, scopeId, listingGeneration, intent, request]);
 
   function failure(error: unknown) {
     setMessage(
@@ -214,7 +245,32 @@ export function ReviewPreview({
 
   async function generate(retryPossible = false, fresh = false, base?: string) {
     const parent = fresh ? undefined : continuation;
-    if (!parent && !request?.selected.length) return;
+    if (
+      resetSignal.aborted ||
+      generatingRun.current ||
+      (!parent && !request?.selected.length)
+    )
+      return;
+    const operation = new AbortController();
+    generatingRun.current = operation;
+    const abort = () => operation.abort();
+    resetSignal.addEventListener("abort", abort, { once: true });
+    operation.signal.addEventListener(
+      "abort",
+      () => {
+        if (generatingRun.current !== operation) return;
+        generatingRun.current = null;
+        setDraftPreview(undefined);
+        setGenerating(false);
+        setProcessing(false);
+        setRevealGenerated(revealGenerated);
+        setMessage(messages.cancelled);
+        onOrganizationBusy(false);
+      },
+      { once: true },
+    );
+    setRevealGenerated(true);
+    setDraftPreview(undefined);
     onOrganizationBusy(true);
     setNoNewChanges(false);
     setMessage("");
@@ -228,19 +284,45 @@ export function ReviewPreview({
         base,
         parent ? undefined : request?.selected,
         retryPossible,
+        (updates) => {
+          if (operation.signal.aborted) return;
+          setDraftPreview((previous) => {
+            let folders = previous?.folders ?? [];
+            const assignments = new Map(previous?.assignments);
+            for (const update of updates) {
+              if (update.kind === "folders") folders = update.folders;
+              else
+                for (const { fileId, folder } of update.assignments)
+                  assignments.set(fileId, folder);
+            }
+            return { folders, assignments };
+          });
+        },
+        operation.signal,
       );
-      setPlan(await organization.read(scope, id));
+      if (operation.signal.aborted) return;
+      const saved = await organization.read(scope, id);
+      if (operation.signal.aborted) return;
+      if (!saved) throw new Error("publicationFailed");
+      setPlan(saved);
       if (base && id === base) setNoNewChanges(true);
       if (parent) setHasContinued(true);
       setForm(undefined);
     } catch (error) {
+      if (operation.signal.aborted) return;
+      setRevealGenerated(revealGenerated);
       allowRetry(String(error) === "retryDisclosureRequired");
       failure(error);
     } finally {
-      setGenerating(false);
-      setProcessing(false);
-      onOrganizationBusy(false);
-      onHistoryChange();
+      resetSignal.removeEventListener("abort", abort);
+      if (generatingRun.current === operation) {
+        generatingRun.current = null;
+        setDraftPreview(undefined);
+        setGenerating(false);
+        setProcessing(false);
+        onOrganizationBusy(false);
+        onHistoryChange();
+      }
     }
   }
 
@@ -337,10 +419,23 @@ export function ReviewPreview({
   const pending = plan?.rows.some(
     (row) => row.included && row.decision === "pending",
   );
+  const needsExclusionUpdate =
+    !intent && omittedRows(plan, request?.excluded).length > 0;
+  const preparing =
+    generating ||
+    (!!request?.selected.length &&
+      !intent &&
+      !message &&
+      (!plan || needsExclusionUpdate) &&
+      consumed.current !== request);
+  const displayPlan = preparing ? null : plan;
+  const displayedFolders = preparing
+    ? draftPreview?.folders
+    : displayPlan?.folders;
   const folderNames = new Map<string, string>();
   const root: ExplorerFolder = { id: "", name: folder, folders: [], files: [] };
-  const branches = new Map(
-    plan?.folders.map((node) => [
+  const branches = new Map<string, ExplorerFolder>(
+    displayedFolders?.map((node) => [
       node.id,
       {
         id: node.id,
@@ -350,7 +445,7 @@ export function ReviewPreview({
       } satisfies ExplorerFolder,
     ]) ?? [],
   );
-  for (const node of plan?.folders ?? []) {
+  for (const node of displayedFolders ?? []) {
     const branch = branches.get(node.id);
     if (branch)
       ((node.parent && branches.get(node.parent)) || root).folders.push(branch);
@@ -374,7 +469,15 @@ export function ReviewPreview({
   let renames = 0;
   let unchanged = 0;
   let invalidDestination = false;
-  for (const file of plan ? files : []) {
+  if (preparing && draftPreview?.assignments.size) {
+    const byId = new Map(files.map((file) => [file.fileId, file]));
+    for (const [fileId, destination] of draftPreview.assignments) {
+      const file = byId.get(fileId);
+      const target = destination === null ? root : branches.get(destination);
+      if (file && target) target.files.push({ file, name: file.displayName });
+    }
+  }
+  for (const file of displayPlan ? files : []) {
     const row = rows.get(file.fileId);
     const proposed =
       row?.included &&
@@ -425,9 +528,18 @@ export function ReviewPreview({
                   : undefined;
     branch.files.push({ file, name, status });
   }
+  const proposedFolders = new Set(
+    draftPreview?.folders
+      .filter(({ proposed }) => proposed)
+      .map(({ id }) => id),
+  );
   function prune(branch: ExplorerFolder) {
     branch.folders = branch.folders.filter(prune);
-    return Boolean(branch.files.length || branch.folders.length);
+    return Boolean(
+      branch.files.length ||
+      branch.folders.length ||
+      (preparing && proposedFolders.has(branch.id)),
+    );
   }
   const hasMatches = prune(root);
   const sortFiles = (branch: ExplorerFolder) => {
@@ -435,11 +547,26 @@ export function ReviewPreview({
     branch.folders.forEach(sortFiles);
   };
   sortFiles(root);
+  const autoExpand = new Set<string>();
+  if (revealGenerated) {
+    // Open representative branches while keeping the full structure accessible.
+    function reveal(folders: ExplorerFolder[]) {
+      for (const branch of [...folders].sort((a, b) =>
+        a.name.localeCompare(b.name),
+      )) {
+        if (autoExpand.size >= 4) return;
+        autoExpand.add(branch.id);
+        reveal(branch.folders);
+      }
+    }
+    reveal(root.folders);
+  }
   const editable =
     selected &&
     !selected.stale &&
     selected.sourceName &&
     !noNewChanges &&
+    !preparing &&
     !busy &&
     plan &&
     !plan.approved &&
@@ -448,7 +575,15 @@ export function ReviewPreview({
       (selected.kind === "place" && selected.decision === "rejected"));
 
   async function edit(decision: Decision) {
-    if (!plan || !selected?.sourceName || !form || processing || busy) return;
+    if (
+      !plan ||
+      generatingRun.current ||
+      !selected?.sourceName ||
+      !form ||
+      processing ||
+      busy
+    )
+      return;
     setEditMessage("");
     const original = selected.sourceName;
     const name = form.name === original ? original : form.name.trim();
@@ -556,10 +691,22 @@ export function ReviewPreview({
     !plan.applyRun &&
     plan.rows.some((row) => row.decision === "rejected");
 
+  const canReview = !intent?.undoRun && (!plan?.applyRun || noNewChanges);
+  const showDone =
+    !preparing && canReview && (noChangesNeeded || nothingSelected);
+  const showAccept =
+    preparing ||
+    (canReview &&
+      !showDone &&
+      plan &&
+      (hasChanges || issues.length > 0 || invalidDestination));
+
   async function complete() {
     if (
       !plan ||
       !onExecute ||
+      generatingRun.current ||
+      needsExclusionUpdate ||
       busy ||
       processing ||
       !hasChanges ||
@@ -627,12 +774,7 @@ export function ReviewPreview({
   }
 
   return (
-    <section
-      aria-label="Review changes"
-      className="review-preview"
-      ref={previewRoot}
-    >
-      {generating && <ProposalLoading motion={motionEnabled && visible} />}
+    <section aria-label="Review changes" className="review-preview">
       {message && (
         <div
           className={plan ? "workflow-notice" : "proposal-error"}
@@ -665,12 +807,12 @@ export function ReviewPreview({
             : "Continue"}
         </button>
       )}
-      {noChangesNeeded && <p role="status">No changes needed</p>}
-      {nothingSelected && !noChangesNeeded && (
+      {!preparing && noChangesNeeded && <p role="status">No changes needed</p>}
+      {!preparing && nothingSelected && !noChangesNeeded && (
         <p role="status">No changes selected</p>
       )}
-      {plan &&
-        !plan.applyRun &&
+      {displayPlan &&
+        !displayPlan.applyRun &&
         !hasChanges &&
         !noChangesNeeded &&
         !nothingSelected &&
@@ -679,13 +821,13 @@ export function ReviewPreview({
         !generating && (
           <p role="status">No changes could be proposed for these files.</p>
         )}
-      {invalidDestination && (
+      {!preparing && invalidDestination && (
         <p className="workflow-notice" data-severity="error" role="alert">
           A proposed destination is unavailable. Choose another destination or
           exclude the change.
         </p>
       )}
-      {plan && !plan.applyRun && (
+      {displayPlan && !displayPlan.applyRun && (
         <div className="proposal-summary" aria-label="Proposed changes">
           <div>
             <FolderInput aria-hidden="true" />
@@ -701,20 +843,21 @@ export function ReviewPreview({
           </div>
         </div>
       )}
-      {plan?.partial && (
+      {displayPlan?.partial && (
         <p className="workflow-notice" data-severity="warning" role="status">
           Some files could not be assigned and will stay in their original
           locations.
         </p>
       )}
-      {plan && (
-        <div className="review-layout">
+      {(preparing || displayPlan) && (
+        <div className="review-layout" aria-busy={preparing}>
           <FilesystemBrowser
             title="Proposed organization"
-            query={query}
+            query={preparing ? "" : query}
             onSearch={setQuery}
+            searchDisabled={preparing}
             controls={
-              request?.selected.length && !intent?.plan && !generating ? (
+              request?.selected.length && !intent?.plan && !preparing ? (
                 <button
                   type="button"
                   className="workflow-icon-button"
@@ -729,12 +872,20 @@ export function ReviewPreview({
             }
             embedded
           >
-            {hasMatches ? (
+            {preparing || hasMatches ? (
               <FolderExplorer
                 root={root}
-                searching={Boolean(terms)}
+                searching={!preparing && Boolean(terms)}
                 inspected={inspected}
-                onInspect={inspect}
+                onInspect={preparing ? undefined : inspect}
+                autoExpand={revealGenerated ? autoExpand : undefined}
+                animation={
+                  visible && motionEnabled
+                    ? preparing
+                      ? draftPreview
+                      : (displayPlan ?? undefined)
+                    : undefined
+                }
               />
             ) : (
               <p className="collection-empty">No matching files</p>
@@ -890,7 +1041,7 @@ export function ReviewPreview({
           Close
         </button>
       </dialog>
-      {!!issues.length && (
+      {!preparing && !!issues.length && (
         <details
           className="validation-issues workflow-notice"
           data-severity="error"
@@ -929,6 +1080,7 @@ export function ReviewPreview({
                       invalidName: "File name or destination path is invalid",
                       destinationUnverified:
                         "Destination could not be verified",
+                      excludedFromWorkflow: "Excluded from this workflow",
                       sourceMissing: "Missing or moved",
                       sourceChanged: "Changed since analysis",
                       destinationConflict:
@@ -967,41 +1119,47 @@ export function ReviewPreview({
             {generating && (
               <button
                 type="button"
-                onClick={() => void organization.cancel(scope).catch(failure)}
+                onClick={() => generatingRun.current?.abort()}
               >
                 Cancel
               </button>
             )}
-            {!generating &&
-              !intent?.undoRun &&
-              (!plan?.applyRun || noNewChanges) &&
-              (noChangesNeeded || nothingSelected ? (
-                <button
-                  className="primary"
-                  type="button"
-                  disabled={busy || processing}
-                  onClick={onDone}
-                >
-                  Done
-                </button>
-              ) : plan &&
-                (hasChanges || issues.length > 0 || invalidDestination) ? (
-                <button
-                  className="primary"
-                  type="button"
-                  disabled={
-                    !onExecute ||
-                    busy ||
-                    processing ||
-                    !hasChanges ||
-                    Boolean(issues.length) ||
-                    invalidDestination
-                  }
-                  onClick={() => void complete()}
-                >
-                  Accept changes
-                </button>
-              ) : null)}
+            {showAccept && (
+              <button
+                className="primary"
+                type="button"
+                disabled={
+                  preparing ||
+                  needsExclusionUpdate ||
+                  !onExecute ||
+                  busy ||
+                  processing ||
+                  !hasChanges ||
+                  Boolean(issues.length) ||
+                  invalidDestination
+                }
+                aria-busy={preparing || undefined}
+                onClick={() => void complete()}
+              >
+                {preparing && (
+                  <LoaderCircle
+                    className="workflow-spinner"
+                    aria-hidden="true"
+                  />
+                )}
+                Accept changes
+              </button>
+            )}
+            {showDone && (
+              <button
+                className="primary"
+                type="button"
+                disabled={busy || processing}
+                onClick={onDone}
+              >
+                Done
+              </button>
+            )}
           </div>,
           footerHost,
         )}

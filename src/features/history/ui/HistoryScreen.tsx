@@ -655,7 +655,6 @@ export function HistoryScreen({
     <HistoryRefresh.Provider value={refreshKey}>
       <section className="history" aria-label="History">
         <div className="history-overview" hidden={Boolean(selected)}>
-          <h2>History</h2>
           <Paged
             repository={repository}
             query={sessions}

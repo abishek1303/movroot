@@ -1,4 +1,4 @@
-import { CircleCheck } from "lucide-react";
+import { Box, CircleCheck } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Failure, InferenceOutcome } from "../application/contracts";
 import type {
@@ -245,9 +245,15 @@ export function InferencePanel({
   const canEdit = status && status.source !== "environment";
 
   return (
-    <section className="provider-panel" aria-label="Meta provider">
+    <section
+      className="provider-panel settings-section"
+      aria-labelledby="settings-model-title"
+    >
       <div className="provider-heading">
-        <h3>Meta Model API</h3>
+        <h3 id="settings-model-title">
+          <Box aria-hidden="true" />
+          Model &amp; API
+        </h3>
         {diagnostics && <span>{model}</span>}
       </div>
       {visible && editing && canEdit ? (
@@ -260,87 +266,90 @@ export function InferencePanel({
         >
           <div className="key-controls">
             <label htmlFor="replacement-meta-key">API key</label>
-            <input
-              id="replacement-meta-key"
-              type={showDraft ? "text" : "password"}
-              ref={keyField}
-              autoComplete="new-password"
-              spellCheck={false}
-              required
-              maxLength={1024}
-              disabled={Boolean(busy)}
-              autoFocus
-            />
-            <button
-              className="provider-icon"
-              type="button"
-              aria-label={showDraft ? "Hide key" : "Show key"}
-              title={showDraft ? "Hide key" : "Show key"}
-              onClick={() => setShowDraft(!showDraft)}
-            >
-              <Icon name={showDraft ? "hide" : "show"} />
-            </button>
-            <button
-              className="provider-icon"
-              type="submit"
-              aria-label="Save key"
-              title="Save key"
-              disabled={Boolean(busy)}
-            >
-              Save
-            </button>
-            <button
-              className="provider-icon"
-              type="button"
-              aria-label="Cancel editing"
-              title="Cancel editing"
-              disabled={Boolean(busy)}
-              onClick={closeEditor}
-            >
-              Cancel
-            </button>
+            <div className="settings-key-field">
+              <input
+                id="replacement-meta-key"
+                type={showDraft ? "text" : "password"}
+                ref={keyField}
+                autoComplete="new-password"
+                spellCheck={false}
+                required
+                maxLength={1024}
+                disabled={Boolean(busy)}
+                autoFocus
+              />
+              <button
+                className="provider-icon"
+                type="button"
+                aria-label={showDraft ? "Hide key" : "Show key"}
+                title={showDraft ? "Hide key" : "Show key"}
+                onClick={() => setShowDraft(!showDraft)}
+              >
+                <Icon name={showDraft ? "hide" : "show"} />
+              </button>
+              <button
+                className="provider-icon"
+                type="submit"
+                aria-label="Save key"
+                title="Save key"
+                disabled={Boolean(busy)}
+              >
+                Save
+              </button>
+              <button
+                className="provider-icon"
+                type="button"
+                aria-label="Cancel editing"
+                title="Cancel editing"
+                disabled={Boolean(busy)}
+                onClick={closeEditor}
+              >
+                Cancel
+              </button>
+            </div>
           </div>
         </form>
       ) : (
         <div className="key-controls">
           <label htmlFor="masked-meta-key">API key</label>
-          <input
-            id="masked-meta-key"
-            className="masked-key"
-            aria-label={configured ? "Stored API key is masked" : "API key"}
-            readOnly
-            type="password"
-            placeholder={configured ? "••••••••••••" : "Enter a key"}
-          />
-          {canEdit && (
-            <button
-              className="provider-icon key-edit-action"
-              aria-label={configured ? "Edit key" : "Add key"}
-              title={configured ? "Edit key" : "Add key"}
-              disabled={Boolean(busy)}
-              onClick={editKey}
-            >
-              <Icon name={configured ? "edit" : "add"} />
-              {configured ? "Edit" : "Add"}
-            </button>
-          )}
-          {status?.source === "secureStore" && (
-            <button
-              className="provider-icon"
-              aria-label="Remove key"
-              title="Remove key"
-              disabled={Boolean(busy)}
-              onClick={() => void update("remove")}
-            >
-              <Icon name="remove" />
-            </button>
-          )}
+          <div className="settings-key-field">
+            <input
+              id="masked-meta-key"
+              className="masked-key"
+              aria-label={configured ? "Stored API key is masked" : "API key"}
+              readOnly
+              type="password"
+              placeholder={configured ? "••••••••••••••••" : "Enter a key"}
+            />
+            {canEdit && (
+              <button
+                className="provider-icon"
+                aria-label={configured ? "Edit key" : "Add key"}
+                title={configured ? "Edit key" : "Add key"}
+                disabled={Boolean(busy)}
+                onClick={editKey}
+              >
+                <Icon name={configured ? "edit" : "add"} />
+              </button>
+            )}
+            {status?.source === "secureStore" && (
+              <button
+                className="provider-icon"
+                aria-label="Remove key"
+                title="Remove key"
+                disabled={Boolean(busy)}
+                onClick={() => void update("remove")}
+              >
+                <Icon name="remove" />
+              </button>
+            )}
+          </div>
         </div>
       )}
       <div className="key-health">
         <span
           className="key-health-label"
-          data-configured={configured && !diagnostics}
+          data-configured={configured && !diagnostics && validated !== false}
           role="status"
           data-health={
             busy === "inference"
@@ -349,10 +358,12 @@ export function InferencePanel({
                 ? "healthy"
                 : effectiveOutcome
                   ? "failed"
-                  : "unknown"
+                  : validated === false
+                    ? "failed"
+                    : "unknown"
           }
         >
-          {configured && !diagnostics ? (
+          {configured && !diagnostics && validated !== false ? (
             <CircleCheck className="key-configured-icon" aria-hidden="true" />
           ) : (
             <span className="key-health-dot" aria-hidden="true" />
@@ -373,12 +384,14 @@ export function InferencePanel({
         </span>
         {configured && !diagnostics && (
           <button
-            className="provider-icon"
+            className="provider-icon settings-validate"
             type="button"
+            aria-label="Validate key"
+            title="Validate key"
             disabled={Boolean(busy) || editing}
             onClick={() => void validateSaved()}
           >
-            <Icon name="refresh" /> Validate
+            <Icon name="refresh" />
           </button>
         )}
         {diagnostics && (

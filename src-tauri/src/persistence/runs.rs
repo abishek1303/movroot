@@ -48,6 +48,61 @@ pub(crate) enum Reservation {
     Unavailable,
 }
 
+fn append_files(
+    transaction: &rusqlite::Transaction<'_>,
+    id: &str,
+    workspace: &str,
+    files: Vec<RunFile>,
+) -> Result<Vec<(Uuid, String)>> {
+    let mut current = transaction.prepare_cached("SELECT v.source_sha256 FROM file_versions v JOIN files f ON f.id = v.file_id
+             WHERE v.id = ?1 AND v.superseded_at IS NULL AND f.workspace_id = ?2 AND f.removed_at IS NULL")?;
+    let mut record_digest = transaction.prepare_cached(
+        "UPDATE file_versions SET source_sha256 = ?2 WHERE id = ?1 AND source_sha256 IS NULL",
+    )?;
+    let mut write_item = transaction.prepare_cached("INSERT INTO analysis_run_items(id, run_id, file_version_id, ordinal, representation, state, display_name, reused_result_id, completion_source, failure_code)
+             SELECT ?1, ?2, ?3, ?4, ?5, CASE WHEN ?7='notPrepared' THEN 'queued' WHEN ?7 IS NOT NULL THEN 'skipped' WHEN ?6 IS NULL THEN 'queued' ELSE 'succeeded' END, f.display_name,
+                    ?6, CASE WHEN ?6 IS NULL THEN NULL ELSE 'cache' END, ?7 FROM file_versions v
+             JOIN files f ON f.id = v.file_id WHERE v.id = ?3
+             ON CONFLICT(run_id,ordinal) DO UPDATE SET id=excluded.id, file_version_id=excluded.file_version_id,
+               representation=excluded.representation, state=excluded.state, display_name=excluded.display_name,
+               reused_result_id=excluded.reused_result_id, completion_source=excluded.completion_source, failure_code=excluded.failure_code
+             WHERE analysis_run_items.failure_code='notPrepared'")?;
+    let mut items = Vec::with_capacity(files.len());
+    for (ordinal, file) in files.into_iter().enumerate() {
+        let item = Uuid::new_v4();
+        let expected: Option<Option<Vec<u8>>> = current
+            .query_row(params![file.version, workspace], |row| row.get(0))
+            .optional()?;
+        let Some(expected) = expected else {
+            continue;
+        };
+        let version = if file.excluded.is_some() {
+            file.version
+        } else if expected
+            .as_deref()
+            .is_some_and(|digest| digest != file.digest)
+        {
+            super::catalog::replace_digest(transaction, &file.version, file.digest)?
+        } else {
+            record_digest.execute(params![file.version, file.digest.as_slice()])?;
+            file.version
+        };
+        let saved = write_item.execute(params![
+            item.to_string(),
+            id,
+            version,
+            file.ordinal.unwrap_or(ordinal) as i64,
+            file.representation,
+            file.reused.map(|id| id.to_string()),
+            file.excluded
+        ])?;
+        if saved == 1 {
+            items.push((item, version));
+        }
+    }
+    Ok(items)
+}
+
 impl Store {
     #[cfg(test)]
     pub(crate) async fn begin_run(&self, run: Run) -> Result<Vec<Uuid>> {
@@ -65,7 +120,13 @@ impl Store {
                 "INSERT INTO analysis_profiles VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(provider_key, model_key, semantic_schema, pipeline_revision)
                  DO UPDATE SET model_key = excluded.model_key RETURNING id",
-                params![Uuid::new_v4().to_string(), run.provider, run.model, run.schema, run.pipeline],
+                params![
+                    Uuid::new_v4().to_string(),
+                    run.provider,
+                    run.model,
+                    run.schema,
+                    run.pipeline
+                ],
                 |row| row.get(0),
             )?;
             let id = run.id.to_string();
@@ -73,38 +134,36 @@ impl Store {
                 "INSERT INTO analysis_runs(id, workspace_id, profile_id, process_id, state,
                     budget_nanos, requested_image_mode, started_at, parent_run_id)
                  VALUES (?1, ?2, ?3, ?4, 'running', ?5, ?6, ?7, ?8)",
-                params![id, run.workspace, profile, run.process.to_string(), run.budget, run.image_mode, now(), run.parent.map(|id| id.to_string())],
+                params![
+                    id,
+                    run.workspace,
+                    profile,
+                    run.process.to_string(),
+                    run.budget,
+                    run.image_mode,
+                    now(),
+                    run.parent.map(|id| id.to_string())
+                ],
             )?;
-            let mut items = Vec::with_capacity(run.files.len());
-            for (ordinal, file) in run.files.into_iter().enumerate() {
-                let item = Uuid::new_v4();
-                let expected: Option<Option<Vec<u8>>> = transaction.query_row(
-                    "SELECT v.source_sha256 FROM file_versions v JOIN files f ON f.id = v.file_id
-                     WHERE v.id = ?1 AND v.superseded_at IS NULL AND f.workspace_id = ?2 AND f.removed_at IS NULL",
-                    params![file.version, run.workspace], |row| row.get(0),
-                ).optional()?;
-                let Some(expected) = expected else { return Err(Error::Unavailable); };
-                let version = if file.excluded.is_some() {
-                    file.version
-                } else if expected.as_deref().is_some_and(|digest| digest != file.digest) {
-                    super::catalog::replace_digest(transaction, &file.version, file.digest)?
-                } else {
-                    transaction.execute(
-                        "UPDATE file_versions SET source_sha256 = ?2 WHERE id = ?1 AND source_sha256 IS NULL",
-                        params![file.version, file.digest.as_slice()],
-                    )?;
-                    file.version
-                };
-                transaction.execute(
-                    "INSERT INTO analysis_run_items(id, run_id, file_version_id, ordinal, representation, state, display_name, reused_result_id, completion_source, failure_code)
-                     SELECT ?1, ?2, ?3, ?4, ?5, CASE WHEN ?7 IS NOT NULL THEN 'skipped' WHEN ?6 IS NULL THEN 'queued' ELSE 'succeeded' END, f.display_name,
-                            ?6, CASE WHEN ?6 IS NULL THEN NULL ELSE 'cache' END, ?7 FROM file_versions v
-                     JOIN files f ON f.id = v.file_id WHERE v.id = ?3",
-                    params![item.to_string(), id, version, file.ordinal.unwrap_or(ordinal) as i64, file.representation, file.reused.map(|id| id.to_string()), file.excluded],
-                )?;
-                items.push((item, version));
-            }
-            Ok(items)
+            append_files(transaction, &id, &run.workspace, run.files)
+        })
+        .await
+    }
+
+    pub(crate) async fn append_run_file(
+        &self,
+        run: Uuid,
+        workspace: String,
+        file: RunFile,
+    ) -> Result<Option<(Uuid, String)>> {
+        self.write(move |transaction| {
+            let id = run.to_string();
+            let live: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM analysis_runs WHERE id=?1 AND workspace_id=?2 AND state='running')",
+                params![id, workspace], |row| row.get(0),
+            )?;
+            if !live { return Err(Error::Unavailable); }
+            Ok(append_files(transaction, &id, &workspace, vec![file])?.pop())
         }).await
     }
 
@@ -152,7 +211,8 @@ impl Store {
                        JOIN analysis_runs prior_run ON prior.run_id = prior_run.id
                        JOIN inference_attempts a ON a.run_item_id = prior.id
                        WHERE prior.file_version_id = i.file_version_id
-                         AND prior.representation = i.representation AND prior_run.profile_id = r.profile_id
+                         AND prior.representation = i.representation
+                         AND (prior_run.profile_id = r.profile_id OR a.accounting_state = 'outstanding')
                          AND a.transport_state NOT IN ('reserved', 'notSent')
                    )) AND r.state = 'running'
                    AND v.superseded_at IS NULL AND f.removed_at IS NULL
@@ -240,7 +300,8 @@ impl Store {
                   AND (w.id=cw.id OR (hex(substr(w.root_key,1,1))='01' AND substr(w.root_key,1,17)=substr(cw.root_key,1,17))
                     OR (hex(substr(w.root_key,1,1))='02' AND substr(w.root_key,1,9)=substr(cw.root_key,1,9)))
                   AND p.provider_key = ?4 AND p.model_key = ?5 AND p.semantic_schema = ?6
-                  AND p.pipeline_revision = ?7 AND a.transport_state NOT IN ('reserved', 'notSent')
+                  AND (p.pipeline_revision = ?7 OR a.accounting_state = 'outstanding')
+                  AND a.transport_state NOT IN ('reserved', 'notSent')
                 )", params![version, digest.as_slice(), representation, file::PROVIDER, file::CONFIG.model,
                     file::CONFIG.name, file::CONFIG.pipeline_revision], |row| row.get(0))?)
         }).await

@@ -1,4 +1,3 @@
-import { emptyTotals } from "./persistence";
 import { expect, test, vi } from "vitest";
 import {
   fileIdSchema,
@@ -8,76 +7,7 @@ import { semanticAnalysis } from "./contracts";
 import { createAnalysisController } from "./controller";
 import { createFileAnalysis, type AnalysisRunPort } from "./run";
 
-test("a verified cached selection completes without credentials, preparation, consent, or transport", async () => {
-  const fileId = fileIdSchema.parse("fixture-file");
-  const result = semanticAnalysis.parse({
-    presentation: "document",
-    semanticType: "fixture",
-    summary: "Fixture summary",
-    observations: [],
-    topic: null,
-    likelyPurpose: null,
-    tags: [],
-    entities: [],
-    suggestedStem: null,
-    sensitivity: [],
-    uncertainty: [],
-  });
-  const port: AnalysisRunPort = {
-    start: vi.fn(),
-    updates: vi.fn(),
-    validate: vi.fn(),
-    cancel: vi.fn(),
-    continuation: vi.fn(),
-    detail: vi.fn(),
-  };
-  const controller = createAnalysisController(
-    createFileAnalysis(port, {
-      loadUsage: async () => emptyTotals,
-      cached: vi.fn(async () => [
-        {
-          fileId,
-          format: "text" as const,
-          result,
-          coverage: {
-            kind: "text" as const,
-            sourceBytes: 2,
-            coveredBytes: 2,
-            transmittedBytes: 2,
-            bomRemoved: false,
-            lineEndingsNormalized: false,
-          },
-        },
-      ]),
-    }),
-  );
-  const observer = {
-    started: vi.fn(),
-    stage: vi.fn(),
-    prepared: vi.fn(),
-    running: vi.fn(),
-    restored: vi.fn(),
-    progress: vi.fn(),
-    finished: vi.fn(),
-    idle: vi.fn(),
-  };
-  await controller.restore(
-    scopeIdSchema.parse("fixture-scope"),
-    [{ fileId, displayName: "fixture.txt", extension: "txt" }],
-    "prepared",
-    new AbortController().signal,
-    observer.restored,
-  );
-  expect(observer.restored).toHaveBeenCalledWith(
-    [expect.objectContaining({ fileId, status: "ready" })],
-    new Map([[fileId, result]]),
-  );
-
-  expect(port.start).not.toHaveBeenCalled();
-  expect(port.updates).not.toHaveBeenCalled();
-});
-
-test("Analyze submits a staged verdict before observing durable success", async () => {
+test("Analyze waits for a busy scheduler and submits a staged verdict before observing durable success", async () => {
   vi.useFakeTimers();
   try {
     const scopeId = scopeIdSchema.parse("scope");
@@ -107,13 +37,15 @@ test("Analyze submits a staged verdict before observing durable success", async 
       stage: vi.fn(),
       prepared: vi.fn(),
       running: vi.fn(),
-      restored: vi.fn(),
       progress: vi.fn(),
       finished: vi.fn(),
       idle: vi.fn(),
     };
     const scheduler: AnalysisRunPort = {
-      start: vi.fn(async () => binding),
+      start: vi
+        .fn<AnalysisRunPort["start"]>()
+        .mockRejectedValueOnce("busy")
+        .mockResolvedValueOnce(binding),
       updates: vi
         .fn<AnalysisRunPort["updates"]>()
         .mockResolvedValueOnce({
@@ -169,7 +101,9 @@ test("Analyze submits a staged verdict before observing durable success", async 
     );
     await vi.runAllTimersAsync();
     await running;
-    expect(scheduler.start).toHaveBeenCalledExactlyOnceWith(
+    expect(observer.started).toHaveBeenCalledTimes(1);
+    expect(scheduler.start).toHaveBeenCalledTimes(2);
+    expect(scheduler.start).toHaveBeenLastCalledWith(
       scopeId,
       binding.listingGeneration,
       [fileId],
@@ -177,6 +111,8 @@ test("Analyze submits a staged verdict before observing durable success", async 
       250_000_000,
       undefined,
       undefined,
+      undefined,
+      expect.any(AbortSignal),
     );
     expect(scheduler.validate).toHaveBeenCalledExactlyOnceWith(binding, [
       { receipt, accepted: true },

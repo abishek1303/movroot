@@ -34,6 +34,18 @@ export type Result<T> =
   { ok: true; value: T } | { ok: false; error: DeviceError };
 
 export const fileIdSchema = z.string().min(1).max(128).brand<"FileId">();
+export const workspaceExclusionState = z.strictObject({
+  files: z.array(fileIdSchema),
+  folders: z.array(z.uuid()),
+  proposalFiles: z.array(fileIdSchema),
+  excludedFiles: z.array(fileIdSchema),
+});
+export type WorkspaceExclusions = z.infer<typeof workspaceExclusionState>;
+export type ExclusionChange = {
+  kind: "file" | "folder" | "proposalFile";
+  id: string;
+  excluded: boolean;
+};
 const directories = z.array(
   z.strictObject({
     id: z.uuid(),
@@ -59,6 +71,7 @@ export const discoverySchema = z.strictObject({
   workspaceId: z.uuid().optional(),
   persistence: z.literal("unavailable").optional(),
   fileCount: z.number().int().nonnegative().optional(),
+  eligibleFileCount: z.number().int().nonnegative().optional(),
   examined: z.number().int().min(0),
   unavailable: z.number().int().min(0),
 });
@@ -68,8 +81,18 @@ export const listingPageSchema = z.strictObject({
   directories: directories.max(256).optional(),
   nextOffset: z.number().int().min(256).optional(),
 });
+export const discoveryBatchSchema = z
+  .strictObject({
+    files: listingPageSchema.shape.files,
+    directories: directories.max(256),
+  })
+  .refine(({ files, directories }) => files.length + directories.length <= 256);
+
+export type DiscoveryBatch = z.infer<typeof discoveryBatchSchema>;
+
 export const discoveryStartSchema = discoverySchema.extend({
   ...listingPageSchema.shape,
+  streamedDirectoryCount: z.number().int().positive().optional(),
   generation: z.uuid().optional(),
 });
 

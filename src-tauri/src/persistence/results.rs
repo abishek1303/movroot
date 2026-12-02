@@ -432,11 +432,23 @@ impl Store {
         schema: &'static str,
         pipeline: i64,
         representation: &'static str,
+        objects: Vec<Vec<u8>>,
     ) -> Result<std::collections::HashSet<Vec<u8>>> {
+        let objects = serde_json::to_string(
+            &objects
+                .into_iter()
+                .map(|key| {
+                    key.iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|_| super::Error::Unavailable)?;
         self.read(move |connection| {
-            let mut statement = connection.prepare(
-                "SELECT f.object_key FROM files f JOIN file_versions v ON v.file_id = f.id
+            let query = "SELECT f.object_key FROM files f JOIN file_versions v ON v.file_id = f.id
                  WHERE f.workspace_id = ?1 AND f.removed_at IS NULL AND v.superseded_at IS NULL
+                   AND f.object_key IN (SELECT unhex(value) FROM json_each(?7))
                    AND EXISTS (
                       SELECT 1 FROM (
                           SELECT file_version_id,profile_id,representation FROM analysis_results WHERE state='staged'
@@ -445,9 +457,9 @@ impl Store {
                       WHERE a.file_version_id = v.id AND a.representation IN ('standard', ?5)
                         AND p.provider_key = ?6 AND p.model_key = ?2 AND p.semantic_schema = ?3
                         AND p.pipeline_revision = ?4
-                   )",
-            )?;
-            let rows = statement.query_map(params![workspace, model, schema, pipeline, representation, provider], |row| row.get(0))?;
+                   )";
+            let mut statement = connection.prepare(query)?;
+            let rows = statement.query_map(params![workspace, model, schema, pipeline, representation, provider, objects], |row| row.get(0))?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         }).await
     }

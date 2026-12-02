@@ -1,6 +1,7 @@
-import { useId, useRef } from "react";
+import { useRef } from "react";
 import { gsap, useGSAP } from "../../../components/motion/engine";
 import type { CSSProperties, ReactNode, RefObject } from "react";
+import { SearchField } from "../../../components/SearchField";
 import type { Discovery } from "../../discovery/application/contracts";
 
 export type BrowserFile = Discovery["files"][number];
@@ -13,6 +14,7 @@ const glyphs: Record<string, string> = {
   data: "M3 4h18v16H3zM3 10h18M3 15h18M10 4v16",
   video: "M3 4h18v16H3zM10 8l6 4-6 4z",
   audio: "M4 12v-2a8 8 0 0 1 16 0v2m-16 0h4v7H4zm12 0h4v7h-4z",
+  code: "m8 6-6 6 6 6m8-12 6 6-6 6m-3-15-2 18",
   archive: "M3 4h18v5H3zM5 9v11h14V9m-9 4h4",
 };
 export function FileTypeIcon({ tone = "other" }: { tone?: string }) {
@@ -45,6 +47,7 @@ export function FilesystemBrowser({
   footer,
   embedded,
   searchLimit,
+  searchDisabled,
 }: {
   title: string;
   query: string;
@@ -55,15 +58,16 @@ export function FilesystemBrowser({
   footer?: ReactNode;
   embedded?: boolean;
   searchLimit?: number;
+  searchDisabled?: boolean;
 }) {
   return (
     <section className="filesystem-browser" aria-label={title}>
       <div className="browser-toolbar">
         <strong>{title}</strong>
-        <input
-          type="search"
+        <SearchField
+          disabled={searchDisabled}
           maxLength={searchLimit}
-          aria-label={`Search ${title.toLowerCase()}`}
+          label={`Search ${title.toLowerCase()}`}
           placeholder={
             title === "History"
               ? "Search history…"
@@ -72,7 +76,7 @@ export function FilesystemBrowser({
                 : "Search files…"
           }
           value={query}
-          onChange={(event) => onSearch(event.target.value)}
+          onValueChange={onSearch}
         />
         {controls}
       </div>
@@ -108,20 +112,9 @@ export function DistributionBreakdown({
   motion: boolean;
 }) {
   const root = useRef<HTMLElement>(null);
-  const dialog = useRef<HTMLDialogElement>(null);
-  const trigger = useRef<HTMLButtonElement>(null);
-  const title = useId();
   const previous = useRef(new Map<string, number>());
-  const total = groups.reduce((sum, item) => sum + item.count, 0);
-  const ordered = [...groups].sort(
-    (a, b) => b.count - a.count || a.name.localeCompare(b.name),
-  );
-  const remainder = ordered.slice(3);
-  const top = ordered.slice(0, 3);
-  const otherCount = remainder.reduce((sum, item) => sum + item.count, 0);
-  const segments = otherCount
-    ? [...top, { name: "Others", count: otherCount, tone: "other" }]
-    : top;
+  const segments = groups.filter(({ count }) => count > 0);
+  const total = segments.reduce((sum, item) => sum + item.count, 0);
   const version = JSON.stringify(
     segments.map(({ name, count }) => [name, count]),
   );
@@ -194,7 +187,7 @@ export function DistributionBreakdown({
         ))}
       </div>
       <div className="distribution-groups">
-        {top.map(({ name, count, tone }) => (
+        {segments.map(({ name, count, tone }) => (
           <button
             key={name}
             type="button"
@@ -205,48 +198,7 @@ export function DistributionBreakdown({
             {category(name, count, tone)}
           </button>
         ))}
-        {!!otherCount && (
-          <button
-            type="button"
-            ref={trigger}
-            data-tone="other"
-            aria-haspopup="dialog"
-            data-active={remainder.some(({ name }) => name === active)}
-            onClick={() => dialog.current?.showModal()}
-          >
-            {category("Others", otherCount, "other")}
-          </button>
-        )}
       </div>
-      {!!otherCount && (
-        <dialog
-          className="workflow-dialog"
-          ref={dialog}
-          aria-labelledby={title}
-          onClose={() => trigger.current?.focus()}
-        >
-          <h2 id={title}>Other file types</h2>
-          <div className="analysis-other-list">
-            {remainder.map(({ name, count, tone }) => (
-              <button
-                key={name}
-                type="button"
-                data-tone={tone}
-                aria-pressed={active === name}
-                onClick={() => {
-                  onFilter(name === active ? undefined : name);
-                  dialog.current?.close();
-                }}
-              >
-                {category(name, count, tone)}
-              </button>
-            ))}
-          </div>
-          <button type="button" onClick={() => dialog.current?.close()}>
-            Close
-          </button>
-        </dialog>
-      )}
     </section>
   );
 }

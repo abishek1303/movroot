@@ -9,7 +9,7 @@ import {
   createFileAnalysis,
   type AnalysisRunPort,
 } from "../../file-analysis/application/run";
-import { createSearchIngestion } from "./ingestion";
+import { createLibraryIngestion } from "./ingestion";
 
 test.each([
   ["budgetExceeded", "allowance"],
@@ -100,7 +100,10 @@ test.each([
       })),
     };
     const progress = vi.fn();
-    const ingest = createSearchIngestion(device, createFileAnalysis(scheduler));
+    const ingest = createLibraryIngestion(
+      device,
+      createFileAnalysis(scheduler),
+    );
     await expect(
       ingest(
         scope,
@@ -113,7 +116,7 @@ test.each([
     ).resolves.toEqual({ workspace, ready: 1, issue });
     expect(progress.mock.calls).toEqual([
       [{ total: 2, completed: 0 }],
-      [{ total: 2, completed: 1 }],
+      [{ total: 2, completed: 2 }],
     ]);
     expect(scheduler.start).toHaveBeenCalledWith(
       scope.scopeId,
@@ -123,6 +126,8 @@ test.each([
       10_000_000,
       undefined,
       undefined,
+      undefined,
+      expect.any(AbortSignal),
     );
   },
 );

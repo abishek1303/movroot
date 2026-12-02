@@ -58,11 +58,14 @@ pub async fn select_device_scope(
     let result = tauri::async_runtime::spawn_blocking(move || {
         let _modal = modal;
         let app = worker_app;
-        let picker = app
+        let mut picker = app
             .dialog()
             .file()
             .set_parent(&window)
             .set_can_create_directories(false);
+        if !request.library && !request.files && request.workspace_id.is_none() {
+            picker = picker.set_title("Choose a folder to analyze and sync with Library");
+        }
         let device = worker_device;
         let selected = if request.files {
             picker
@@ -107,17 +110,6 @@ pub async fn clear_device_scope(
         return Err(DeviceError::PermissionDenied);
     }
     let device = super::library::scoped(&window, &request.scope_id);
-    if window.state::<DeviceState>().owns_scope(&request.scope_id)
-        && let Ok(workspace) = device.catalog_workspace(&request.scope_id)
-        && let Ok(store) = window
-            .state::<Result<crate::persistence::Store, crate::persistence::Error>>()
-            .inner()
-    {
-        store
-            .forget_workspace(workspace)
-            .await
-            .map_err(|_| DeviceError::Unavailable)?;
-    }
     device.clear(&request.scope_id)?;
     if let Ok(scope) = uuid::Uuid::parse_str(&request.scope_id) {
         window
@@ -138,10 +130,13 @@ pub struct OperationRequest {
 pub async fn discover_device_files(
     window: WebviewWindow,
     request: OperationRequest,
+    on_progress: Option<tauri::ipc::JavaScriptChannelId>,
 ) -> Result<crate::device::Discovery, DeviceError> {
     if window.label() != "main" {
         return Err(DeviceError::PermissionDenied);
     }
+    let on_progress = on_progress
+        .map(|id| id.channel_on::<_, crate::device::DiscoveryBatch>(window.as_ref().clone()));
     let library = window
         .state::<super::library::LibraryDevice>()
         .0
@@ -165,21 +160,38 @@ pub async fn discover_device_files(
         let store = window.state::<Result<crate::persistence::Store, crate::persistence::Error>>();
         let _read = read;
         if library {
-            device.reconcile_discovery(work, Some(&store), false)
-        } else {
-            let result = device.discover_and_reconcile(work, Some(&store))?;
-            if let Ok(id) = uuid::Uuid::parse_str(&request.scope_id)
-                && let Ok(source) = device.library_registration(id)
-                && source
-                    .items
-                    .first()
-                    .is_some_and(|(object, _, _)| object.is_empty())
-                && let Ok(store) = store.inner()
-            {
-                tauri::async_runtime::block_on(store.remember_workspace(source))
-                    .map_err(|_| DeviceError::Unavailable)?;
+            let mut result = device.reconcile_discovery(work, Some(&store), false, None)?;
+            if let (Some(workspace), Some(generation), Ok(id), Ok(store)) = (
+                result.workspace_id.as_ref(),
+                result.generation,
+                uuid::Uuid::parse_str(&request.scope_id),
+                store.inner(),
+            ) {
+                let exclusions =
+                    tauri::async_runtime::block_on(store.exclusions(workspace.clone()))
+                        .map_err(|_| DeviceError::Unavailable)?;
+                if exclusions.has_analysis_exclusions() {
+                    let ids = device.listing_files(id, generation)?;
+                    let (_, sources) = device.scoped_selection(id, generation, &ids)?;
+                    result.eligible_file_count = Some(
+                        sources
+                            .iter()
+                            .filter(|source| !exclusions.blocks_analysis(source))
+                            .count(),
+                    );
+                }
             }
             Ok(result)
+        } else {
+            let mut publish = |batch| {
+                if let Some(channel) = &on_progress {
+                    let _ = channel.send(batch);
+                }
+            };
+            let progress = on_progress
+                .as_ref()
+                .map(|_| &mut publish as &mut dyn FnMut(_));
+            device.reconcile_discovery(work, Some(&store), true, progress)
         }
     })
     .await

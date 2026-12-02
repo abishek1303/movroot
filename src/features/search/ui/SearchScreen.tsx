@@ -1,13 +1,10 @@
-import { IngestionDialog, type IngestionView } from "./IngestionDialog";
-import type { DeviceScope } from "../../discovery/application/contracts";
-import type { IngestionOutcome } from "../application/ingestion";
 import {
   ArrowUp,
-  ChevronDown,
   ExternalLink,
   Folder,
   FolderOpen,
   Info,
+  Plus,
   SquarePen,
   Sparkles,
   Square,
@@ -24,7 +21,6 @@ import {
   type SearchAnswer,
   type SearchHit,
   type SearchPort,
-  type Workspace,
 } from "../application/search";
 
 const examples = [
@@ -42,64 +38,34 @@ function tone(file: SearchHit) {
   return fileVisualKind(file.extension ?? "");
 }
 
-type FolderSelection = "selected" | "cancelled" | "unavailable";
-
 export function SearchScreen({
   active,
   motionEnabled,
   search,
   catalogRevision,
-  workspace,
-  onScope,
-  onChooseFolder,
   allowance,
-  ingest,
-  onRestoreFolder,
+  onAddContext,
   onConfigure,
 }: {
   active: boolean;
   motionEnabled: boolean;
   search: SearchPort;
   catalogRevision: number;
-  workspace: string | null;
-  onScope: (workspace: string | null) => void;
-  onChooseFolder: (
-    files: boolean,
-    run: (scope: DeviceScope) => Promise<void>,
-  ) => Promise<FolderSelection>;
   allowance: number;
-  ingest: (
-    scope: DeviceScope,
-    files: boolean,
-    signal: AbortSignal,
-    progress: (value: { total: number; completed: number }) => void,
-  ) => Promise<IngestionOutcome>;
-  onRestoreFolder: (workspace: string) => Promise<FolderSelection>;
+  onAddContext: () => void;
   onConfigure: () => void;
 }) {
   const [question, setQuestion] = useState("");
   const [submitted, setSubmitted] = useState("");
   const [welcomeExited, setWelcomeExited] = useState(false);
-  const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
-  const [scopeNotice, setScopeNotice] = useState("");
   const [reply, setReply] = useState<{
     answer: SearchAnswer;
     revision: number;
-    workspace: string | null;
   }>();
   const [failure, setFailure] = useState<Parameters<typeof searchFailure>[0]>();
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [workingFile, setWorkingFile] = useState<string>();
-  const [choosing, setChoosing] = useState(false);
-  const [ingestionBackground, setIngestionBackground] = useState(false);
-  const [ingestion, setIngestion] = useState<IngestionView>();
-  const [recovery, setRecovery] = useState<{
-    files: boolean;
-    credentials: boolean;
-    fewer: boolean;
-  }>();
-  const ingestionAbort = useRef<AbortController>(null);
   const [inspected, setInspected] = useState<SearchHit>();
   const [previews, setPreviews] = useState<Record<string, string>>({});
   const pending = useRef<AbortController>(null);
@@ -115,23 +81,9 @@ export function SearchScreen({
   const answer = visibleReply?.answer;
   const hasSubmitted = !!submitted;
 
-  useEffect(() => {
-    if (!active) return;
-    let valid = true;
-    void search.workspaces().then((result) => {
-      if (!valid) return;
-      setScopeNotice(result.ok ? "" : "Couldn’t load analyzed folders.");
-      if (result.ok) setWorkspaces(result.value);
-    });
-    return () => {
-      valid = false;
-    };
-  }, [active, catalogRevision, search]);
-
   useEffect(
     () => () => {
       pending.current?.abort();
-      ingestionAbort.current?.abort();
     },
     [],
   );
@@ -236,17 +188,16 @@ export function SearchScreen({
     setPreviews({});
     setFailure(undefined);
     setNotice("");
-    setRecovery(undefined);
     if (content.current) content.current.scrollTop = 0;
     input.current?.focus();
   }
 
   async function submit() {
-    if (pending.current || !question.trim() || choosing || workingFile) return;
-    await ask(question.trim(), workspace);
+    if (pending.current || !question.trim() || workingFile) return;
+    await ask(question.trim());
   }
 
-  async function ask(text: string, target: string | null, limit?: number) {
+  async function ask(text: string) {
     if (pending.current) return;
     if (content.current) content.current.scrollTop = 0;
     setSubmitted(text);
@@ -258,14 +209,13 @@ export function SearchScreen({
     setPreviews({});
     setFailure(undefined);
     setNotice("");
-    const result = await search.ask(text, target, controller.signal, limit);
+    const result = await search.ask(text, null, controller.signal, allowance);
     pending.current = null;
     setBusy(false);
     if (result.ok)
       setReply({
         answer: result.value,
         revision: catalogRevision,
-        workspace: target,
       });
     else {
       setQuestion(text);
@@ -273,119 +223,16 @@ export function SearchScreen({
     }
   }
 
-  function chooseScope(value: string) {
-    setFailure(undefined);
-    setNotice("");
-    setRecovery(undefined);
-    if (value === "add-folder" || value === "add-files") {
-      setIngestion({ phase: "consent", files: value === "add-files" });
-      return;
-    }
-    if ((value || null) !== workspace) {
-      setSubmitted("");
-      setWelcomeExited(false);
-      setReply(undefined);
-      setPreviews({});
-    }
-    onScope(value || null);
-  }
-
-  async function beginIngestion(files: boolean, continueQuestion: boolean) {
-    setIngestionBackground(false);
-    const draft = continueQuestion ? question.trim() : "";
-    setIngestion(undefined);
-    setRecovery(undefined);
-    setNotice("");
-    setChoosing(true);
-    const controller = new AbortController();
-    ingestionAbort.current = controller;
-    const result: { outcome?: IngestionOutcome } = {};
-    try {
-      const selected = await onChooseFolder(files, async (scope) => {
-        setIngestion({ phase: "progress", name: scope.label, completed: 0 });
-        result.outcome = await ingest(
-          scope,
-          files,
-          controller.signal,
-          (progress) =>
-            setIngestion((view) =>
-              view?.phase === "progress" ? { ...view, ...progress } : view,
-            ),
-        );
-      });
-      if (selected === "unavailable")
-        result.outcome = { ready: 0, issue: "unavailable" };
-    } catch {
-      result.outcome = { ready: 0, issue: "unavailable" };
-    } finally {
-      ingestionAbort.current = null;
-      setChoosing(false);
-      setIngestion(undefined);
-    }
-    const outcome = result.outcome;
-    if (!outcome) return;
-    if (outcome.ready && outcome.workspace) onScope(outcome.workspace);
-    switch (outcome.issue) {
-      case "cancelled":
-        setNotice("Analysis cancelled.");
-        break;
-      case "allowance":
-        setNotice("The processing allowance was reached.");
-        break;
-      case "credentials":
-        setNotice(
-          "Configure your Ember API key to analyze the remaining files.",
-        );
-        break;
-      case "partial":
-        setNotice("Some files were unavailable or could not be analyzed.");
-        break;
-      case "empty":
-        setNotice("No supported files were made searchable.");
-        break;
-      case "unavailable":
-        setNotice("Could not add the selected files.");
-        break;
-    }
-    if (outcome.issue) {
-      setRecovery({
-        files,
-        credentials: outcome.issue === "credentials",
-        fewer: outcome.issue === "allowance",
-      });
-    } else if (draft && outcome.workspace && outcome.ready) {
-      await ask(draft, outcome.workspace, allowance);
-    }
-  }
-
-  function cancelIngestion() {
-    if (ingestion?.phase === "progress") {
-      ingestionAbort.current?.abort();
-      setIngestion({ ...ingestion, cancelling: true });
-    } else setIngestion(undefined);
-  }
-
   async function runFileAction(file: SearchHit, action: FileAction) {
     if (workingFile) return;
     setWorkingFile(file.id);
     setNotice("");
-    let result = await search.file(file, action);
-    if (!result.ok && result.error === "scopeInactive") {
-      const restored = await onRestoreFolder(file.workspace);
-      if (restored === "selected") result = await search.file(file, action);
-      else if (restored === "unavailable")
-        setNotice("Choose the original folder for this file and try again.");
-      else setNotice("Folder selection cancelled.");
-      if (restored !== "selected") {
-        setWorkingFile(undefined);
-        return;
-      }
-    }
+    const result = await search.file(file, action);
     if (!result.ok) {
       setNotice(
         result.error === "unknownFile" || result.error === "resourceChanged"
           ? "The file moved, changed, or is no longer available. Refresh the original folder and search again."
-          : "Couldn’t access this file.",
+          : "Couldn’t access this file. Check its location in Library.",
       );
     }
     setWorkingFile(undefined);
@@ -405,7 +252,7 @@ export function SearchScreen({
             type="button"
             title="New search"
             aria-label="New search"
-            disabled={busy || choosing || !!workingFile}
+            disabled={busy || !!workingFile}
             onClick={newSearch}
           >
             <SquarePen aria-hidden="true" />
@@ -445,48 +292,15 @@ export function SearchScreen({
             </div>
           </div>
         )}
-        <div
-          className="search-turn"
-          hidden={!submitted && !scopeNotice && !notice && !choosing}
-        >
+        <div className="search-turn" hidden={!submitted && !notice}>
           {submitted && (
             <p className="search-question" aria-label="Submitted question">
               {submitted}
             </p>
           )}
-          {scopeNotice && (
-            <p className="search-notice" role="status">
-              {scopeNotice}
-            </p>
-          )}
           {notice && (
             <p className="search-notice" role="status">
               {notice}
-            </p>
-          )}
-          {recovery && (
-            <div className="search-recovery">
-              {recovery.credentials && (
-                <button type="button" onClick={onConfigure}>
-                  Open Settings
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() =>
-                  setIngestion({
-                    phase: "consent",
-                    files: recovery.fewer || recovery.files,
-                  })
-                }
-              >
-                {recovery.fewer ? "Choose fewer files" : "Choose again"}
-              </button>
-            </div>
-          )}
-          {choosing && !ingestion && (
-            <p className="search-notice" role="status">
-              Choosing a folder…
             </p>
           )}
           {busy && (
@@ -532,11 +346,6 @@ export function SearchScreen({
                     <strong>More evidence needed</strong>
                   )}
                   <p>{answer.answer}</p>
-                  {visibleReply?.workspace !== workspace && (
-                    <p className="search-caveat">
-                      Answer from the previous search scope.
-                    </p>
-                  )}
                   {visibleReply &&
                     visibleReply.revision !== catalogRevision && (
                       <p className="search-caveat">
@@ -636,7 +445,7 @@ export function SearchScreen({
             maxLength={1200}
             rows={1}
             value={question}
-            readOnly={busy || choosing}
+            readOnly={busy}
             onChange={(event) => setQuestion(event.target.value)}
             onKeyDown={(event) => {
               if (
@@ -650,32 +459,13 @@ export function SearchScreen({
             }}
           />
           <div className="search-composer-controls">
-            <div className="search-scope">
-              <Folder aria-hidden="true" />
-              <select
-                aria-label="Search scope"
-                value={workspace ?? ""}
-                disabled={busy || choosing || !!workingFile}
-                onChange={(event) => chooseScope(event.target.value)}
-              >
-                <option value="">All files</option>
-                {workspaces.map(({ id, label }) => (
-                  <option key={id} value={id}>
-                    {label}
-                  </option>
-                ))}
-                {workspace &&
-                  !workspaces.some(({ id }) => id === workspace) && (
-                    <option value={workspace}>Selected folder</option>
-                  )}
-                <option value="add-folder">Add folder…</option>
-                <option value="add-files">Add files…</option>
-              </select>
-              <ChevronDown
-                className="search-scope-chevron"
-                aria-hidden="true"
-              />
-            </div>
+            <button
+              type="button"
+              className="search-add-context"
+              onClick={onAddContext}
+            >
+              <Plus aria-hidden="true" /> Add context
+            </button>
 
             <div className="search-meta">
               <button
@@ -711,7 +501,7 @@ export function SearchScreen({
                 type="submit"
                 aria-label="Ask Movroot"
                 title="Ask Movroot"
-                disabled={!question.trim() || choosing || !!workingFile}
+                disabled={!question.trim() || !!workingFile}
               >
                 <ArrowUp aria-hidden="true" />
               </button>
@@ -719,44 +509,6 @@ export function SearchScreen({
           </div>
         </form>
       </footer>
-      {ingestionBackground && ingestion?.phase === "progress" && (
-        <div className="folder-toolbar">
-          <span role="status">
-            {ingestion.total === undefined
-              ? "Finding files…"
-              : `${ingestion.completed} of ${ingestion.total} files processed`}
-          </span>
-          <button type="button" onClick={() => setIngestionBackground(false)}>
-            Show analysis progress
-          </button>
-          <button
-            type="button"
-            disabled={ingestion.cancelling}
-            onClick={cancelIngestion}
-          >
-            Cancel analysis
-          </button>
-        </div>
-      )}
-      {ingestion && !ingestionBackground && (
-        <IngestionDialog
-          key={ingestion.phase}
-          view={ingestion}
-          allowance={allowance}
-          hasQuestion={!!question.trim()}
-          motion={motionEnabled}
-          onProceed={(ask) => {
-            if (ingestion.phase === "consent")
-              void beginIngestion(ingestion.files, ask);
-          }}
-          onCancel={cancelIngestion}
-          onBackground={
-            ingestion.phase === "progress"
-              ? () => setIngestionBackground(true)
-              : undefined
-          }
-        />
-      )}
       <dialog
         ref={infoDialog}
         className="workflow-dialog"

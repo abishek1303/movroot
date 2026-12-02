@@ -1,0 +1,352 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Organization preview regression</title>
+  </head>
+  <body>
+    <main id="root"></main>
+    <script type="module">
+      import { createElement } from "react";
+      import { createRoot } from "react-dom/client";
+      import { ReviewPreview } from "/src/features/file-analysis/ui/ReviewPreview.tsx";
+      import { tauriOrganization } from "/src/infrastructure/inference/tauri-organization.ts";
+      import "/src/app/app.css";
+
+      const previouslySaved = location.hash.includes("saved");
+      const sharded = !previouslySaved && !location.hash.includes("direct");
+      const reduced = location.hash.includes("reduced");
+      const id = (value) =>
+        `ca9a9510-50ca-461c-8d59-${String(value).padStart(12, "0")}`;
+      const scope = { scopeId: id(1), listingGeneration: id(2) };
+      const folders = [
+        { id: "launch", name: "Launch", parent: null, proposed: true },
+        { id: "records", name: "Records", parent: "launch", proposed: true },
+      ];
+      const files = Array.from({ length: sharded ? 320 : 4 }, (_, index) => ({
+        fileId: id(index + 1000),
+        displayName: `Record ${String(index + 1).padStart(3, "0")}.txt`,
+        extension: "txt",
+      }));
+      const plan = {
+        id: id(5),
+        run: id(6),
+        revision: 0,
+        approved: false,
+        partial: false,
+        folders: folders.map(({ proposed, ...folder }) => ({
+          ...folder,
+          kind: "create",
+          why: null,
+        })),
+        rows: files.map((file, index) => ({
+          file: id(index + 2000),
+          version: id(index + 3000),
+          listingFile: file.fileId,
+          name: file.displayName,
+          kind: "place",
+          reason: null,
+          folder: "records",
+          stem: null,
+          useStem: false,
+          decision: "pending",
+          included: true,
+          stale: false,
+          sourceName: file.displayName,
+          effectiveName: file.displayName,
+        })),
+      };
+      const events = [];
+      let finishGeneration;
+      let publish;
+      let taxonomyAccepted = false;
+      let directAccepted = false;
+      let nextAssignment = false;
+      let started = false;
+      let executed = false;
+      const assignments = files
+        .slice(0, 150)
+        .map(({ fileId }) => ({ fileId, folder: "records" }));
+      const taxonomy = {
+        schema: "taxonomy",
+        receipt: id(7),
+        value: {
+          folders: folders.map(({ proposed, ...folder }) => ({
+            ...folder,
+            rule: "Group project records",
+            why: "Project records",
+            evidence: ["f1"],
+          })),
+        },
+      };
+      const direct = {
+        ...taxonomy,
+        schema: "direct",
+        value: {
+          ...taxonomy.value,
+          choices: files.map((_, index) => ({
+            f: `f${index + 1}`,
+            k: "folder",
+            d: "records",
+            n: null,
+            r: "project",
+          })),
+        },
+      };
+      window.__TAURI_INTERNALS__ = {
+        invoke: async (command, args) => {
+          events.push(command);
+          switch (command) {
+            case "file_analysis_session":
+              return id(9);
+            case "start_organization_run":
+              started = true;
+              return new Promise((resolve) => {
+                finishGeneration = () => resolve(plan.id);
+              });
+            case "organization_run_updates": {
+              const preview = taxonomyAccepted
+                ? [
+                    { kind: "folders", folders },
+                    ...(nextAssignment
+                      ? [{ kind: "assignments", assignments }]
+                      : []),
+                  ]
+                : [];
+              return {
+                candidate: sharded
+                  ? taxonomyAccepted
+                    ? null
+                    : taxonomy
+                  : directAccepted
+                    ? null
+                    : direct,
+                preview: preview.slice(args.cursor),
+              };
+            }
+            case "validate_organization_results":
+              if (!args.accepted)
+                throw Error("Expected the fixture to validate");
+              if (sharded) taxonomyAccepted = true;
+              else directAccepted = true;
+              return true;
+            case "repair_organization_plan":
+              if (
+                !previouslySaved ||
+                args.repair.excluded.join() !== plan.rows[0].file
+              )
+                throw Error("Unexpected draft exclusion");
+              plan.rows[0].included = false;
+              plan.rows[0].decision = "rejected";
+              plan.revision++;
+              return null;
+            case "read_organization_workspace":
+              if (previouslySaved && !args.plan)
+                return started ? plan : earlierDraft;
+              if (previouslySaved && plan.revision > 0) return plan;
+              return args.plan
+                ? new Promise((resolve) => {
+                    publish = () => resolve(plan);
+                  })
+                : null;
+            case "cancel_organization_run":
+              return null;
+            default:
+              throw Error(`Unexpected action ${command}`);
+          }
+        },
+      };
+      const earlierDraft = {
+        ...plan,
+        id: id(10),
+        folders: plan.folders.map((folder) => ({
+          ...folder,
+          name: "Old draft",
+        })),
+      };
+      const root = createRoot(document.getElementById("root"));
+      const footer = document.createElement("div");
+      document.body.className = "app-shell";
+      document.body.dataset.motion = reduced ? "reduced" : "system";
+      footer.className = "workflow-footer";
+      // Keep the portal target outside React's mounted subtree.
+      document.body.append(footer);
+      const showReview = (exclude = false, visible = true) =>
+        root.render(
+          createElement(ReviewPreview, {
+            organization: tauriOrganization,
+            scope,
+            files,
+            request: {
+              selected: (exclude ? files.slice(1) : files).map(
+                ({ fileId }) => fileId,
+              ),
+              ...(exclude && { excluded: new Set([files[0].fileId]) }),
+            },
+            folder: "Fixture workspace",
+            progress: {},
+            visible,
+            resetSignal: new AbortController().signal,
+            busy: false,
+            originalImages: false,
+            motionEnabled: !reduced,
+            footerHost: footer,
+            onHistoryChange() {},
+            onOrganizationBusy() {},
+            onDone() {},
+            onPreview() {},
+            onPreviewError() {},
+            onPreviewLoad() {},
+            onExecute() {
+              executed = true;
+            },
+          }),
+        );
+      showReview();
+      const row = (name) =>
+        document.querySelector(`[role="treeitem"][aria-label="${name}"]`);
+      const button = (name) =>
+        [...document.querySelectorAll("button")].find(
+          (item) => item.textContent.trim() === name,
+        );
+      const assert = (value, label) => {
+        if (!value) throw Error(label);
+      };
+      async function wait(ready, label) {
+        for (let attempt = 0; attempt < 140; attempt++) {
+          if (ready()) return;
+          await new Promise((resolve) => setTimeout(resolve, 16));
+        }
+        throw Error(`Timed out waiting for ${label}`);
+      }
+      try {
+        await wait(() => started && row("Fixture workspace"), "review tree");
+        assert(
+          !row("Old draft"),
+          "An unaccepted proposal from a prior session reopened",
+        );
+        const accept = button("Accept changes");
+        assert(
+          accept?.disabled && accept.querySelector(".workflow-spinner"),
+          "Accept should show loading",
+        );
+        assert(
+          !row("Launch") && !row("Record 001.txt"),
+          "Assignments appeared before validation",
+        );
+        if (sharded) {
+          await wait(() => row("Records"), "validated nested folders");
+          assert(
+            !row("Record 001.txt"),
+            "A file appeared without an assignment",
+          );
+          nextAssignment = true;
+          await wait(() => row("Record 001.txt"), "validated file assignment");
+          assert(
+            row("Record 001.txt").getAttribute("aria-level") === "4",
+            "File is not nested under its assigned folder",
+          );
+          const animated = [
+            ...document.querySelectorAll(".explorer-row"),
+          ].filter((node) => node.style.transform);
+          assert(
+            reduced
+              ? animated.length === 0
+              : animated.length > 0 && animated.length <= 14,
+            "Incorrect animation sample",
+          );
+          assert(
+            document.querySelectorAll(".explorer-row").length < 45,
+            "Virtualized review mounted too many rows",
+          );
+          row("Record 001.txt").click();
+          assert(
+            !document.querySelector("dialog[open]"),
+            "Intermediate file was editable",
+          );
+        } else {
+          await wait(() => directAccepted, "direct verdict");
+          assert(!row("Launch"), "Direct result rendered before publication");
+        }
+        if (location.hash.includes("cancel")) {
+          button("Cancel").click();
+          await wait(
+            () =>
+              document
+                .querySelector('[role="alert"]')
+                ?.textContent.includes("generation stopped"),
+            "cancellation",
+          );
+          assert(
+            !row("Records") && !button("Accept changes"),
+            "Cancelled interim changes survived",
+          );
+          assert(
+            events.includes("cancel_organization_run"),
+            "Native cancellation was not requested",
+          );
+          finishGeneration();
+          await new Promise((resolve) => setTimeout(resolve, 200));
+          assert(
+            !publish && !button("Accept changes"),
+            "A late provider reply reopened the cancelled proposal",
+          );
+        } else {
+          finishGeneration();
+          await wait(() => publish, "published plan read");
+          assert(
+            accept.disabled,
+            "Accept enabled before reading the finalized plan",
+          );
+          publish();
+          await wait(
+            () => !accept.disabled && row("Record 001.txt"),
+            "ready review",
+          );
+          assert(
+            button("Accept changes") === accept &&
+              !accept.querySelector(".workflow-spinner"),
+            "Footer action was replaced",
+          );
+          if (previouslySaved) {
+            showReview(true, false);
+            await wait(
+              () =>
+                !button("Accept changes") ||
+                button("Accept changes").closest("[hidden]"),
+              "return to Analyze",
+            );
+            showReview(true);
+            await wait(
+              () =>
+                events.includes("repair_organization_plan") &&
+                row("Record 001.txt")?.textContent.includes("Excluded"),
+              "in-session draft with exclusions",
+            );
+            assert(
+              events.filter((event) => event === "start_organization_run")
+                .length === 1,
+              "Draft repair triggered another generation",
+            );
+          } else {
+            row("Record 001.txt").click();
+            await wait(
+              () => document.querySelector("dialog[open]"),
+              "file editing",
+            );
+            assert(button("Save changes"), "Editing failed to activate");
+          }
+        }
+        assert(
+          !executed && !events.includes("accept_organization_moves"),
+          "Generation performed an apply action",
+        );
+        document.title = "PASS · Organization preview";
+      } catch (error) {
+        document.body.dataset.error = String(error);
+        document.title = "FAIL · Organization preview";
+      }
+    </script>
+  </body>
+</html>

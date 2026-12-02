@@ -1,20 +1,27 @@
-import { FilePlus, FolderPlus, RefreshCw, Search, X } from "lucide-react";
-import { useEffect, useEffectEvent, useRef, useState } from "react";
-import { Pagination } from "../../../components/Pagination";
-import type { DeviceScope } from "../../discovery/application/contracts";
-import type { IngestionOutcome } from "../../search/application/ingestion";
 import {
-  IngestionDialog,
-  type IngestionView,
-} from "../../search/ui/IngestionDialog";
+  ChevronDown,
+  FilePlus,
+  FolderPlus,
+  Plus,
+  RefreshCw,
+  X,
+} from "lucide-react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { PageControls } from "../../../components/Pagination";
+import { SearchField } from "../../../components/SearchField";
+import { fileVisualKind } from "../../../components/motion/Artwork";
+import type { DeviceScope } from "../../discovery/application/contracts";
+import type { IngestionOutcome } from "../application/ingestion";
+import { IngestionDialog, type IngestionView } from "./IngestionDialog";
+import { AnalyzeExcerpt } from "../../file-analysis/ui/AnalyzeFileRow";
+import { FileTypeIcon } from "../../file-analysis/ui/FilesystemBrowser";
 import { FileDetailsContent } from "../../file-analysis/ui/FileDetailsContent";
 import {
-  libraryPageSize,
+  libraryPageSizes,
   type FileDetails,
   type FileRow,
   type LibraryPort,
   type Page,
-  type SourceRow,
 } from "../application/library";
 
 const empty = { rows: [], count: 0 };
@@ -53,13 +60,11 @@ export function LibraryScreen({
   allowance: number;
   motion: boolean;
 }) {
-  const [view, setView] = useState<"files" | "sources">("files");
   const [query, setQuery] = useState("");
-  const [workspace, setWorkspace] = useState<string>();
   const [page, setPage] = useState(0);
   const [files, setFiles] = useState<Page<FileRow>>(empty);
-  const [filterSources, setFilterSources] = useState<SourceRow[]>([]);
-  const [sources, setSources] = useState<Page<SourceRow>>(empty);
+  const [size, setSize] = useState<number>(libraryPageSizes[0]);
+  const [rowScan, setRowScan] = useState<{ id: string; status: string }>();
   const [notice, setNotice] = useState("");
   const [progress, setProgress] = useState<IngestionView>();
   const [background, setBackground] = useState(false);
@@ -68,22 +73,23 @@ export function LibraryScreen({
   const [inspected, setInspected] = useState<FileRow>();
   const [details, setDetails] = useState<FileDetails>();
   const operation = useRef<AbortController>(null);
+  const [canCancel, setCanCancel] = useState(false);
   const inspector = useRef<HTMLDialogElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
+
+  const table = useRef<HTMLDivElement>(null);
+  const addMenu = useRef<HTMLDetailsElement>(null);
 
   useEffect(() => {
     if (!active) return;
     let current = true;
     const timer = window.setTimeout(async () => {
       try {
-        const offset = page * libraryPageSize;
-        if (view === "files") {
-          const result = await port.files(query, offset, workspace);
-          if (current) setFiles(result);
-        } else {
-          const result = await port.sources(query, offset);
-          if (current) setSources(result);
-        }
+        const result = await port.files(query, page * size, size);
+        if (!current) return;
+        const lastPage = Math.max(0, Math.ceil(result.count / size) - 1);
+        if (page > lastPage) setPage(lastPage);
+        else setFiles(result);
       } catch {
         if (current) setNotice("Could not load the Library catalog.");
       }
@@ -92,23 +98,29 @@ export function LibraryScreen({
       current = false;
       window.clearTimeout(timer);
     };
-  }, [active, port, view, query, workspace, page, revision]);
+  }, [active, port, query, page, size, revision]);
 
   useEffect(() => {
-    if (!active || view !== "files") return;
-    let current = true;
-    void port
-      .sources("", 0)
-      .then((result) => {
-        if (current) setFilterSources(result.rows);
-      })
-      .catch(() => {});
-    return () => {
-      current = false;
-    };
-  }, [active, view, revision, port]);
+    if (table.current) table.current.scrollTop = 0;
+  }, [query, page, size]);
 
-  async function rescan(source?: SourceRow, automatic = false) {
+  useEffect(() => {
+    if (!active) {
+      if (addMenu.current) addMenu.current.open = false;
+      return;
+    }
+    function dismiss(event: PointerEvent) {
+      if (
+        addMenu.current?.open &&
+        !event.composedPath().includes(addMenu.current)
+      )
+        addMenu.current.open = false;
+    }
+    document.addEventListener("pointerdown", dismiss);
+    return () => document.removeEventListener("pointerdown", dismiss);
+  }, [active]);
+
+  async function rescan(automatic = false) {
     if (operation.current) return;
     const release = beginOperation();
     if (!release) {
@@ -118,6 +130,7 @@ export function LibraryScreen({
     }
     const controller = new AbortController();
     operation.current = controller;
+    setCanCancel(true);
     setBusy(true);
     if (!automatic) {
       setNotice("Rescanning…");
@@ -126,9 +139,7 @@ export function LibraryScreen({
     try {
       let offset = 0;
       for (;;) {
-        const batch = source
-          ? { rows: [source], count: 1 }
-          : await port.sources("", offset);
+        const batch = await port.sources("", offset);
         for (const row of batch.rows) {
           if (controller.signal.aborted) break;
           if (["Reconnect to sync", "Sync disabled"].includes(row.status))
@@ -140,14 +151,15 @@ export function LibraryScreen({
               row.kind === "File",
               controller.signal,
               (counts) => {
-                if (!automatic)
+                if (!automatic && !controller.signal.aborted)
                   setNotice(
                     `Rescanning ${row.label} · ${counts.completed} / ${counts.total}`,
                   );
               },
               false,
             );
-            if (outcome.issue === "cancelled") break;
+            if (controller.signal.aborted || outcome.issue === "cancelled")
+              break;
             if (outcome.issue && outcome.issue !== "empty") problem = true;
             await port.recordSync(
               row.id,
@@ -160,6 +172,7 @@ export function LibraryScreen({
                     : "needsAttention",
             );
           } catch (error) {
+            if (controller.signal.aborted) break;
             problem = true;
             if (error !== "busy" && error !== "scopeInactive") {
               await port.recordSync(row.id, "unavailable").catch(() => {});
@@ -179,7 +192,7 @@ export function LibraryScreen({
           controller.signal.aborted
             ? "Rescan cancelled."
             : problem
-              ? "Some sources could not finish. Check access or review individual sources."
+              ? "Some files could not be rescanned. Check their status in Library."
               : "Rescan complete.",
         );
     } catch {
@@ -187,6 +200,7 @@ export function LibraryScreen({
     } finally {
       release();
       operation.current = null;
+      setCanCancel(false);
       setBusy(false);
       onChange();
     }
@@ -203,7 +217,7 @@ export function LibraryScreen({
       if (!periodic && (await port.changed())) queued.current = true;
       if (!queued.current || operation.current) return;
       queued.current = false;
-      if (!(await rescan(undefined, true))) queued.current = true;
+      if (!(await rescan(true))) queued.current = true;
     } catch {
       // Periodic reconciliation also runs on hosts that cannot watch the source.
     }
@@ -240,17 +254,23 @@ export function LibraryScreen({
     try {
       const scope = await pick(asFiles, reconnect);
       if (!scope || controller.signal.aborted) return;
+      setCanCancel(true);
       setProgress({ phase: "progress", name: scope.label, completed: 0 });
       const outcome = await ingest(
         scope,
         asFiles,
         controller.signal,
-        (counts) =>
-          setProgress((current) =>
-            current?.phase === "progress" ? { ...current, ...counts } : current,
-          ),
+        (counts) => {
+          if (!controller.signal.aborted)
+            setProgress((current) =>
+              current?.phase === "progress"
+                ? { ...current, ...counts }
+                : current,
+            );
+        },
         true,
       );
+      if (controller.signal.aborted) return;
       setNotice(
         outcome.issue === "cancelled"
           ? "Analysis cancelled."
@@ -261,11 +281,62 @@ export function LibraryScreen({
               : `${outcome.ready} files ready.`,
       );
     } catch {
-      setNotice("Could not authorize or analyze this selection.");
+      if (!controller.signal.aborted)
+        setNotice("Could not authorize or analyze this selection.");
     } finally {
       release();
       operation.current = null;
+      setCanCancel(false);
       setProgress(undefined);
+      setBusy(false);
+      onChange();
+    }
+  }
+
+  function requestAdd(asFiles: boolean, workspace?: string) {
+    if (addMenu.current) addMenu.current.open = false;
+    setReconnect(workspace);
+    setBackground(false);
+    setProgress({ phase: "consent", files: asFiles });
+  }
+
+  async function rescanFile(file: FileRow) {
+    if (operation.current) return;
+    if (file.sources.length === 0) {
+      requestAdd(false, file.workspace);
+      return;
+    }
+    const release = beginOperation();
+    if (!release) {
+      setNotice("Finish the current source operation and try again.");
+      return;
+    }
+    const controller = new AbortController();
+    operation.current = controller;
+    setBusy(true);
+    setNotice("");
+    setCanCancel(true);
+    setRowScan({ id: file.id, status: "Rescanning…" });
+    try {
+      const scope = await port.reopenFile(file.id);
+      const outcome = await ingest(
+        scope,
+        true,
+        controller.signal,
+        () => {},
+        false,
+      );
+      if (controller.signal.aborted) return;
+      if (outcome.issue || outcome.ready === 0)
+        setRowScan({ id: file.id, status: "Rescan incomplete" });
+      else setRowScan(undefined);
+    } catch {
+      if (!controller.signal.aborted)
+        setRowScan({ id: file.id, status: "Rescan failed" });
+    } finally {
+      release();
+      operation.current = null;
+      setCanCancel(false);
       setBusy(false);
       onChange();
     }
@@ -286,245 +357,239 @@ export function LibraryScreen({
     }
   }
 
-  const count = view === "files" ? files.count : sources.count;
+  async function removeSource(source: FileRow["sources"][number]) {
+    try {
+      await port.remove(source.id);
+      inspector.current?.close();
+      setNotice(
+        source.folder ? "Folder tracking stopped." : "File tracking removed.",
+      );
+      onChange();
+    } catch {
+      setNotice(
+        "Could not stop tracking. Finish the current operation and try again.",
+      );
+      inspector.current?.close();
+    }
+  }
+
+  function cancelOperation() {
+    operation.current?.abort();
+    setCanCancel(false);
+    setProgress(undefined);
+    setRowScan(undefined);
+    setNotice("Cancelled.");
+  }
+
+  const count = files.count;
+  const pages = Math.max(1, Math.ceil(count / size));
   return (
-    <section className="library-screen" aria-labelledby="library-title">
-      <div className="library-heading">
-        <h2 id="library-title">Library</h2>
-        <div className="folder-toolbar">
-          <button
-            type="button"
-            className="primary"
-            disabled={busy}
-            onClick={() => {
-              setReconnect(undefined);
-              setProgress({ phase: "consent", files: true });
-            }}
-          >
-            <FilePlus aria-hidden="true" /> Add files
-          </button>
-          <button
-            type="button"
-            className="primary"
-            disabled={busy}
-            onClick={() => {
-              setReconnect(undefined);
-              setProgress({ phase: "consent", files: false });
-            }}
-          >
-            <FolderPlus aria-hidden="true" /> Add folder
-          </button>
-          <button type="button" disabled={busy} onClick={() => void rescan()}>
-            <RefreshCw aria-hidden="true" /> Rescan all
-          </button>
-        </div>
-      </div>
+    <section className="library-screen" aria-label="Library">
       <div className="library-controls">
-        <div className="segmented" aria-label="Library view">
-          {(["Files", "Sources"] as const).map((label) => (
+        <SearchField
+          label="Search files"
+          placeholder="Search files…"
+          value={query}
+          onValueChange={(value) => {
+            setQuery(value);
+            setPage(0);
+          }}
+        />
+        <details
+          className="library-add"
+          ref={addMenu}
+          onKeyDown={(event) => {
+            if (event.key !== "Escape" || !addMenu.current?.open) return;
+            addMenu.current.open = false;
+            addMenu.current.querySelector("summary")?.focus();
+          }}
+        >
+          <summary
+            aria-disabled={busy}
+            onClick={(event) => {
+              if (busy) event.preventDefault();
+            }}
+          >
+            <Plus size={16} aria-hidden="true" /> Add
+            <ChevronDown size={14} aria-hidden="true" />
+          </summary>
+          <div className="library-add-options">
             <button
               type="button"
-              key={label}
-              aria-pressed={view === label.toLowerCase()}
-              onClick={() => {
-                setView(label === "Files" ? "files" : "sources");
-                setQuery("");
+              disabled={busy}
+              onClick={() => requestAdd(true)}
+            >
+              <FilePlus size={16} aria-hidden="true" /> Add files
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => requestAdd(false)}
+            >
+              <FolderPlus size={16} aria-hidden="true" /> Add folder
+            </button>
+          </div>
+        </details>
+        <button type="button" disabled={busy} onClick={() => void rescan()}>
+          <RefreshCw size={16} aria-hidden="true" /> Rescan all
+        </button>
+      </div>
+      <div className="library-feedback" aria-live="polite">
+        {notice && <span>{notice}</span>}
+        {canCancel && (!progress || background) && (
+          <button
+            className="workflow-icon-button"
+            type="button"
+            onClick={cancelOperation}
+            aria-label="Cancel Library processing"
+            title="Cancel Library processing"
+          >
+            <X aria-hidden="true" />
+          </button>
+        )}
+        {progress?.phase === "progress" && background && (
+          <button type="button" onClick={() => setBackground(false)}>
+            Show progress
+          </button>
+        )}
+      </div>
+      <div className="library-table" ref={table}>
+        <table>
+          <colgroup>
+            <col className="library-file-column" />
+            <col />
+            <col className="library-scan-column" />
+            <col className="library-action-column" />
+          </colgroup>
+          <thead>
+            <tr>
+              <th scope="col">File / Location</th>
+              <th scope="col">Analysis</th>
+              <th scope="col">Last scan</th>
+              <th scope="col">
+                <span className="library-visually-hidden">Actions</span>
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {files.rows.map((file) => {
+              const location = file.parents.join(" / ");
+              const status =
+                (rowScan?.id === file.id
+                  ? rowScan.status
+                  : file.sourceStatus) ??
+                (file.status === "Indexed" ? undefined : file.status);
+              return (
+                <tr key={file.id}>
+                  <td>
+                    <div className="library-file-identity">
+                      <FileTypeIcon
+                        tone={fileVisualKind(file.extension ?? "")}
+                      />
+                      <div>
+                        <button
+                          className="library-file-name"
+                          type="button"
+                          aria-haspopup="dialog"
+                          title={file.name}
+                          onClick={(event) =>
+                            void inspect(file, event.currentTarget)
+                          }
+                        >
+                          {file.name}
+                        </button>
+                        <span className="library-location" title={location}>
+                          {location}
+                        </span>
+                      </div>
+                    </div>
+                  </td>
+                  <td>
+                    {file.summary ? (
+                      <AnalyzeExcerpt
+                        summary={file.summary}
+                        onInspect={(button) => void inspect(file, button)}
+                      />
+                    ) : (
+                      <span className="library-location">—</span>
+                    )}
+                  </td>
+                  <td>
+                    {file.lastScan === null ? (
+                      "—"
+                    ) : (
+                      <time dateTime={new Date(file.lastScan).toISOString()}>
+                        {displayDate(file.lastScan)}
+                      </time>
+                    )}
+                    {status && (
+                      <span className="library-scan-status">{status}</span>
+                    )}
+                  </td>
+                  <td>
+                    <button
+                      className="workflow-icon-button"
+                      type="button"
+                      title={
+                        file.sources.length
+                          ? "Rescan file"
+                          : "Reconnect to rescan"
+                      }
+                      aria-label={`Rescan ${file.name}`}
+                      disabled={busy}
+                      onClick={() => void rescanFile(file)}
+                    >
+                      <RefreshCw size={16} aria-hidden="true" />
+                    </button>
+                  </td>
+                </tr>
+              );
+            })}
+            {count === 0 && (
+              <tr>
+                <td colSpan={4}>
+                  {query.trim()
+                    ? "No matching files."
+                    : "No files in the Library yet."}
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+      <PageControls
+        label="Library pages"
+        range={
+          count
+            ? `Showing ${(page * size + 1).toLocaleString()}–${Math.min(count, (page + 1) * size).toLocaleString()} of ${count.toLocaleString()} files`
+            : "0 files"
+        }
+        pageSizeControl={
+          <label className="library-page-size">
+            Files per page
+            <select
+              value={size}
+              onChange={(event) => {
+                setSize(Number(event.target.value));
                 setPage(0);
               }}
             >
-              {label}
-            </button>
-          ))}
-        </div>
-      </div>
-      <div className="library-controls">
-        <label className="library-search">
-          <Search aria-hidden="true" />
-          <input
-            type="search"
-            maxLength={240}
-            aria-label={`Search ${view}`}
-            placeholder={`Search ${view}…`}
-            value={query}
-            onChange={(event) => {
-              setQuery(event.target.value);
-              setPage(0);
-            }}
-          />
-        </label>
-        {view === "files" && (
-          <select
-            aria-label="Library source"
-            value={workspace ?? ""}
-            onChange={(event) => {
-              setWorkspace(event.target.value || undefined);
-              setPage(0);
-            }}
-          >
-            <option value="">All sources</option>
-            {workspace &&
-              !filterSources.some((source) => source.id === workspace) && (
-                <option value={workspace}>Selected source</option>
-              )}
-            {filterSources.map((source) => (
-              <option value={source.id} key={source.id}>
-                {source.label}
-              </option>
-            ))}
-          </select>
-        )}
-      </div>
-      {notice && <p role="status">{notice}</p>}
-      {busy && !progress && (
-        <button type="button" onClick={() => operation.current?.abort()}>
-          Cancel sync
-        </button>
-      )}
-      <div className="library-table">
-        {view === "files" ? (
-          <table>
-            <thead>
-              <tr>
-                <th>Name</th>
-                <th>Source</th>
-                <th>Status</th>
-                <th>Updated</th>
-              </tr>
-            </thead>
-            <tbody>
-              {files.rows.map((file) => (
-                <tr key={file.id}>
-                  <td>
-                    <button
-                      type="button"
-                      onClick={(event) =>
-                        void inspect(file, event.currentTarget)
-                      }
-                    >
-                      {file.name}
-                    </button>
-                  </td>
-                  <td>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setWorkspace(file.workspace);
-                        setPage(0);
-                      }}
-                    >
-                      {file.source}
-                    </button>
-                  </td>
-                  <td>{file.status}</td>
-                  <td>{displayDate(file.updated)}</td>
-                </tr>
+              {libraryPageSizes.map((option) => (
+                <option key={option} value={option}>
+                  {option}
+                </option>
               ))}
-            </tbody>
-          </table>
-        ) : (
-          <table>
-            <thead>
-              <tr>
-                <th>Source</th>
-                <th>Type</th>
-                <th>Status</th>
-                <th>Last sync</th>
-                <th>Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {sources.rows.map((source) => (
-                <tr key={source.id}>
-                  <td>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setWorkspace(source.id);
-                        setView("files");
-                        setQuery("");
-                        setPage(0);
-                      }}
-                    >
-                      {source.label}
-                    </button>
-                  </td>
-                  <td>{source.kind}</td>
-                  <td>{source.status}</td>
-                  <td>{displayDate(source.updated)}</td>
-                  <td>
-                    <div className="folder-toolbar">
-                      {["Reconnect to sync", "Sync disabled"].includes(
-                        source.status,
-                      ) ? (
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => {
-                            setReconnect(source.workspace);
-                            setProgress({ phase: "consent", files: false });
-                          }}
-                        >
-                          {source.status === "Sync disabled"
-                            ? "Enable sync"
-                            : "Reconnect"}
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => void rescan(source)}
-                        >
-                          Rescan
-                        </button>
-                      )}
-                      {source.status !== "Reconnect to sync" && (
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={async () => {
-                            try {
-                              await port.remove(source.id);
-                              setWorkspace(undefined);
-                              setPage(0);
-                              onChange();
-                            } catch {
-                              setNotice(
-                                "Could not remove the source. Finish the current operation and try again.",
-                              );
-                            }
-                          }}
-                        >
-                          Remove from Library
-                        </button>
-                      )}
-                    </div>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
-        {count === 0 && (
-          <p>
-            {query
-              ? "No matching results."
-              : view === "files"
-                ? "No files in the Library yet."
-                : "No sources in the Library yet."}
-          </p>
-        )}
-        <Pagination
-          count={count}
-          size={libraryPageSize}
-          page={page}
-          onPage={setPage}
-        />
-      </div>
+            </select>
+          </label>
+        }
+        indicator={`${page + 1} / ${pages}`}
+        onPrevious={page > 0 ? () => setPage(page - 1) : undefined}
+        onNext={page + 1 < pages ? () => setPage(page + 1) : undefined}
+      />
       {active && progress && !background && (
         <IngestionDialog
           view={progress}
           allowance={allowance}
-          hasQuestion={false}
           motion={motion}
           onProceed={() =>
             void add(progress.phase === "consent" && progress.files)
@@ -535,10 +600,8 @@ export function LibraryScreen({
               : undefined
           }
           onCancel={() => {
-            if (progress.phase === "progress") {
-              operation.current?.abort();
-              setProgress({ ...progress, cancelling: true });
-            } else setProgress(undefined);
+            if (progress.phase === "progress") cancelOperation();
+            else setProgress(undefined);
           }}
         />
       )}
@@ -564,11 +627,7 @@ export function LibraryScreen({
         </div>
         {inspected && (
           <>
-            <p>
-              {details?.parents.length
-                ? `${inspected.source} / ${details.parents.join(" / ")}`
-                : inspected.source}
-            </p>
+            <p>{inspected.parents.join(" / ")}</p>
             {details ? (
               <FileDetailsContent {...details} />
             ) : (
@@ -595,6 +654,26 @@ export function LibraryScreen({
                   </button>
                 ))}
               </div>
+            )}
+            {inspected.sources.length > 0 && (
+              <details className="library-tracking">
+                <summary>Manage tracking</summary>
+                <p>Tracking changes leave physical files in place.</p>
+                {inspected.sources.map((source) => (
+                  <button
+                    key={source.id}
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void removeSource(source)}
+                  >
+                    {source.folder
+                      ? `Stop tracking folder: ${source.label}`
+                      : inspected.sources.some((candidate) => candidate.folder)
+                        ? "Remove individual tracking"
+                        : "Remove file from Library"}
+                  </button>
+                ))}
+              </details>
             )}
           </>
         )}

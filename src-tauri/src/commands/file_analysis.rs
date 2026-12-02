@@ -146,7 +146,7 @@ pub(crate) async fn verified_result(
 }
 
 const MAX_CACHE_FILES: usize = 16;
-const MAX_CACHE_READ_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_CACHE_READ_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -166,9 +166,10 @@ pub async fn load_file_analysis_cache(
     {
         return Err(DeviceError::PermissionDenied);
     }
+    let scope = Uuid::parse_str(&request.scope_id).map_err(|_| DeviceError::InvalidRequest)?;
     if window
         .state::<crate::analysis::run::Registry>()
-        .is_running()
+        .is_live_for_scope(scope)
     {
         return Err(DeviceError::Busy);
     }
@@ -328,6 +329,7 @@ pub async fn file_analysis_usage(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CandidateRequest {
     scope_id: String,
+    file_ids: Vec<Uuid>,
     #[serde(default)]
     image_mode: ImageMode,
 }
@@ -337,7 +339,7 @@ pub async fn file_analysis_cache_candidates(
     window: WebviewWindow,
     request: CandidateRequest,
 ) -> Result<Vec<Uuid>, DeviceError> {
-    if window.label() != "main" {
+    if window.label() != "main" || request.file_ids.is_empty() || request.file_ids.len() > 256 {
         return Err(DeviceError::PermissionDenied);
     }
     let gate = window.state::<CacheGate>();
@@ -348,10 +350,10 @@ pub async fn file_analysis_cache_candidates(
     let storage = window.state::<Result<persistence::Store, persistence::Error>>();
     let store = storage.as_ref().map_err(|_| DeviceError::Unavailable)?;
     let device = window.state::<DeviceState>();
-    let workspace = device.catalog_workspace(&request.scope_id)?;
+    let (workspace, files) = device.cached_listing_keys(&request.scope_id, &request.file_ids)?;
     let keys = store
         .candidate_objects(
-            workspace.clone(),
+            workspace,
             file::PROVIDER,
             &file::CONFIG.model,
             &file::CONFIG.name,
@@ -361,8 +363,12 @@ pub async fn file_analysis_cache_candidates(
             } else {
                 "preparedImage"
             },
+            files.iter().map(|(_, key)| key.clone()).collect(),
         )
         .await
         .map_err(|_| DeviceError::Unavailable)?;
-    device.cached_listing_ids(&request.scope_id, &workspace, &keys)
+    Ok(files
+        .into_iter()
+        .filter_map(|(id, key)| keys.contains(&key).then_some(id))
+        .collect())
 }

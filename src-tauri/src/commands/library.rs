@@ -38,6 +38,7 @@ pub(crate) struct List {
     query: String,
     offset: i64,
     workspace: Option<Uuid>,
+    size: Option<i64>,
 }
 
 #[tauri::command]
@@ -45,7 +46,8 @@ pub(crate) async fn list_library_files(
     window: WebviewWindow,
     request: List,
 ) -> Result<Page<FileRow>, DeviceError> {
-    if request.offset < 0 || request.query.len() > 1024 {
+    let size = request.size.unwrap_or(50);
+    if request.offset < 0 || request.query.len() > 1024 || !matches!(size, 10 | 25 | 50) {
         return Err(DeviceError::InvalidRequest);
     }
     store(&window)?
@@ -53,6 +55,7 @@ pub(crate) async fn list_library_files(
             request.query,
             request.workspace.map(|id| id.to_string()),
             request.offset,
+            size,
         )
         .await
         .map_err(|_| DeviceError::Unavailable)
@@ -105,6 +108,30 @@ pub(crate) async fn reopen_library_source(
         .ok_or(DeviceError::ScopeInactive)?;
     let device = window.state::<LibraryDevice>().0.clone();
     tauri::async_runtime::spawn_blocking(move || device.reopen_library(locator))
+        .await
+        .map_err(|_| DeviceError::Unavailable)?
+}
+
+#[tauri::command]
+pub(crate) async fn reopen_library_file(
+    window: WebviewWindow,
+    file_id: Uuid,
+) -> Result<Selection, DeviceError> {
+    let store = store(&window)?;
+    let _modal = super::file_analysis::ReviewSlot::acquire()?;
+    if window
+        .state::<crate::analysis::run::Registry>()
+        .is_running()
+    {
+        return Err(DeviceError::Busy);
+    }
+    let tracked = store
+        .library_file_locator(file_id.to_string())
+        .await
+        .map_err(|_| DeviceError::Unavailable)?
+        .ok_or(DeviceError::ScopeInactive)?;
+    let device = window.state::<LibraryDevice>().0.clone();
+    tauri::async_runtime::spawn_blocking(move || device.reopen_library_file(tracked))
         .await
         .map_err(|_| DeviceError::Unavailable)?
 }
@@ -209,42 +236,6 @@ pub(crate) async fn library_file_action(
         .map(|_| ())
 }
 
-#[derive(serde::Serialize)]
-pub(crate) struct RestoredWorkspace {
-    checkpoint: crate::persistence::library::WorkspaceCheckpoint,
-    selection: Option<Selection>,
-}
-
-#[tauri::command]
-pub(crate) async fn restore_active_workspace(
-    window: WebviewWindow,
-) -> Result<Option<RestoredWorkspace>, DeviceError> {
-    let store = store(&window)?;
-    let _modal = super::file_analysis::ReviewSlot::acquire()?;
-    let Some((checkpoint, locator)) = store
-        .current_workspace()
-        .await
-        .map_err(|_| DeviceError::Unavailable)?
-    else {
-        return Ok(None);
-    };
-    let device = window.state::<DeviceState>().inner().clone();
-    let selection = tauri::async_runtime::spawn_blocking(move || device.restore_workspace(locator))
-        .await
-        .map_err(|_| DeviceError::Unavailable)?;
-    let selection = match selection {
-        Ok(selection) => Some(selection),
-        Err(DeviceError::Busy | DeviceError::ScopeInactive | DeviceError::Cancelled) => {
-            return Err(DeviceError::ScopeInactive);
-        }
-        Err(_) => None,
-    };
-    Ok(Some(RestoredWorkspace {
-        checkpoint,
-        selection,
-    }))
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum SyncOutcome {
@@ -299,66 +290,112 @@ pub(crate) fn library_changes(window: WebviewWindow) -> Result<bool, DeviceError
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct WorkspaceSelection {
+pub(crate) struct WorkspaceExclusions {
     scope_id: Uuid,
     generation: Uuid,
-    selected: Option<Vec<Uuid>>,
+    change: Option<ExclusionChange>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExclusionChange {
+    kind: ExclusionKind,
+    id: Uuid,
+    excluded: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum ExclusionKind {
+    File,
+    Folder,
+    ProposalFile,
+}
+
+#[derive(Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ExclusionState {
+    files: Vec<Uuid>,
+    folders: Vec<Uuid>,
+    proposal_files: Vec<Uuid>,
+    excluded_files: Vec<Uuid>,
 }
 
 #[tauri::command]
-pub(crate) async fn workspace_selection(
+pub(crate) async fn workspace_exclusions(
     window: WebviewWindow,
-    request: WorkspaceSelection,
-) -> Result<Option<Vec<Uuid>>, DeviceError> {
+    request: WorkspaceExclusions,
+) -> Result<ExclusionState, DeviceError> {
     let storage = store(&window)?;
     let device = window.state::<DeviceState>();
-    let workspace = device.catalog_workspace(&request.scope_id.to_string())?;
-    if let Some(selected) = request.selected {
-        let (_, resources) =
-            device.scoped_selection(request.scope_id, request.generation, &selected)?;
-        let keys: Vec<_> = resources
-            .into_iter()
-            .map(|resource| resource.object)
-            .collect();
-        let payload = serde_json::to_string(&keys).map_err(|_| DeviceError::Unavailable)?;
+    let id = request.scope_id;
+    let generation = request.generation;
+    let workspace = device.catalog_workspace(&id.to_string())?;
+    let directories = device.exclusion_directories(id, generation)?;
+    if let Some(change) = request.change {
+        let _lease = device.mutation_read_lease()?;
+        let _slot = super::file_analysis::ReviewSlot::acquire()?;
+        if window
+            .state::<crate::analysis::run::Registry>()
+            .is_running()
+            || window.state::<super::organization::Registry>().is_running()
+        {
+            return Err(DeviceError::Busy);
+        }
+        let (kind, key) = match change.kind {
+            ExclusionKind::Folder => (
+                "folder",
+                directories
+                    .iter()
+                    .find(|(id, _)| *id == change.id)
+                    .map(|(_, key)| key.clone())
+                    .ok_or(DeviceError::UnknownFile)?,
+            ),
+            ExclusionKind::File | ExclusionKind::ProposalFile => {
+                let (_, mut resources) = device.scoped_selection(id, generation, &[change.id])?;
+                let kind = match change.kind {
+                    ExclusionKind::File => "file",
+                    _ => "proposalFile",
+                };
+                (
+                    kind,
+                    resources.pop().ok_or(DeviceError::UnknownFile)?.object,
+                )
+            }
+        };
         storage
-            .write(move |db| {
-                db.execute(
-                    "INSERT INTO workspace_selections VALUES (?1,?2)
-                 ON CONFLICT(workspace_id) DO UPDATE SET object_keys=excluded.object_keys",
-                    rusqlite::params![workspace, payload],
-                )?;
-                Ok(())
-            })
+            .set_exclusion(workspace.clone(), kind, key, change.excluded)
             .await
             .map_err(|_| DeviceError::Unavailable)?;
-        return Ok(None);
     }
-    let keys: Option<String> = storage
-        .read(move |db| {
-            use rusqlite::OptionalExtension;
-            Ok(db
-                .query_row(
-                    "SELECT object_keys FROM workspace_selections WHERE workspace_id=?1",
-                    [workspace],
-                    |row| row.get(0),
-                )
-                .optional()?)
-        })
+    let saved = storage
+        .exclusions(workspace)
         .await
         .map_err(|_| DeviceError::Unavailable)?;
-    let Some(keys) = keys else {
-        return Ok(None);
-    };
-    let keys: std::collections::HashSet<Vec<u8>> =
-        serde_json::from_str(&keys).map_err(|_| DeviceError::Unavailable)?;
-    let ids = device.listing_files(request.scope_id, request.generation)?;
-    let (_, resources) = device.scoped_selection(request.scope_id, request.generation, &ids)?;
-    Ok(Some(
-        resources
-            .into_iter()
-            .filter(|resource| keys.contains(&resource.object))
-            .map(|resource| resource.file_id())
+    if !saved.has_analysis_exclusions() && saved.proposal_files.is_empty() {
+        return Ok(ExclusionState::default());
+    }
+    let files = device.listing_files(id, generation)?;
+    let (_, resources) = device.scoped_selection(id, generation, &files)?;
+    Ok(ExclusionState {
+        files: resources
+            .iter()
+            .filter(|r| saved.files.contains(&r.object))
+            .map(|r| r.file_id())
             .collect(),
-    ))
+        folders: directories
+            .into_iter()
+            .filter_map(|(id, key)| saved.folders.contains(&key).then_some(id))
+            .collect(),
+        proposal_files: resources
+            .iter()
+            .filter(|r| saved.proposal_files.contains(&r.object))
+            .map(|r| r.file_id())
+            .collect(),
+        excluded_files: resources
+            .iter()
+            .filter(|r| saved.blocks_analysis(r))
+            .map(|r| r.file_id())
+            .collect(),
+    })
 }

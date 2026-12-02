@@ -184,6 +184,7 @@ ORDER BY i.rowid DESC LIMIT ?3";
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ContinuationMember {
+    pub not_prepared: bool,
     pub name: String,
     #[serde(skip)]
     pub object: Vec<u8>,
@@ -203,19 +204,19 @@ impl Store {
     ) -> Result<Vec<ContinuationMember>> {
         self.read(move |db| {
             let mut query = db.prepare(
-                "SELECT coalesce(i.display_name, f.display_name), f.object_key, v.stat_stamp, v.source_sha256, i.representation
+                "SELECT coalesce(i.display_name, f.display_name), f.object_key, v.stat_stamp, v.source_sha256, i.representation, coalesce(i.failure_code='notPrepared',0)
                  FROM analysis_run_items i JOIN analysis_runs r ON r.id = i.run_id
                  JOIN file_versions v ON v.id = i.file_version_id JOIN files f ON f.id = v.file_id
                  JOIN analysis_profiles p ON p.id = r.profile_id
                  WHERE r.id = ?1 AND r.workspace_id = ?2 AND r.state <> 'running'
-                   AND p.provider_key = ?3 AND p.model_key = ?4 AND p.semantic_schema = ?5 AND p.pipeline_revision = ?6
+                   AND p.provider_key = ?3 AND p.model_key = ?4 AND p.semantic_schema = ?5 AND p.pipeline_revision <= ?6
                  ORDER BY i.ordinal",
             )?;
             use crate::inference::file;
             let rows = query.query_map(params![parent.to_string(), workspace, file::PROVIDER,
                 file::CONFIG.model, file::CONFIG.name, file::CONFIG.pipeline_revision], |row| {
                 Ok(ContinuationMember { name: row.get(0)?, object: row.get(1)?, stamp: row.get(2)?,
-                    digest: row.get(3)?, representation: row.get(4)? })
+                    digest: row.get(3)?, representation: row.get(4)?, not_prepared: row.get(5)? })
             })?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         }).await

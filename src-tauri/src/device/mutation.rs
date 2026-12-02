@@ -149,7 +149,7 @@ impl Lease {
             })
             .ok_or(DeviceError::ScopeInactive)?;
         grant.catalog_cancelled.store(true, Ordering::Release);
-        grant.resources.clear();
+        grant.resources = Arc::default();
         grant.listing = None;
         grant.discovery_scan = None;
         Ok(())

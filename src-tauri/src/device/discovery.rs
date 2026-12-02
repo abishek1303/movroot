@@ -65,24 +65,76 @@ pub enum ScanStatus {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Discovery {
-    status: ScanStatus,
+    pub(super) status: ScanStatus,
     pub(super) files: Vec<FileMetadata>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) directories: Vec<DirectoryMetadata>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) generation: Option<Uuid>,
+    pub(crate) generation: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) workspace_id: Option<String>,
+    pub(crate) workspace_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) next_offset: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) file_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) streamed_directory_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) eligible_file_count: Option<usize>,
     examined: usize,
     unavailable: usize,
     #[serde(skip)]
     missing_tracked: Vec<Vec<u8>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) persistence: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveryBatch {
+    files: Vec<FileMetadata>,
+    directories: Vec<DirectoryMetadata>,
+}
+
+struct ScanProgress<'a> {
+    publish: Option<&'a mut dyn FnMut(DiscoveryBatch)>,
+    file_cursor: usize,
+    directory_cursor: usize,
+    last: std::time::Instant,
+}
+
+impl ScanProgress<'_> {
+    fn flush(
+        &mut self,
+        entries: &[(FileMetadata, Resource)],
+        directories: &[DirectoryMetadata],
+        force: bool,
+    ) {
+        let Some(publish) = self.publish.as_mut() else {
+            return;
+        };
+        let available =
+            entries.len() - self.file_cursor + directories.len() - self.directory_cursor;
+        if available == 0
+            || (!force && available < PAGE_SIZE && self.last.elapsed().as_millis() < 48)
+        {
+            return;
+        }
+        // Parents enter the directory list before any of their children.
+        let end_directory = directories.len().min(self.directory_cursor + PAGE_SIZE);
+        let remaining = PAGE_SIZE - (end_directory - self.directory_cursor);
+        let end_file = entries.len().min(self.file_cursor + remaining);
+        publish(DiscoveryBatch {
+            directories: directories[self.directory_cursor..end_directory].to_vec(),
+            files: entries[self.file_cursor..end_file]
+                .iter()
+                .map(|(file, _)| file.clone())
+                .collect(),
+        });
+        self.directory_cursor = end_directory;
+        self.file_cursor = end_file;
+        self.last = std::time::Instant::now();
+    }
 }
 
 #[derive(Clone)]
@@ -105,6 +157,8 @@ impl Discovery {
             workspace_id: None,
             next_offset: None,
             file_count: None,
+            streamed_directory_count: None,
+            eligible_file_count: None,
             examined: 0,
             unavailable: 0,
             missing_tracked: Vec::new(),
@@ -148,10 +202,58 @@ pub(super) fn discovery_parent(
     parent.ok_or(DeviceError::UnknownFile)
 }
 
+fn os_metadata(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|name| {
+        name.starts_with("._")
+            || [
+                ".DS_Store",
+                ".git",
+                "Thumbs.db",
+                "ehthumbs.db",
+                "Desktop.ini",
+                ".localized",
+                "Icon\r",
+            ]
+            .iter()
+            .any(|ignored| name.eq_ignore_ascii_case(ignored))
+    })
+}
+
+// These names identify generated or system-managed directories. The selected
+// root itself is always scanned, and generic names such as build and dist
+// remain eligible. A target directory needs a sibling Rust manifest.
+fn generated_directory(directory: &Root, name: &str) -> bool {
+    [
+        ".git",
+        "node_modules",
+        ".next",
+        ".nuxt",
+        ".svelte-kit",
+        ".turbo",
+        ".gradle",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".Spotlight-V100",
+        ".fseventsd",
+        ".Trashes",
+        "$RECYCLE.BIN",
+        "System Volume Information",
+    ]
+    .iter()
+    .any(|ignored| name.eq_ignore_ascii_case(ignored))
+        || (name.eq_ignore_ascii_case("target")
+            && directory
+                .mutation_resource("Cargo.toml")
+                .is_ok_and(|file| file.is_some()))
+}
+
 pub(super) fn scan(
     root: &Root,
     cancelled: &AtomicBool,
     tracked: Vec<crate::persistence::catalog::Tracked>,
+    progress: Option<&mut dyn FnMut(DiscoveryBatch)>,
 ) -> Result<(Discovery, Vec<Resource>), DeviceError> {
     let mut result = Discovery {
         status: ScanStatus::Complete,
@@ -161,12 +263,20 @@ pub(super) fn scan(
         workspace_id: None,
         next_offset: None,
         file_count: None,
+        streamed_directory_count: None,
+        eligible_file_count: None,
         examined: 0,
         unavailable: 0,
         missing_tracked: Vec::new(),
         persistence: None,
     };
     let mut entries = Vec::new();
+    let mut progress = ScanProgress {
+        publish: progress,
+        file_cursor: 0,
+        directory_cursor: 0,
+        last: std::time::Instant::now(),
+    };
 
     let root_id = Uuid::new_v4();
     result.directories.push(DirectoryMetadata {
@@ -177,8 +287,12 @@ pub(super) fn scan(
         path: Vec::new(),
         proofs: Vec::new(),
     });
+    progress.flush(&entries, &result.directories, true);
     let mut pending = vec![(root_id, Vec::<String>::new(), Vec::new())];
+    let tracked_parents: std::collections::HashSet<_> =
+        tracked.iter().map(|item| item.parents.as_slice()).collect();
     let mut inspected = std::collections::HashMap::new();
+    let mut omitted = std::collections::HashSet::new();
     while let Some((id, parents, proofs)) = pending.pop() {
         if cancelled.load(Ordering::Acquire) {
             break;
@@ -195,6 +309,7 @@ pub(super) fn scan(
             }
         };
         let directory = pinned.as_ref().unwrap_or(root);
+        let records_absence = tracked_parents.contains(parents.as_slice());
         let mut seen_objects = std::collections::HashSet::new();
         let mut finished = true;
         let visited = directory.visit(&mut || !cancelled.load(Ordering::Acquire), &mut |entry| {
@@ -205,7 +320,12 @@ pub(super) fn scan(
                     size,
                     identity,
                 } => {
-                    seen_objects.insert(super::catalog_keys(identity).0);
+                    if records_absence {
+                        seen_objects.insert(super::catalog_keys(identity).0);
+                    }
+                    if os_metadata(&name) {
+                        return true;
+                    }
                     let resource = Resource {
                         id: Uuid::new_v4(),
                         name,
@@ -219,6 +339,15 @@ pub(super) fn scan(
                     entries.push((metadata, resource));
                 }
                 Entry::Directory { name, opaque } => {
+                    if let Some(name) = name
+                        .to_str()
+                        .filter(|name| generated_directory(directory, name))
+                    {
+                        let mut path = parents.clone();
+                        path.push(name.to_owned());
+                        omitted.insert(path);
+                        return true;
+                    }
                     let child_id = Uuid::new_v4();
                     let label = super::display_label(&name, "Unnamed folder");
                     let child = name
@@ -270,6 +399,7 @@ pub(super) fn scan(
                 }
                 Entry::Skipped => {}
             }
+            progress.flush(&entries, &result.directories, false);
             true
         });
         if let Err(error) = visited {
@@ -277,18 +407,33 @@ pub(super) fn scan(
                 return Err(error);
             }
             result.unavailable += 1;
-        } else if finished && !cancelled.load(Ordering::Acquire) {
+        } else if records_absence && finished && !cancelled.load(Ordering::Acquire) {
             inspected.insert(parents.clone(), (proofs.clone(), seen_objects));
         }
     }
-    let observed = entries
-        .iter()
-        .map(|(_, resource)| super::catalog_keys(resource.identity).0)
-        .collect::<std::collections::HashSet<_>>();
+    if cancelled.load(Ordering::Acquire) {
+        return Ok((Discovery::cancelled(), Vec::new()));
+    }
+    progress.flush(&entries, &result.directories, true);
+    let observed = if tracked.is_empty() {
+        std::collections::HashSet::new()
+    } else {
+        let keys: std::collections::HashSet<_> =
+            tracked.iter().map(|item| item.object.as_slice()).collect();
+        entries
+            .iter()
+            .filter_map(|(_, resource)| {
+                let key = super::catalog_keys(resource.identity).0;
+                keys.contains(key.as_slice()).then_some(key)
+            })
+            .collect()
+    };
     // Tracked locations still require explicit evidence when their directory was
     // not fully walked, such as a directory beyond the current scan boundary.
     for item in tracked {
-        if observed.contains(&item.object) {
+        if observed.contains(&item.object)
+            || (1..=item.parents.len()).any(|depth| omitted.contains(&item.parents[..depth]))
+        {
             continue;
         }
         if cancelled.load(Ordering::Acquire) {
@@ -374,6 +519,9 @@ pub(super) fn scan_picked(
             return (Discovery::cancelled(), Vec::new());
         }
         result.examined += 1;
+        if os_metadata(&file.name) {
+            continue;
+        }
         if root.open_file(file).is_ok() {
             result.files.push(describe(file));
             resources.push(file.clone());

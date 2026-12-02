@@ -58,7 +58,7 @@ fn reconcile_live(
     if !live() {
         return Err(super::Error::Unavailable);
     }
-    let result = reconcile(transaction, scan)?;
+    let result = reconcile(transaction, scan, &live)?;
     if !live() {
         return Err(super::Error::Unavailable);
     }
@@ -82,7 +82,11 @@ const MISSING_HEADS_SQL: &str = "UPDATE filesystem_steps AS step SET verificatio
               AND NOT EXISTS(SELECT 1 FROM scan_entries s WHERE s.object_key=f.object_key)
          )";
 
-fn reconcile(transaction: &rusqlite::Transaction<'_>, scan: Scan) -> Result<(String, i64)> {
+fn reconcile(
+    transaction: &rusqlite::Transaction<'_>,
+    scan: Scan,
+    live: &impl Fn() -> bool,
+) -> Result<(String, i64)> {
     let observed = now();
     let workspace: String = transaction.query_row(
         "INSERT INTO workspaces(id, root_key, label, created_at, last_opened_at, last_scan_at, last_scan_status)
@@ -110,7 +114,10 @@ fn reconcile(transaction: &rusqlite::Transaction<'_>, scan: Scan) -> Result<(Str
     {
         let mut insert = transaction
             .prepare("INSERT INTO scan_entries VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)")?;
-        for file in scan.files {
+        for (index, file) in scan.files.into_iter().enumerate() {
+            if index % 256 == 0 && !live() {
+                return Err(super::Error::Unavailable);
+            }
             let location = file.exact_leaf.as_ref().map(|leaf| {
                 let mut parts = file.parents.clone();
                 parts.push(leaf.clone());
@@ -142,7 +149,10 @@ fn reconcile(transaction: &rusqlite::Transaction<'_>, scan: Scan) -> Result<(Str
     {
         let mut insert = transaction
             .prepare_cached("INSERT OR IGNORE INTO missing_tracked_objects VALUES (?1)")?;
-        for object in scan.missing_tracked {
+        for (index, object) in scan.missing_tracked.into_iter().enumerate() {
+            if index % 256 == 0 && !live() {
+                return Err(super::Error::Unavailable);
+            }
             insert.execute([object])?;
         }
     }
@@ -176,6 +186,9 @@ fn reconcile(transaction: &rusqlite::Transaction<'_>, scan: Scan) -> Result<(Str
     transaction.execute(CHANGED_HEADS_SQL, [&workspace])?;
     transaction.execute(MISSING_HEADS_SQL, params![workspace, complete])?;
     // Free occupied names before upserts so swapping two names is atomic.
+    if !live() {
+        return Err(super::Error::Unavailable);
+    }
     transaction.execute(
         "UPDATE files SET removed_at = ?2
          WHERE workspace_id = ?1 AND removed_at IS NULL
@@ -189,6 +202,9 @@ fn reconcile(transaction: &rusqlite::Transaction<'_>, scan: Scan) -> Result<(Str
          )",
         params![workspace, observed, complete],
     )?;
+    if !live() {
+        return Err(super::Error::Unavailable);
+    }
     transaction.execute(
         "INSERT INTO files(id, workspace_id, object_key, name_key, display_name, extension, size_bytes, last_seen_at, parent_key,parent_path_json,parent_proofs_json)
          SELECT proposed_id, ?1, object_key, name_key, display_name, extension, size_bytes, ?2,parent_key,parent_path,parent_proofs
@@ -199,6 +215,9 @@ fn reconcile(transaction: &rusqlite::Transaction<'_>, scan: Scan) -> Result<(Str
            parent_key=excluded.parent_key,parent_path_json=excluded.parent_path_json,parent_proofs_json=excluded.parent_proofs_json",
         params![workspace, observed],
     )?;
+    if !live() {
+        return Err(super::Error::Unavailable);
+    }
     transaction.execute(
         "UPDATE file_versions AS v SET superseded_at = ?2
          WHERE v.superseded_at IS NULL AND EXISTS (
@@ -210,6 +229,9 @@ fn reconcile(transaction: &rusqlite::Transaction<'_>, scan: Scan) -> Result<(Str
          )",
         params![workspace, observed],
     )?;
+    if !live() {
+        return Err(super::Error::Unavailable);
+    }
     transaction.execute(
         "INSERT INTO file_versions(id, file_id, revision, stat_stamp, preparation_suffix, observed_at)
          SELECT s.proposed_version, f.id,
@@ -219,6 +241,9 @@ fn reconcile(transaction: &rusqlite::Transaction<'_>, scan: Scan) -> Result<(Str
          WHERE NOT EXISTS (SELECT 1 FROM file_versions v WHERE v.file_id = f.id AND v.superseded_at IS NULL)",
         params![workspace, observed],
     )?;
+    if !live() {
+        return Err(super::Error::Unavailable);
+    }
     transaction.execute(
         "DELETE FROM analysis_results WHERE state = 'staged' AND file_version_id IN (
             SELECT v.id FROM file_versions v JOIN files f ON f.id = v.file_id
@@ -576,18 +601,26 @@ mod tests {
                 Ok(bytes)
             }).await.unwrap();
             let started = std::time::Instant::now();
-            let candidates = store
-                .candidate_objects(
-                    workspace.clone(),
-                    "meta",
-                    "fixture",
-                    "fixture",
-                    1,
-                    "preparedImage",
-                )
-                .await
-                .unwrap();
-            assert_eq!(candidates.len(), 3_000);
+            let mut candidate_count = 0;
+            for start in (0_u64..10_000).step_by(256) {
+                let objects = (start..(start + 256).min(10_000))
+                    .map(|value| value.to_le_bytes().to_vec())
+                    .collect();
+                candidate_count += store
+                    .candidate_objects(
+                        workspace.clone(),
+                        "meta",
+                        "fixture",
+                        "fixture",
+                        1,
+                        "preparedImage",
+                        objects,
+                    )
+                    .await
+                    .unwrap()
+                    .len();
+            }
+            assert_eq!(candidate_count, 3_000);
             eprintln!(
                 "3,000 result candidates fetched in {:?}; fixture database {} bytes",
                 started.elapsed(),
@@ -783,18 +816,24 @@ pub(crate) struct Tracked {
 }
 
 impl Store {
-    pub(crate) async fn tracked_locations(&self, key: Vec<u8>) -> Result<Vec<Tracked>> {
+    pub(crate) async fn tracked_locations(
+        &self,
+        key: Vec<u8>,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<Vec<Tracked>> {
         self.read(move|db|{
             let mut query=db.prepare(
                 "SELECT f.object_key,f.display_name,f.parent_path_json,f.parent_proofs_json
                  FROM files f JOIN workspaces w ON w.id=f.workspace_id WHERE w.root_key=?1 AND f.parent_key<>X''
                  AND NOT EXISTS(SELECT 1 FROM filesystem_steps s JOIN filesystem_runs r ON r.id=s.run_id
-                    WHERE r.workspace_id=w.id AND s.file_id=f.id AND s.state IN ('intent','needsReview'))
-                 ORDER BY f.removed_at IS NOT NULL,f.id"
+                    WHERE r.workspace_id=w.id AND s.file_id=f.id AND s.state IN ('intent','needsReview'))"
             )?;
             let mut rows=query.query([key])?;
             let mut tracked=Vec::new();
             while let Some(row)=rows.next()?{
+                if tracked.len() % 256 == 0 && cancelled.load(Ordering::Acquire) {
+                    return Err(super::Error::Busy);
+                }
                 let path:String=row.get(2)?;
                 let proofs:String=row.get(3)?;
                 tracked.push(Tracked{object:row.get(0)?,leaf:row.get(1)?,

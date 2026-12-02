@@ -34,9 +34,12 @@ it.each([true, false])(
           });
         case "organization_run_updates":
           return Promise.resolve({
-            schema: "direct",
-            receipt,
-            value: valid ? { folders: [], choices: [] } : { folders: [] },
+            preview: [],
+            candidate: {
+              schema: "direct",
+              receipt,
+              value: valid ? { folders: [], choices: [] } : { folders: [] },
+            },
           });
         case "validate_organization_results":
           expect(args).toMatchObject({

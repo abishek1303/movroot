@@ -42,6 +42,7 @@ pub struct Prepared {
     cards: Vec<Value>,
     sources: Vec<(CatalogResource, [u8; 32])>,
     current_parents: HashMap<String, Vec<String>>,
+    preview_ids: HashMap<String, Uuid>,
     frozen: Vec<Value>,
     locked: Vec<Value>,
     inherited: Vec<Value>,
@@ -148,6 +149,7 @@ pub async fn prepare(
         cards: Vec::new(),
         sources: Vec::new(),
         current_parents: HashMap::new(),
+        preview_ids: HashMap::new(),
         frozen: Vec::new(),
         locked: Vec::new(),
         inherited: Vec::new(),
@@ -221,6 +223,7 @@ pub async fn prepare(
                     m.projection = Some(Sha256::digest(card.to_string()).into());
                     m.hold = None;
                     prepared.cards.push(card);
+                    prepared.preview_ids.insert(alias.clone(), source.file_id());
                     prepared.sources.push((source, a.digest));
                 } else {
                     m.hold = Some("resourceChanged");
@@ -398,6 +401,11 @@ impl Execution<'_> {
             return Err("cancelled");
         }
         let key = self.key.ok_or("consentRequired")?;
+        let units = (body.len() * 2).div_ceil(1024 * 1024) as u32 + 1;
+        let payload = tokio::select! {
+            result = crate::device::resources::PAYLOAD.acquire_many(units) => result.map_err(|_| "unavailable")?,
+            _ = async { while self.scope.live() { tokio::time::sleep(Duration::from_millis(125)).await; } } => return Err("cancelled"),
+        };
         let (attempt, lane) = loop {
             let settled = self.settled.notified();
             tokio::pin!(settled);
@@ -447,7 +455,9 @@ impl Execution<'_> {
                 self.scope
                     .device
                     .with_listing(self.scope.scope, self.scope.listing, || {
-                        self.scope.inference.claim_file_send(self.scope.session)
+                        self.scope
+                            .inference
+                            .claim_file_send(self.scope.session, body.len() + 8_192)
                     });
             if matches!(claim, Ok(Ok(()))) {
                 break;
@@ -464,12 +474,14 @@ impl Execution<'_> {
                 .await;
         }
         drop(lane);
+        let dispatch_started = std::time::Instant::now();
         let reply = tokio::select! {
             biased;
             result=self.provider.send(key,body)=>result,
             _=async {while self.scope.live(){tokio::time::sleep(Duration::from_millis(125)).await;}}=>Err(crate::inference::Failure::new("cancelled"))
         };
-        let (status, hint, usage, output) = match reply {
+        drop(payload);
+        let (status, hint, usage, output, quota) = match reply {
             Ok(reply) => {
                 let envelope = super::json::strict_value(&reply.body).ok();
                 let usage = envelope.as_ref().and_then(file::decode_usage);
@@ -487,19 +499,29 @@ impl Execution<'_> {
                 } else {
                     Err(transport::http_failure(reply.http_status, reply.cooldown).code)
                 };
-                (Some(reply.http_status), reply.cooldown, usage, output)
+                (
+                    Some(reply.http_status),
+                    reply.cooldown,
+                    usage,
+                    output,
+                    reply.quota,
+                )
             }
             Err(error) => (
                 error.http_status,
                 error.retry_after_seconds,
                 None,
                 Err(error.code),
+                Default::default(),
             ),
         };
-        let stop =
-            self.scope
-                .inference
-                .finish_file_send(status, output.as_ref().err().copied(), hint);
+        let stop = self.scope.inference.finish_file_send(
+            status,
+            output.as_ref().err().copied(),
+            hint,
+            quota,
+            dispatch_started.elapsed(),
+        );
         if stop || matches!(output, Err("authentication" | "accessDenied")) {
             self.stopped.store(true, Ordering::Release);
         }
@@ -614,6 +636,31 @@ impl Execution<'_> {
     }
 }
 
+fn resolve_proposed_folders(
+    mut folders: Vec<Value>,
+    aliases: &mut HashMap<String, String>,
+    slots: usize,
+) -> Result<Vec<Value>, &'static str> {
+    if folders.len() > slots {
+        return Err("schemaMismatch");
+    }
+    for folder in &folders {
+        aliases.insert(
+            folder["id"].as_str().ok_or("schemaMismatch")?.to_owned(),
+            Uuid::new_v4().to_string(),
+        );
+    }
+    for folder in &mut folders {
+        let id = aliases
+            .get(folder["id"].as_str().ok_or("schemaMismatch")?)
+            .ok_or("schemaMismatch")?;
+        let parent = folder["parent"].as_str().and_then(|id| aliases.get(id));
+        folder["id"] = json!(id);
+        folder["parent"] = json!(parent);
+    }
+    Ok(folders)
+}
+
 pub async fn generate(
     store: &Store,
     scope: Arc<Scope>,
@@ -637,6 +684,18 @@ pub async fn generate(
         settled: Default::default(),
         stopped: Default::default(),
     };
+    use super::verdict::{Preview, PreviewAssignment, PreviewFolder};
+
+    let mut aliases = prepared
+        .locked
+        .iter()
+        .filter_map(|f| {
+            Some((
+                f["id"].as_str()?.to_owned(),
+                f["durable"].as_str()?.to_owned(),
+            ))
+        })
+        .collect::<HashMap<_, _>>();
     let (folders, choices, partial) = match graph {
         Graph::Direct => {
             let result = runner
@@ -649,7 +708,11 @@ pub async fn generate(
                 )
                 .await?;
             (
-                result["folders"].as_array().cloned().unwrap_or_default(),
+                resolve_proposed_folders(
+                    result["folders"].as_array().cloned().unwrap_or_default(),
+                    &mut aliases,
+                    slots,
+                )?,
                 result["choices"].as_array().cloned().unwrap_or_default(),
                 false,
             )
@@ -759,6 +822,26 @@ pub async fn generate(
             {
                 return Err("privateOutput");
             }
+            let folders = resolve_proposed_folders(folders, &mut aliases, slots)?;
+            let visible_folders = [(false, &prepared.frozen), (true, &folders)]
+                .into_iter()
+                .flat_map(|(proposed, folders)| {
+                    folders.iter().filter_map(move |folder| {
+                        Some(PreviewFolder {
+                            id: folder["id"].as_str()?.to_owned(),
+                            parent: folder["parent"].as_str().map(str::to_owned),
+                            name: folder["name"].as_str()?.to_owned(),
+                            proposed,
+                        })
+                    })
+                })
+                .collect::<Vec<_>>();
+            if !visible_folders.is_empty() {
+                scope.gate.show(Preview::Folders {
+                    folders: visible_folders,
+                });
+            }
+            let mut results_by_index = Vec::new();
             let mut outputs = Vec::new();
             let mut missed = false;
             let mut successful = 0;
@@ -777,11 +860,32 @@ pub async fn generate(
                     )
                 }
             }))
-            .buffer_unordered(4)
-            .collect::<Vec<_>>()
-            .await;
-            results.sort_unstable_by_key(|(index, _)| *index);
-            for (_, result) in results {
+            .buffer_unordered(4);
+            while let Some((index, result)) = results.next().await {
+                if let Ok(output) = &result {
+                    let assignments = output["choices"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|choice| {
+                            let file_id = *prepared.preview_ids.get(choice["f"].as_str()?)?;
+                            // A rename in place can require final native folder binding.
+                            let folder = match choice["k"].as_str()? {
+                                "root" => None,
+                                "folder" => Some(aliases.get(choice["d"].as_str()?)?.clone()),
+                                _ => return None,
+                            };
+                            Some(PreviewAssignment { file_id, folder })
+                        })
+                        .collect::<Vec<_>>();
+                    if !assignments.is_empty() {
+                        scope.gate.show(Preview::Assignments { assignments });
+                    }
+                }
+                results_by_index.push((index, result));
+            }
+            results_by_index.sort_unstable_by_key(|(index, _)| *index);
+            for (_, result) in results_by_index {
                 match result {
                     Ok(result) => {
                         successful += 1;
@@ -797,38 +901,8 @@ pub async fn generate(
             (folders, outputs, missed)
         }
     };
-    if folders.len() > slots {
-        return Err("schemaMismatch");
-    }
-    let mut aliases = prepared
-        .locked
-        .iter()
-        .filter_map(|f| {
-            Some((
-                f["id"].as_str()?.to_owned(),
-                f["durable"].as_str()?.to_owned(),
-            ))
-        })
-        .collect::<HashMap<_, _>>();
     let mut final_folders = prepared.frozen;
-    for folder in &folders {
-        aliases.insert(
-            folder["id"].as_str().ok_or("schemaMismatch")?.to_owned(),
-            Uuid::new_v4().to_string(),
-        );
-    }
-    for mut folder in folders {
-        let id = aliases
-            .get(folder["id"].as_str().ok_or("schemaMismatch")?)
-            .ok_or("schemaMismatch")?;
-        let parent = folder["parent"]
-            .as_str()
-            .and_then(|id| aliases.get(id))
-            .cloned();
-        folder["id"] = json!(id);
-        folder["parent"] = json!(parent);
-        final_folders.push(folder);
-    }
+    final_folders.extend(folders);
     let mut final_choices = choices;
     for choice in &mut final_choices {
         let intent = choice["k"].as_str().ok_or("schemaMismatch")?.to_owned();
@@ -1068,6 +1142,7 @@ mod tests {
                     http_status: 200,
                     body: envelope.to_string(),
                     cooldown: None,
+                    quota: Default::default(),
                 })
             })
         }
@@ -1080,6 +1155,7 @@ mod tests {
             cards: Vec::new(),
             sources: Vec::new(),
             current_parents: HashMap::new(),
+            preview_ids: HashMap::new(),
             locked: Vec::new(),
             frozen: Vec::new(),
             inherited: Vec::new(),
@@ -1371,6 +1447,16 @@ mod tests {
                         assert!(!task.is_finished(), "run terminated before staging the expected verdict");
                         tokio::task::yield_now().await;
                     };
+                    if candidate.schema == "assign" {
+                        let updates = scope.gate.updates(0);
+                        assert!(matches!(
+                            updates.preview.first(),
+                            Some(super::super::verdict::Preview::Folders { folders })
+                                if folders.iter().any(|folder| folder.proposed && folder.name == "Launch")
+                        ));
+                    } else {
+                        assert!(scope.gate.updates(0).preview.is_empty());
+                    }
                     assert!(store.read_organization(workspace.clone(), None).await.unwrap().is_none());
                     assert!(!scope.gate.verdict(Uuid::new_v4(), true));
                     assert!(scope.gate.verdict(candidate.receipt, true));
@@ -1383,6 +1469,32 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 assert_eq!(saved["rows"].as_array().unwrap().len(), cohort.len());
+                let mut preview = Vec::new();
+                loop {
+                    let updates = scope.gate.updates(preview.len());
+                    if updates.preview.is_empty() { break; }
+                    assert!(updates.preview.len() <= 8);
+                    preview.extend(updates.preview);
+                }
+                if count > 4 {
+                    use super::super::verdict::Preview;
+                    let Some(Preview::Folders { folders }) = preview.first() else {
+                        panic!("expected the validated taxonomy first");
+                    };
+                    let target = folders.iter().find(|folder| folder.proposed).unwrap();
+                    assert!(saved["folders"].as_array().unwrap().iter().any(|folder| folder["id"] == target.id));
+                    let assigned = preview.iter().skip(1).map(|batch| match batch {
+                        Preview::Assignments { assignments } => {
+                            assert!(assignments.len() <= 150);
+                            assert!(assignments.iter().all(|row| row.folder.as_deref() == Some(&target.id)));
+                            assignments.len()
+                        }
+                        _ => panic!("expected assignments"),
+                    }).sum::<usize>();
+                    assert_eq!(assigned, count);
+                } else {
+                    assert!(preview.is_empty());
+                }
                 if decision == FixtureDecision::Keep {
                     assert_eq!(saved["rows"][0]["kind"], "keep");
                     assert_eq!(saved["rows"][0]["included"], false);

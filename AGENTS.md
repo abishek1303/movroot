@@ -22,3 +22,9 @@ Consult [the Meta API implementation reference](docs/meta-api.md) before changin
 6. Keep public-facing documentation concise, accurate, and independent of the AI-assisted development process.
 
 Keep `README.md`, `ARCHITECTURE.md`, and `AGENTS.md` at the repository root. Use `docs/` for maintained product documentation, provider references, and technical guides. Keep `agent-notes/` out of bundled assets and installer resources. Use stable repository-relative links and keep credentials, private data, and machine-local artifacts out of documentation.
+
+UX principle: Hide implementation complexity from the user. Internal scheduling, persistence, reconciliation, authorization and recovery states should be managed automatically wherever safely possible.
+
+Every screen must provide an obvious next action. Do not introduce new controls, warnings, confirmations, status messages or explanatory text simply because a new backend state exists.
+
+Prefer sensible defaults, existing components and automatic state transitions. Preserve the approved UI unless explicitly instructed otherwise.

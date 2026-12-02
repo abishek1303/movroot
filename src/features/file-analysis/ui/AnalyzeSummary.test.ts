@@ -104,7 +104,7 @@ test("four successful replies stay classified when three carry review caveats", 
   expect(draft.unchanged).toEqual(files.slice(0, 3));
 });
 
-test("cached-only analysis succeeds with unsupported files outside the denominator", () => {
+test("current cohort counts cached, skipped and unsupported files and ignores stale results", () => {
   const result = semanticAnalysis.parse({
     presentation: "document",
     semanticType: "Meeting notes",
@@ -126,19 +126,34 @@ test("cached-only analysis succeeds with unsupported files outside the denominat
     state: "excluded",
     reason: "unsupportedResource",
   };
-  expect(summarizeAnalysis([cached, cached, unsupported])).toEqual({
-    total: 2,
-    success: 2,
-    restored: 2,
-    unsupported: 1,
-  });
+  const [cachedId, unsupportedId, skippedId, changedId, retryId, staleId] = [
+    "cached",
+    "unsupported",
+    "skipped",
+    "changed",
+    "retry",
+    "stale",
+  ].map((value) => fileIdSchema.parse(value));
   expect(
-    summarizeAnalysis([
-      cached,
-      { state: "finished", attempt: { dispatch: "dispatched", result } },
-      unsupported,
-      { state: "excluded", reason: "resourceChanged" },
-      { state: "skipped" },
-    ]),
-  ).toEqual({ total: 4, success: 2, restored: 1, unsupported: 1 });
+    summarizeAnalysis(
+      [cachedId, unsupportedId, skippedId, changedId, retryId],
+      {
+        [cachedId]: cached,
+        [unsupportedId]: unsupported,
+        [skippedId]: { state: "skipped" },
+        [retryId]: {
+          state: "finished",
+          attempt: { dispatch: "local", error: { code: "retryRequired" } },
+        },
+        [staleId]: cached,
+      },
+    ),
+  ).toEqual({
+    total: 5,
+    success: 1,
+    unsupported: 1,
+    settled: 4,
+    pendingSelection: [skippedId, changedId, retryId],
+    retryRequiredIds: [retryId],
+  });
 });
