@@ -21,6 +21,7 @@ export const tauriFileAnalysisRun: AnalysisRunPort = {
     retryIds,
     wholeSource,
     signal,
+    freshScan,
   ) {
     const sessionId = z.uuid().parse(await invoke("file_analysis_session"));
     if (signal?.aborted) throw "cancelled";
@@ -34,6 +35,7 @@ export const tauriFileAnalysisRun: AnalysisRunPort = {
       parentRunId,
       retryIds,
       wholeSource,
+      freshScan,
       startRequestId: ++nextStart,
     };
     const start = () => invoke("start_file_analysis_run", { request });

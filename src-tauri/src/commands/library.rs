@@ -107,9 +107,17 @@ pub(crate) async fn reopen_library_source(
         .map_err(|_| DeviceError::Unavailable)?
         .ok_or(DeviceError::ScopeInactive)?;
     let device = window.state::<LibraryDevice>().0.clone();
-    tauri::async_runtime::spawn_blocking(move || device.reopen_library(locator))
+    let result = tauri::async_runtime::spawn_blocking(move || device.reopen_library(locator))
         .await
-        .map_err(|_| DeviceError::Unavailable)?
+        .map_err(|_| DeviceError::Unavailable)?;
+    if matches!(result, Err(DeviceError::ExcludedResource)) {
+        store
+            .hide_library_source_files(source_id.to_string())
+            .await
+            .map_err(|_| DeviceError::Unavailable)?;
+        return Err(DeviceError::ExcludedResource);
+    }
+    result
 }
 
 #[tauri::command]
@@ -125,15 +133,31 @@ pub(crate) async fn reopen_library_file(
     {
         return Err(DeviceError::Busy);
     }
-    let tracked = store
+    let access = store
         .library_file_locator(file_id.to_string())
         .await
         .map_err(|_| DeviceError::Unavailable)?
-        .ok_or(DeviceError::ScopeInactive)?;
+        .ok_or(DeviceError::UnknownFile)?;
+    let crate::persistence::library::FileAccess::Registered(tracked) = access else {
+        return Err(DeviceError::SourceAccessRequired);
+    };
     let device = window.state::<LibraryDevice>().0.clone();
-    tauri::async_runtime::spawn_blocking(move || device.reopen_library_file(tracked))
+    let result = tauri::async_runtime::spawn_blocking(move || device.reopen_library_file(tracked))
         .await
-        .map_err(|_| DeviceError::Unavailable)?
+        .map_err(|_| DeviceError::Unavailable)?;
+    match result {
+        Err(DeviceError::ExcludedResource) => {
+            store
+                .hide_library_file(file_id.to_string())
+                .await
+                .map_err(|_| DeviceError::Unavailable)?;
+            Err(DeviceError::ExcludedResource)
+        }
+        Err(DeviceError::ScopeInactive | DeviceError::PermissionDenied) => {
+            Err(DeviceError::SourceAccessRequired)
+        }
+        other => other,
+    }
 }
 
 #[tauri::command]

@@ -274,6 +274,16 @@ button[aria-pressed="true"] {
   font-weight: 650;
   border-radius: 0.9rem;
 }
+.fresh-scan-option {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+  margin-block: 0.65rem 0.25rem;
+}
+.folder-start > small {
+  color: var(--muted);
+}
 .organize-body > p {
   color: var(--muted);
 }
@@ -933,7 +943,7 @@ input[type="checkbox"] {
   background: var(--action);
 }
 .organize-body {
-  width: min(100%, 59rem);
+  width: min(100%, var(--workflow-width, 59rem));
 }
 .folder-context {
   border: 1px solid color-mix(in srgb, var(--muted) 23%, transparent);
@@ -2220,7 +2230,7 @@ input[type="checkbox"] {
   align-items: center;
   justify-content: space-between;
   gap: 0.65rem;
-  padding: 0.6rem max(1rem, calc((100% - 56rem) / 2));
+  padding: 0.6rem max(1rem, calc((100% - var(--workflow-width, 56rem)) / 2));
   border-top: 1px solid var(--border);
   background: var(--surface);
 }
@@ -2647,6 +2657,65 @@ details.workflow-notice > summary {
   max-height: clamp(7rem, calc(100dvh - 16rem), 26rem);
   scrollbar-gutter: stable;
 }
+.organize:has(.discover-stage:not([hidden])) {
+  --workflow-width: 72rem;
+}
+.workflow-content:has(.discover-stage:not([hidden])),
+.organize-body:has(.discover-stage:not([hidden])),
+.organize-body > section:has(> .discover-stage:not([hidden])),
+.discover-stage:not([hidden]),
+.discover-stage :is(.filesystem-browser, .folder-explorer) {
+  display: flex;
+  flex-direction: column;
+  min-block-size: 0;
+}
+.organize-body:has(.discover-stage:not([hidden])),
+.organize-body > section:has(> .discover-stage:not([hidden])),
+.discover-stage:not([hidden]),
+.discover-stage :is(.filesystem-browser, .folder-explorer, .explorer-viewport) {
+  flex: 1;
+}
+.discover-stage .folder-explorer {
+  min-block-size: 4.25rem;
+}
+.discover-stage .explorer-viewport {
+  max-height: none;
+}
+.discover-stage :is(.stage-overview, .browser-toolbar, .collection-auxiliary) {
+  flex-shrink: 0;
+}
+@media (max-height: 500px) {
+  .workflow-content:has(.discover-stage:not([hidden])) .stepper {
+    margin-block-start: 0.5rem;
+    font-size: 0.85rem;
+  }
+  .workflow-content:has(.discover-stage:not([hidden])) .stepper li > span {
+    width: 1.6rem;
+    height: 1.6rem;
+  }
+  .workflow-content:has(.discover-stage:not([hidden]))
+    .stepper
+    li
+    + li::before {
+    top: 0.8rem;
+  }
+  .organize-body:has(.discover-stage:not([hidden])) {
+    padding-block-start: 0.4rem;
+  }
+  .workflow-content .discover-stage .stage-overview {
+    margin-block: 0.2rem 0.35rem;
+  }
+  .discover-stage .distribution {
+    margin-block-start: 0.2rem;
+  }
+  .discover-stage .distribution-bar,
+  .discover-stage .browser-toolbar {
+    margin-block-end: 0.35rem;
+  }
+  .discover-stage .distribution-groups button {
+    padding-block: 0.15rem;
+  }
+}
 .explorer-viewport > [role="tree"] {
   position: relative;
 }
@@ -2760,6 +2829,8 @@ details.workflow-notice > summary {
 }
 .workflow-folder-copy small {
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .charges-disclaimer {
   gap: 0.15rem;
@@ -2896,6 +2967,9 @@ details.workflow-notice > summary {
   height: 1em;
   margin-inline-end: 0.4rem;
   vertical-align: -0.13em;
+}
+.workflow-footer .workflow-spinner,
+.library-table .workflow-spinner {
   animation: workflow-spin 0.85s linear infinite;
   animation-play-state: paused;
 }
@@ -3418,11 +3492,32 @@ details.workflow-notice > summary {
   flex: none;
 }
 
-@media (max-width: 540px) {
+@media (max-width: 640px) {
+  .app-header {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .app-nav {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+  .header-controls {
+    grid-column: 2;
+    grid-row: 1;
+  }
   .app-nav button {
-    min-width: 3.7rem;
+    flex: 1 1 0;
+    min-width: 0;
     padding-inline: 0.35rem;
   }
+  .workflow-navigation {
+    flex: 1 1 13rem;
+  }
+  .workflow-footer .workflow-action-host {
+    margin-inline-start: auto;
+  }
+}
+
+@media (max-width: 540px) {
   .search-file {
     grid-template-columns: 3rem minmax(0, 1fr) auto;
     gap: 0.5rem;

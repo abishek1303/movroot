@@ -1,4 +1,5 @@
 use serde::Serialize;
+use std::sync::Mutex;
 
 use super::Failure;
 
@@ -94,8 +95,40 @@ fn read_dotenv(path: &std::path::Path) -> Result<Option<String>, Failure> {
     Ok(None)
 }
 
-#[cfg(any(target_os = "macos", windows))]
+static VAULT: Vault = Vault(Mutex::new(None));
+
+#[derive(Default)]
+struct Vault(Mutex<Option<Option<String>>>);
+
+impl Vault {
+    fn access(
+        &self,
+        action: Action,
+        backend: impl FnOnce(&Action) -> Result<Option<String>, Failure>,
+    ) -> Result<Option<String>, Failure> {
+        // Serialize OS access so concurrent workflows share the first successful read.
+        let mut cached = self.0.lock().map_err(|_| Failure::new("credentialStore"))?;
+        if matches!(action, Action::Read)
+            && let Some(key) = cached.as_ref()
+        {
+            return Ok(key.clone());
+        }
+        let result = backend(&action)?;
+        *cached = Some(match action {
+            Action::Read => result.clone(),
+            Action::Save(key) => Some(key),
+            Action::Remove => None,
+        });
+        Ok(result)
+    }
+}
+
 pub fn access(action: Action) -> Result<Option<String>, Failure> {
+    VAULT.access(action, access_os_vault)
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn access_os_vault(action: &Action) -> Result<Option<String>, Failure> {
     let account = if super::benchmark_enabled() {
         "muse-ember-benchmark-api-key"
     } else {
@@ -111,7 +144,7 @@ pub fn access(action: Action) -> Result<Option<String>, Failure> {
         },
         Action::Save(key) => {
             entry
-                .set_password(&key)
+                .set_password(key)
                 .map_err(|_| Failure::new("credentialStore"))?;
             Ok(None)
         }
@@ -123,7 +156,7 @@ pub fn access(action: Action) -> Result<Option<String>, Failure> {
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
-pub fn access(_: Action) -> Result<Option<String>, Failure> {
+fn access_os_vault(_: &Action) -> Result<Option<String>, Failure> {
     Err(Failure::new("credentialStore"))
 }
 
@@ -144,6 +177,59 @@ pub fn valid_key(key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_reads_share_one_vault_access() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let vault = Vault::default();
+        let reads = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let key = vault
+                        .access(Action::Read, |_| {
+                            reads.fetch_add(1, Ordering::Relaxed);
+                            Ok(Some("fixture-saved-key".into()))
+                        })
+                        .unwrap();
+                    assert_eq!(key.as_deref(), Some("fixture-saved-key"));
+                });
+            }
+        });
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn save_and_remove_refresh_the_cache_and_failed_access_can_retry() {
+        let vault = Vault::default();
+        let fail = |_: &Action| Err(Failure::new("credentialStore"));
+        assert!(vault.access(Action::Read, fail).is_err());
+        assert!(vault.access(Action::Read, |_| Ok(None)).unwrap().is_none());
+        assert!(
+            vault
+                .access(Action::Read, |_| panic!("cached missing key"))
+                .unwrap()
+                .is_none()
+        );
+
+        vault
+            .access(Action::Save("fixture-new-key".into()), |_| Ok(None))
+            .unwrap();
+        assert!(vault.access(Action::Remove, fail).is_err());
+        let key = vault
+            .access(Action::Read, |_| panic!("cached replacement key"))
+            .unwrap();
+        assert_eq!(key.as_deref(), Some("fixture-new-key"));
+
+        vault.access(Action::Remove, |_| Ok(None)).unwrap();
+        assert!(
+            vault
+                .access(Action::Read, |_| panic!("cached removal"))
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[test]
     fn reports_secure_store_and_missing_without_serializing_keys() {

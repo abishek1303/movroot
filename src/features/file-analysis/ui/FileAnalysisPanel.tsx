@@ -75,9 +75,10 @@ function failureMessage(code: Failure["code"]) {
       return "Analysis results could not be saved.";
     case "budgetExceeded":
       return "The spending limit was reached.";
-    case "staleSession":
     case "busy":
-      return "Analysis could not start.";
+      return "Another analysis is finishing. Try again in a moment.";
+    case "staleSession":
+      return "Folder access expired. Choose the folder again.";
 
     default:
       return "Analysis could not finish. Check the file statuses below.";
@@ -137,6 +138,7 @@ function discoverType({ extension, displayName }: Discovery["files"][number]) {
 
 export function FileAnalysisPanel({
   analysis,
+  freshScan = false,
   organization,
   organizationIntent,
   onExecute,
@@ -174,6 +176,7 @@ export function FileAnalysisPanel({
   onPreviewLoad,
 }: {
   analysis: FileAnalysis;
+  freshScan?: boolean;
   organization: OrganizationPort;
   organizationIntent?: OrganizationIntent;
   onRescanPlan?: (
@@ -368,6 +371,7 @@ export function FileAnalysisPanel({
         retryIds,
         ids: wholeSource ? [] : [...ids],
         wholeSource,
+        freshScan,
         imageMode,
         budget,
         resetSignal,

@@ -29,6 +29,8 @@ pub(crate) struct Start {
     file_ids: Vec<Uuid>,
     #[serde(default)]
     whole_source: bool,
+    #[serde(default)]
+    fresh_scan: bool,
 }
 
 pub(crate) fn selection<'de, D: serde::Deserializer<'de>>(
@@ -110,6 +112,9 @@ pub(crate) async fn start_file_analysis_run(
         .state::<super::library::LibraryDevice>()
         .0
         .owns_scope(&request.scope_id.to_string());
+    if request.fresh_scan && (background || request.parent_run_id.is_some()) {
+        return Err(DeviceError::PermissionDenied);
+    }
     if request.whole_source && (request.parent_run_id.is_some() || !request.retry_ids.is_empty()) {
         return Err(DeviceError::PermissionDenied);
     }
@@ -180,6 +185,7 @@ pub(crate) async fn start_file_analysis_run(
             request.budget_nanos,
             request.parent_run_id,
             retry,
+            request.fresh_scan,
         ));
     }
     Ok(binding)

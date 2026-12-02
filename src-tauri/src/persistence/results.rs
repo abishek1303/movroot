@@ -47,7 +47,8 @@ impl Store {
                        JOIN analysis_runs r ON r.id = i.run_id WHERE t.id = a.source_attempt_id AND r.state <> 'running'
                    ))
                    AND a.representation IN ('standard', ?7) AND (?8 IS NULL OR a.id = ?8)
-                 ORDER BY (a.representation = ?7) DESC, a.id
+                 ORDER BY (a.representation = ?7) DESC, (a.state = 'published') DESC,
+                          a.published_at DESC, a.created_at DESC, a.id DESC
                  LIMIT 1",
                 params![query.workspace, query.object, query.stamp, query.model, query.schema, query.pipeline,
                     query.image_representation, query.receipt.map(|id| id.to_string()), query.provider],
@@ -243,6 +244,7 @@ mod tests {
                     budget: 10_000_000,
                     image_mode: "prepared",
                     parent: None,
+                    fresh_scan: false,
                     files: vec![RunFile {
                         version: version.clone(),
                         representation: "standard",

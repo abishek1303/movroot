@@ -172,6 +172,7 @@ impl super::CatalogResource {
         use preparation::{Metadata, SampleKind};
         let started = Instant::now();
         read::check_analysis(cancelled, started)?;
+        super::discovery::check_file(&self.root, &self.resource)?;
         let (mut file, length) = self.root.open_file(&self.resource)?;
         let suffix = self.extension().to_ascii_lowercase();
         let mut prefix = vec![0; length.min(32 * 1024) as usize];

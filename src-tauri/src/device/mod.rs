@@ -57,6 +57,12 @@ impl Root {
     fn open(_: &std::path::Path) -> Result<Self, DeviceError> {
         Err(DeviceError::UnsupportedResource)
     }
+    fn hidden(&self) -> Result<bool, DeviceError> {
+        Err(DeviceError::UnsupportedResource)
+    }
+    fn file_hidden(&self, _: &std::ffi::OsStr) -> Result<bool, DeviceError> {
+        Err(DeviceError::UnsupportedResource)
+    }
     fn visit(
         &self,
         _: &mut impl FnMut() -> bool,
@@ -84,6 +90,8 @@ pub enum DeviceError {
     Unavailable,
     UnknownFile,
     ResourceChanged,
+    ExcludedResource,
+    SourceAccessRequired,
     TargetOccupied,
     LimitExceeded,
     DecodeFailed,
@@ -102,6 +110,8 @@ impl DeviceError {
             Self::Unavailable => "unavailable",
             Self::UnknownFile => "unknownFile",
             Self::ResourceChanged => "resourceChanged",
+            Self::ExcludedResource => "excludedResource",
+            Self::SourceAccessRequired => "sourceAccessRequired",
             Self::TargetOccupied => "targetOccupied",
             Self::LimitExceeded => "limitExceeded",
             Self::DecodeFailed => "decodeFailed",
@@ -222,6 +232,7 @@ impl CatalogResource {
     }
 
     pub(crate) fn digest(&self) -> Result<[u8; 32], DeviceError> {
+        discovery::check_file(&self.root, &self.resource)?;
         read::analysis_content_digest(
             &self.root,
             &self.resource,
@@ -329,44 +340,16 @@ impl DeviceState {
         &self,
         saved: crate::persistence::library::Reopen,
     ) -> Result<Selection, DeviceError> {
+        if !saved.object.is_empty() {
+            return self.reopen_library_file(crate::persistence::library::FileLocator {
+                source: saved,
+                parents: Vec::new(),
+                proofs: Vec::new(),
+            });
+        }
         let path = std::path::PathBuf::from(&saved.locator);
         let ticket = self.begin_picker()?;
-        let result = if saved.object.is_empty() {
-            self.finish_matching_picker(ticket, Some(path), Some(&saved.root))
-        } else {
-            // Resolve only the exact native identity recorded for this pick.
-            let resource = Self::library_watch_path(&saved).map(|(path, _)| path);
-            resource
-                .and_then(|file| {
-                    self.finish_scope_picker(
-                        ticket,
-                        Some(path),
-                        Some(&saved.root),
-                        Some(vec![file]),
-                        None,
-                    )
-                })
-                .and_then(|selection| {
-                    if let Selection::Selected { ref scope } = selection {
-                        let session = self.0.lock().unwrap();
-                        let matched = session
-                            .active
-                            .as_ref()
-                            .filter(|grant| grant.scope.scope_id == scope.scope_id)
-                            .and_then(|grant| grant.picked_files.as_ref())
-                            .is_some_and(|files| {
-                                files.len() == 1
-                                    && catalog_keys(files[0].identity).0 == saved.object
-                            });
-                        drop(session);
-                        if !matched {
-                            let _ = self.clear(&scope.scope_id.to_string());
-                            return Err(DeviceError::ResourceChanged);
-                        }
-                    }
-                    Ok(selection)
-                })
-        };
+        let result = self.finish_matching_picker(ticket, Some(path), Some(&saved.root));
         if result.is_err() {
             self.abandon_picker(ticket);
         }
@@ -479,29 +462,38 @@ impl DeviceState {
             }
         }
         let opened = path.map(|path| {
-            let root = Root::open(&path)?;
+            let root = Root::open(&path).map_err(|error| match error {
+                DeviceError::Unavailable
+                | DeviceError::PermissionDenied
+                | DeviceError::UnsupportedResource
+                    if tracked.is_some() =>
+                {
+                    DeviceError::SourceAccessRequired
+                }
+                other => other,
+            })?;
             if let Some(expected) = expected
                 && root.persistent_key()? != expected
             {
                 return Err(DeviceError::ScopeInactive);
             }
+            if discovery::dot_path(&path) || (expected.is_none() && root.hidden()?) {
+                return Err(DeviceError::ExcludedResource);
+            }
             let picked_files = if let Some(tracked) = tracked {
-                let parent = if tracked.parents.is_empty() && tracked.proofs.is_empty() {
-                    None
-                } else {
-                    Some(mutation::tracked_parent(
-                        &root,
-                        &tracked.parents,
-                        &tracked.proofs,
-                    )?)
-                };
                 let leaf = tracked
                     .source
                     .leaf
                     .as_deref()
                     .ok_or(DeviceError::UnknownFile)?;
+                let parent = discovery::eligible_parent(
+                    &root,
+                    &tracked.parents,
+                    &tracked.proofs,
+                    leaf.as_ref(),
+                )?;
                 let mut resource = parent
-                    .as_deref()
+                    .as_ref()
                     .unwrap_or(&root)
                     .mutation_resource(leaf)?
                     .ok_or(DeviceError::UnknownFile)?;
@@ -518,19 +510,26 @@ impl DeviceState {
                         let mut seen = std::collections::HashSet::new();
                         paths
                             .into_iter()
-                            .map(|file| {
-                                let name = file
-                                    .file_name()
-                                    .and_then(|name| name.to_str())
-                                    .ok_or(DeviceError::UnsupportedResource)?;
-                                let mut resource = root
-                                    .mutation_resource(name)?
-                                    .ok_or(DeviceError::UnknownFile)?;
-                                if !seen.insert(catalog_keys(resource.identity).0) {
-                                    return Err(DeviceError::InvalidRequest);
+                            .filter_map(|file| {
+                                let checked = (|| {
+                                    let name = file
+                                        .file_name()
+                                        .and_then(|name| name.to_str())
+                                        .ok_or(DeviceError::UnsupportedResource)?;
+                                    discovery::eligible_parent(&root, &[], &[], name.as_ref())?;
+                                    let mut resource = root
+                                        .mutation_resource(name)?
+                                        .ok_or(DeviceError::UnknownFile)?;
+                                    if !seen.insert(catalog_keys(resource.identity).0) {
+                                        return Err(DeviceError::InvalidRequest);
+                                    }
+                                    resource.id = Uuid::new_v4();
+                                    Ok(resource)
+                                })();
+                                match checked {
+                                    Err(DeviceError::ExcludedResource) => None,
+                                    other => Some(other),
                                 }
-                                resource.id = Uuid::new_v4();
-                                Ok(resource)
                             })
                             .collect::<Result<Vec<_>, DeviceError>>()
                             .map(Arc::new)
@@ -1015,6 +1014,7 @@ impl DeviceState {
     ) -> Result<Vec<u8>, DeviceError> {
         let result = std::panic::catch_unwind(|| {
             let resource = work.resource.as_ref().ok_or(DeviceError::UnknownFile)?;
+            discovery::check_file(&work.root, resource)?;
             let start = std::time::Instant::now();
             let bytes = read::read(
                 &work.root,
@@ -1134,40 +1134,68 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn library_file_rescan_reads_only_the_tracked_nested_file() {
-        use crate::persistence::library::{FileLocator, Reopen};
+        use crate::persistence::{Store, library::FileAccess};
 
         let base = std::path::Path::new("/private/tmp").join(format!("movroot-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(base.join("Nested")).unwrap();
-        std::fs::write(base.join("Nested/chosen.txt"), "fixture").unwrap();
-        std::fs::write(base.join("sibling.txt"), "sibling").unwrap();
-        let root = Root::open(&base).unwrap();
-        let (_, resources) =
-            discovery::scan(&root, &AtomicBool::new(false), Default::default(), None).unwrap();
-        let chosen = resources
-            .iter()
-            .find(|file| file.name == "chosen.txt")
-            .unwrap();
-        let locator = FileLocator {
-            source: Reopen {
-                locator: base.to_str().unwrap().into(),
-                root: root.persistent_key().unwrap(),
-                object: catalog_keys(chosen.identity).0,
-                leaf: Some("chosen.txt".into()),
-            },
-            parents: chosen.parents.clone(),
-            proofs: chosen.parent_proofs.clone(),
-        };
+        let folder = base.join("workspace");
+        std::fs::create_dir_all(folder.join("Nested")).unwrap();
+        std::fs::write(folder.join("Nested/chosen.txt"), "fixture").unwrap();
+        std::fs::write(folder.join("sibling.txt"), "sibling").unwrap();
+        let storage = Store::start(&base.join("catalog"));
+        let store = storage.as_ref().unwrap();
         let state = DeviceState::default();
         state.page_ready();
+        let Selection::Selected { scope } = state
+            .finish_picker(state.begin_picker().unwrap(), Some(folder))
+            .unwrap()
+        else {
+            panic!("expected the folder to be selected");
+        };
+        let work = state
+            .start(&scope.scope_id.to_string(), 1, None)
+            .unwrap()
+            .unwrap();
+        state.discover_and_reconcile(work, Some(&storage)).unwrap();
+        let registration = state.library_registration(scope.scope_id).unwrap();
+        let row = |query: &str| {
+            let page =
+                tauri::async_runtime::block_on(store.library_files(query.into(), None, 0, 5))
+                    .unwrap();
+            serde_json::to_value(page).unwrap()["rows"][0].clone()
+        };
+        let before = row("chosen");
+        let sibling = row("sibling");
+        let id = before["id"].as_str().unwrap().to_owned();
+        assert!(matches!(
+            tauri::async_runtime::block_on(store.library_file_locator(id.clone())).unwrap(),
+            Some(FileAccess::Unregistered)
+        ));
+        tauri::async_runtime::block_on(store.register_library_source(registration)).unwrap();
+        let Some(FileAccess::Registered(locator)) =
+            tauri::async_runtime::block_on(store.library_file_locator(id)).unwrap()
+        else {
+            panic!("expected registered authorization");
+        };
         let Selection::Selected { scope } = state.reopen_library_file(locator).unwrap() else {
             panic!("expected the tracked file to be selected");
         };
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        let work = state
+            .start(&scope.scope_id.to_string(), 1, None)
+            .unwrap()
+            .unwrap();
         let listing =
-            serde_json::to_value(state.discover(&scope.scope_id.to_string(), 1).unwrap()).unwrap();
+            serde_json::to_value(state.discover_and_reconcile(work, Some(&storage)).unwrap())
+                .unwrap();
         let files = listing["files"].as_array().unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0]["displayName"], "chosen.txt");
         assert_eq!(files[0]["parentPath"], serde_json::json!(["Nested"]));
+        let after = row("chosen");
+        assert_eq!(after["version"], before["version"]);
+        assert!(after["lastScan"].as_i64().unwrap() > before["lastScan"].as_i64().unwrap());
+        assert_eq!(row("sibling")["lastScan"], sibling["lastScan"]);
+        drop(storage);
         std::fs::remove_dir_all(base).unwrap();
     }
 
@@ -1404,6 +1432,7 @@ mod tests {
             "Outer/Nested/same.txt",
             ".git/ignored.txt",
             ".Hidden/note.txt",
+            "Outer/Nested/.secret.txt",
             "node_modules/lib/generated.txt",
             "project/Cargo.toml",
             "project/target/debug/generated.txt",
@@ -1427,7 +1456,7 @@ mod tests {
         let listing = serde_json::to_value(state.discover(&scope_id, 1).unwrap()).unwrap();
         let files = listing["files"].as_array().unwrap();
         let dirs = listing["directories"].as_array().unwrap();
-        assert_eq!(files.len(), 6);
+        assert_eq!(files.len(), 5);
         let duplicates = files
             .iter()
             .filter(|file| file["displayName"] == "same.txt")
@@ -1440,7 +1469,8 @@ mod tests {
         );
         assert_eq!(listing["status"], "complete");
         assert!(!dirs.iter().any(|row| {
-            [".git", "node_modules", "__pycache__"].contains(&row["name"].as_str().unwrap())
+            [".git", ".Hidden", "node_modules", "__pycache__"]
+                .contains(&row["name"].as_str().unwrap())
         }));
         assert!(
             files
@@ -1457,12 +1487,108 @@ mod tests {
                 .iter()
                 .any(|row| row["parentPath"] == serde_json::json!(["Outer", "Nested"]))
         );
-        assert!(
-            files
-                .iter()
-                .any(|row| row["parentPath"] == serde_json::json!([".Hidden"]))
-        );
+        assert!(files.iter().all(|row| row["displayName"] != ".secret.txt"));
         std::fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn hidden_files_and_renamed_hidden_ancestors_leave_the_active_catalog() {
+        use crate::persistence::Store;
+
+        #[cfg(target_os = "macos")]
+        let temp = std::path::PathBuf::from("/private/tmp");
+        #[cfg(windows)]
+        let temp = std::env::temp_dir();
+        let base = temp.join(format!("movroot-hidden-{}", Uuid::new_v4()));
+        let folder = base.join("workspace");
+        std::fs::create_dir_all(folder.join("Visible/Deep")).unwrap();
+        std::fs::create_dir_all(folder.join("Native/Deep")).unwrap();
+        for name in [
+            "keep.txt",
+            "Visible/Deep/dot-child.txt",
+            "Native/Deep/flag-child.txt",
+            "flag-file.txt",
+        ] {
+            std::fs::write(folder.join(name), "test fixture").unwrap();
+        }
+        let storage = Store::start(&base.join("catalog"));
+        let state = DeviceState::default();
+        state.page_ready();
+        let Selection::Selected { scope } = state
+            .finish_picker(state.begin_picker().unwrap(), Some(folder.clone()))
+            .unwrap()
+        else {
+            panic!("expected a folder grant");
+        };
+        let scan = |request| {
+            let work = state
+                .start(&scope.scope_id.to_string(), request, None)
+                .unwrap()
+                .unwrap();
+            state.discover_and_reconcile(work, Some(&storage)).unwrap()
+        };
+        let first = scan(1);
+        assert_eq!(first.file_count, Some(4));
+        let old_selected = state
+            .listing_files(scope.scope_id, first.generation.unwrap())
+            .unwrap();
+        let (_, sources) = state
+            .scoped_selection(scope.scope_id, first.generation.unwrap(), &old_selected)
+            .unwrap();
+        let flag = sources
+            .iter()
+            .find(|source| source.name() == "flag-file.txt")
+            .unwrap();
+        std::fs::rename(folder.join("Visible"), folder.join(".Hidden")).unwrap();
+        for name in ["Native", "flag-file.txt"] {
+            #[cfg(target_os = "macos")]
+            let hidden = std::process::Command::new("/usr/bin/chflags")
+                .arg("hidden")
+                .arg(folder.join(name))
+                .status()
+                .unwrap();
+            #[cfg(windows)]
+            let hidden = std::process::Command::new("attrib.exe")
+                .arg("+H")
+                .arg(folder.join(name))
+                .status()
+                .unwrap();
+            assert!(hidden.success());
+        }
+        assert_eq!(flag.digest(), Err(DeviceError::ExcludedResource));
+        assert!(matches!(
+            flag.prepare_for_run(preparation::ImageMode::Prepared, &AtomicBool::new(false)),
+            Err(DeviceError::ExcludedResource)
+        ));
+
+        let second = scan(2);
+        assert_eq!(second.file_count, Some(1));
+        assert_eq!(
+            serde_json::to_value(&second.files[0]).unwrap()["displayName"],
+            "keep.txt"
+        );
+        let counts = tauri::async_runtime::block_on(storage.as_ref().unwrap().read(|db| {
+            Ok(db.query_row(
+                "SELECT (SELECT count(*) FROM files WHERE removed_at IS NULL),
+                 (SELECT count(*) FROM files), (SELECT count(*) FROM discovery_run_files)",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )?)
+        }))
+        .unwrap();
+        assert_eq!(counts, (1, 4, 5));
+        assert!(folder.join(".Hidden/Deep/dot-child.txt").is_file());
+        assert!(folder.join("Native/Deep/flag-child.txt").is_file());
+        assert!(folder.join("flag-file.txt").is_file());
+        drop(storage);
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[cfg(any(target_os = "macos", windows))]

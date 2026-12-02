@@ -34,6 +34,11 @@ test("passes the full ordered selection and retries a lost start with the same r
       files,
       "prepared",
       250_000_000,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      true,
     ),
   ).resolves.toEqual(binding);
   expect(vi.mocked(invoke).mock.calls[1]).toEqual(
@@ -44,6 +49,7 @@ test("passes the full ordered selection and retries a lost start with the same r
       fileIds: files,
       listingGeneration: binding.listingGeneration,
       budgetNanos: 250_000_000,
+      freshScan: true,
     }),
   });
 });

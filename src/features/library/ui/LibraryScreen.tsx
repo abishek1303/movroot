@@ -122,8 +122,9 @@ export function LibraryScreen({
     return () => document.removeEventListener("pointerdown", dismiss);
   }, [active]);
 
-  async function rescan(automatic = false) {
-    if (operation.current) return;
+  async function rescan(automaticSignal?: AbortSignal) {
+    if (operation.current || automaticSignal?.aborted) return;
+    const automatic = automaticSignal !== undefined;
     const release = beginOperation();
     if (!release) {
       if (!automatic)
@@ -131,6 +132,8 @@ export function LibraryScreen({
       return false;
     }
     const controller = new AbortController();
+    const pause = () => controller.abort();
+    automaticSignal?.addEventListener("abort", pause, { once: true });
     operation.current = controller;
     setCanCancel(true);
     setBusy(true);
@@ -200,6 +203,7 @@ export function LibraryScreen({
     } catch {
       if (!automatic) setNotice("Could not rescan the Library.");
     } finally {
+      automaticSignal?.removeEventListener("abort", pause);
       release();
       operation.current = null;
       setCanCancel(false);
@@ -210,30 +214,40 @@ export function LibraryScreen({
   }
 
   const queued = useRef(false);
-  const poll = useEffectEvent(async (periodic: boolean) => {
-    if (periodic) {
-      void port.refreshWatch().catch(() => {});
-      queued.current = true;
-    }
-    try {
-      if (!periodic && (await port.changed())) queued.current = true;
-      if (!queued.current || operation.current) return;
-      queued.current = false;
-      if (!(await rescan(true))) queued.current = true;
-    } catch {
-      // Periodic reconciliation also runs on hosts that cannot watch the source.
-    }
-  });
+  const poll = useEffectEvent(
+    async (periodic: boolean, signal: AbortSignal) => {
+      if (periodic) {
+        void port.refreshWatch().catch(() => {});
+        queued.current = true;
+      }
+      try {
+        if (!periodic && (await port.changed())) queued.current = true;
+        if (signal.aborted || !queued.current || operation.current) return;
+        queued.current = false;
+        if (!(await rescan(signal))) queued.current = true;
+      } catch {
+        // Periodic reconciliation also runs on hosts that cannot watch the source.
+      }
+    },
+  );
   useEffect(() => {
     if (!automaticSync) return;
-    const startup = window.setTimeout(() => void poll(true), 5000);
-    const interval = window.setInterval(() => void poll(true), 5 * 60 * 1000);
-    const notifications = window.setInterval(() => void poll(false), 2500);
+    const controller = new AbortController();
+    const { signal } = controller;
+    const startup = window.setTimeout(() => void poll(true, signal), 5000);
+    const interval = window.setInterval(
+      () => void poll(true, signal),
+      5 * 60 * 1000,
+    );
+    const notifications = window.setInterval(
+      () => void poll(false, signal),
+      2500,
+    );
     return () => {
       window.clearTimeout(startup);
       window.clearInterval(interval);
       window.clearInterval(notifications);
-      operation.current?.abort();
+      controller.abort();
     };
   }, [automaticSync]);
   useEffect(() => {
@@ -305,10 +319,6 @@ export function LibraryScreen({
 
   async function rescanFile(file: FileRow) {
     if (operation.current) return;
-    if (file.sources.length === 0) {
-      requestAdd(false, file.workspace);
-      return;
-    }
     const release = beginOperation();
     if (!release) {
       setNotice("Finish the current source operation and try again.");
@@ -333,10 +343,18 @@ export function LibraryScreen({
       if (outcome.issue || outcome.ready === 0)
         setRowScan({ id: file.id, status: "Rescan incomplete" });
       else setRowScan(undefined);
-    } catch {
-      if (!controller.signal.aborted)
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      if (error === "sourceAccessRequired") {
+        setRowScan(undefined);
+        requestAdd(false, file.workspace);
+      } else if (error === "excludedResource") {
+        setRowScan(undefined);
+      } else {
         setRowScan({ id: file.id, status: "Rescan failed" });
+      }
     } finally {
+      if (controller.signal.aborted) setRowScan(undefined);
       release();
       operation.current = null;
       setCanCancel(false);
@@ -540,9 +558,18 @@ export function LibraryScreen({
                       }
                       aria-label={`Rescan ${file.name}`}
                       disabled={busy}
+                      aria-busy={status === "Rescanning…"}
                       onClick={() => void rescanFile(file)}
                     >
-                      <RefreshCw size={16} aria-hidden="true" />
+                      <RefreshCw
+                        className={
+                          status === "Rescanning…"
+                            ? "workflow-spinner"
+                            : undefined
+                        }
+                        size={16}
+                        aria-hidden="true"
+                      />
                     </button>
                   </td>
                 </tr>

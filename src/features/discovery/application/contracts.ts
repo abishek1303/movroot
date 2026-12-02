@@ -22,6 +22,7 @@ export const deviceErrorSchema = z.enum([
   "unknownFile",
   "limitExceeded",
   "resourceChanged",
+  "excludedResource",
   "decodeFailed",
   "pdfEncrypted",
 ]);

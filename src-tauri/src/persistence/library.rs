@@ -108,6 +108,11 @@ pub(crate) struct FileLocator {
     pub proofs: Vec<Vec<u8>>,
 }
 
+pub(crate) enum FileAccess {
+    Unregistered,
+    Registered(FileLocator),
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SourceRow {
@@ -255,26 +260,54 @@ impl Store {
         .await
     }
 
-    pub(crate) async fn library_file_locator(&self, id: String) -> Result<Option<FileLocator>> {
+    pub(crate) async fn library_file_locator(&self, id: String) -> Result<Option<FileAccess>> {
         self.read(move |db| {
             Ok(db.query_row(
                 &format!("SELECT s.locator,w.root_key,f.object_key,f.name_key,f.parent_path_json,f.parent_proofs_json
                  FROM files f JOIN workspaces w ON w.id=f.workspace_id
-                 JOIN library_sources s ON s.workspace_id=w.id AND s.removed_at IS NULL
+                 LEFT JOIN library_sources s ON s.workspace_id=w.id AND s.removed_at IS NULL
                    AND (length(s.object_key)=0 OR s.object_key=f.object_key)
                  WHERE f.id=?1 AND f.removed_at IS NULL AND {VISIBLE}
                  ORDER BY length(s.object_key),s.id LIMIT 1"),
                 [id], |row| {
+                    let Some(locator) = row.get::<_, Option<String>>(0)? else {
+                        return Ok(FileAccess::Unregistered);
+                    };
                     let key: Vec<u8> = row.get(3)?;
                     let leaf = crate::device::search::file_leaf(&key)
                         .map_err(|_| rusqlite::Error::InvalidQuery)?;
-                    Ok(FileLocator {
-                        source: Reopen { locator: row.get(0)?, root: row.get(1)?, object: row.get(2)?, leaf: Some(leaf) },
+                    Ok(FileAccess::Registered(FileLocator {
+                        source: Reopen { locator, root: row.get(1)?, object: row.get(2)?, leaf: Some(leaf) },
                         parents: decode_json(row.get(4)?)?, proofs: decode_json(row.get(5)?)?,
-                    })
+                    }))
                 },
             ).optional()?)
         }).await
+    }
+
+    pub(crate) async fn hide_library_file(&self, id: String) -> Result<()> {
+        self.write(move |db| {
+            db.execute(
+                "UPDATE files SET removed_at=?2 WHERE id=?1 AND removed_at IS NULL",
+                params![id, now()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub(crate) async fn hide_library_source_files(&self, id: String) -> Result<()> {
+        self.write(move |db| {
+            db.execute(
+                "UPDATE files SET removed_at=?2 WHERE removed_at IS NULL AND EXISTS (
+                SELECT 1 FROM library_sources s WHERE s.id=?1 AND s.removed_at IS NULL
+                  AND s.workspace_id=files.workspace_id
+                  AND (length(s.object_key)=0 OR s.object_key=files.object_key))",
+                params![id, now()],
+            )?;
+            Ok(())
+        })
+        .await
     }
 
     pub(crate) async fn library_files(
@@ -394,6 +427,59 @@ impl Store {
 mod tests {
     use super::*;
     use crate::persistence::{search::tests::populated_v10, tests::Directory};
+
+    #[test]
+    fn upgrade_hides_legacy_catalog_rows_from_library_and_search_without_erasing_history() {
+        tauri::async_runtime::block_on(async {
+            let directory = Directory::new();
+            populated_v10(&directory.0, 4, Vec::new());
+            {
+                let mut db =
+                    rusqlite::Connection::open(directory.0.join("movroot.sqlite3")).unwrap();
+                crate::persistence::migrate(&mut db, &crate::persistence::MIGRATIONS[..15])
+                    .unwrap();
+                db.execute_batch("UPDATE files SET display_name='.env' WHERE display_name='record-00000.txt';
+                    UPDATE files SET parent_path_json='[\"Folder\",\".nested\"]' WHERE display_name='record-00001.txt';
+                    UPDATE files SET parent_path_json='[\"node_modules\",\"lib\"]' WHERE display_name='record-00002.txt';").unwrap();
+            }
+            let store = Store::start(&directory.0).unwrap();
+            let library = store
+                .library_files(String::new(), None, 0, 50)
+                .await
+                .unwrap();
+            assert_eq!(library.count, 1);
+            assert_eq!(library.rows[0].name, "record-00003.txt");
+            let candidates = store
+                .search_candidates(None, "engineering checklist")
+                .await
+                .unwrap();
+            assert_eq!(
+                candidates
+                    .iter()
+                    .map(|item| item.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["record-00003.txt"]
+            );
+            let counts = store
+                .read(|db| {
+                    Ok(db.query_row(
+                        "SELECT (SELECT count(*) FROM files),
+                     (SELECT count(*) FROM file_versions), (SELECT count(*) FROM analysis_results)",
+                        [],
+                        |row| {
+                            Ok((
+                                row.get::<_, i64>(0)?,
+                                row.get::<_, i64>(1)?,
+                                row.get::<_, i64>(2)?,
+                            ))
+                        },
+                    )?)
+                })
+                .await
+                .unwrap();
+            assert_eq!(counts, (4, 4, 4));
+        });
+    }
 
     #[test]
     fn upgrade_pages_existing_catalog_and_revocation_preserves_data() {

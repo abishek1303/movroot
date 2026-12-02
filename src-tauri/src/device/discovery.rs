@@ -15,10 +15,12 @@ pub(super) enum Entry {
         name: OsString,
         size: Option<u64>,
         identity: super::Identity,
+        hidden: bool,
     },
     Directory {
         name: OsString,
         opaque: bool,
+        hidden: bool,
     },
     Skipped,
     Unavailable,
@@ -187,13 +189,20 @@ pub(super) fn discovery_parent(
     }
     let mut parent: Option<Root> = None;
     for (name, proof) in path.iter().zip(proofs) {
+        let current = parent.as_ref().unwrap_or(root);
+        if excluded_directory(current, name) {
+            return Err(DeviceError::ExcludedResource);
+        }
         if name.len() > 96
             || !crate::organization::model::valid_component(name)
             || opaque_name(name)
         {
             return Err(DeviceError::InvalidRequest);
         }
-        let child = parent.as_ref().unwrap_or(root).discovery_child(name)?;
+        let child = current.discovery_child(name)?;
+        if child.hidden()? {
+            return Err(DeviceError::ExcludedResource);
+        }
         if child.persistent_key()? != *proof {
             return Err(DeviceError::ResourceChanged);
         }
@@ -202,51 +211,65 @@ pub(super) fn discovery_parent(
     parent.ok_or(DeviceError::UnknownFile)
 }
 
-fn os_metadata(name: &std::ffi::OsStr) -> bool {
-    name.to_str().is_some_and(|name| {
-        name.starts_with("._")
-            || [
-                ".DS_Store",
-                ".git",
-                "Thumbs.db",
-                "ehthumbs.db",
-                "Desktop.ini",
-                ".localized",
-                "Icon\r",
-            ]
-            .iter()
-            .any(|ignored| name.eq_ignore_ascii_case(ignored))
-    })
+pub(super) fn dot_name(name: &std::ffi::OsStr) -> bool {
+    name.as_encoded_bytes().first() == Some(&b'.')
+}
+
+pub(super) fn dot_path(path: &std::path::Path) -> bool {
+    path.components()
+        .any(|part| matches!(part, std::path::Component::Normal(name) if dot_name(name)))
+}
+
+fn excluded_file(name: &std::ffi::OsStr) -> bool {
+    dot_name(name)
+        || name.to_str().is_some_and(|name| {
+            ["Thumbs.db", "ehthumbs.db", "Desktop.ini", "Icon\r"]
+                .iter()
+                .any(|ignored| name.eq_ignore_ascii_case(ignored))
+        })
 }
 
 // These names identify generated or system-managed directories. The selected
 // root itself is always scanned, and generic names such as build and dist
 // remain eligible. A target directory needs a sibling Rust manifest.
-fn generated_directory(directory: &Root, name: &str) -> bool {
-    [
-        ".git",
-        "node_modules",
-        ".next",
-        ".nuxt",
-        ".svelte-kit",
-        ".turbo",
-        ".gradle",
-        "__pycache__",
-        ".pytest_cache",
-        ".mypy_cache",
-        ".ruff_cache",
-        ".Spotlight-V100",
-        ".fseventsd",
-        ".Trashes",
-        "$RECYCLE.BIN",
-        "System Volume Information",
-    ]
-    .iter()
-    .any(|ignored| name.eq_ignore_ascii_case(ignored))
+fn excluded_directory(directory: &Root, name: &str) -> bool {
+    name.starts_with('.')
+        || [
+            "node_modules",
+            "__pycache__",
+            "$RECYCLE.BIN",
+            "System Volume Information",
+        ]
+        .iter()
+        .any(|ignored| name.eq_ignore_ascii_case(ignored))
         || (name.eq_ignore_ascii_case("target")
             && directory
                 .mutation_resource("Cargo.toml")
                 .is_ok_and(|file| file.is_some()))
+}
+
+pub(super) fn eligible_parent(
+    root: &Root,
+    parents: &[String],
+    proofs: &[Vec<u8>],
+    name: &std::ffi::OsStr,
+) -> Result<Option<Root>, DeviceError> {
+    if excluded_file(name) || root.hidden()? {
+        return Err(DeviceError::ExcludedResource);
+    }
+    let parent = if parents.is_empty() && proofs.is_empty() {
+        None
+    } else {
+        Some(discovery_parent(root, parents, proofs)?)
+    };
+    if parent.as_ref().unwrap_or(root).file_hidden(name)? {
+        return Err(DeviceError::ExcludedResource);
+    }
+    Ok(parent)
+}
+
+pub(super) fn check_file(root: &Root, file: &Resource) -> Result<(), DeviceError> {
+    eligible_parent(root, &file.parents, &file.parent_proofs, &file.name).map(|_| ())
 }
 
 pub(super) fn scan(
@@ -278,6 +301,12 @@ pub(super) fn scan(
         last: std::time::Instant::now(),
     };
 
+    if root.hidden()? {
+        result
+            .missing_tracked
+            .extend(tracked.into_iter().map(|item| item.object));
+        return Ok((result, Vec::new()));
+    }
     let root_id = Uuid::new_v4();
     result.directories.push(DirectoryMetadata {
         id: root_id,
@@ -293,6 +322,7 @@ pub(super) fn scan(
         tracked.iter().map(|item| item.parents.as_slice()).collect();
     let mut inspected = std::collections::HashMap::new();
     let mut omitted = std::collections::HashSet::new();
+    let mut omitted_proofs = std::collections::HashSet::new();
     while let Some((id, parents, proofs)) = pending.pop() {
         if cancelled.load(Ordering::Acquire) {
             break;
@@ -302,6 +332,10 @@ pub(super) fn scan(
         } else {
             match discovery_parent(root, &parents, &proofs) {
                 Ok(parent) => Some(parent),
+                Err(DeviceError::ExcludedResource) => {
+                    omitted.insert(parents);
+                    continue;
+                }
                 Err(_) => {
                     result.unavailable += 1;
                     continue;
@@ -319,12 +353,14 @@ pub(super) fn scan(
                     name,
                     size,
                     identity,
+                    hidden,
                 } => {
+                    if hidden || excluded_file(&name) {
+                        result.missing_tracked.push(super::catalog_keys(identity).0);
+                        return true;
+                    }
                     if records_absence {
                         seen_objects.insert(super::catalog_keys(identity).0);
-                    }
-                    if os_metadata(&name) {
-                        return true;
                     }
                     let resource = Resource {
                         id: Uuid::new_v4(),
@@ -338,14 +374,27 @@ pub(super) fn scan(
                     metadata.parent_id = Some(id);
                     entries.push((metadata, resource));
                 }
-                Entry::Directory { name, opaque } => {
+                Entry::Directory {
+                    name,
+                    opaque,
+                    hidden,
+                } => {
                     if let Some(name) = name
                         .to_str()
-                        .filter(|name| generated_directory(directory, name))
+                        .filter(|name| hidden || excluded_directory(directory, name))
                     {
                         let mut path = parents.clone();
                         path.push(name.to_owned());
                         omitted.insert(path);
+                        if let Ok(proof) = directory
+                            .discovery_child(name)
+                            .and_then(|root| root.persistent_key())
+                        {
+                            omitted_proofs.insert(proof);
+                        }
+                        return true;
+                    }
+                    if hidden || dot_name(&name) {
                         return true;
                     }
                     let child_id = Uuid::new_v4();
@@ -431,9 +480,16 @@ pub(super) fn scan(
     // Tracked locations still require explicit evidence when their directory was
     // not fully walked, such as a directory beyond the current scan boundary.
     for item in tracked {
-        if observed.contains(&item.object)
-            || (1..=item.parents.len()).any(|depth| omitted.contains(&item.parents[..depth]))
+        if observed.contains(&item.object) {
+            continue;
+        }
+        if (1..=item.parents.len()).any(|depth| omitted.contains(&item.parents[..depth]))
+            || item
+                .proofs
+                .iter()
+                .any(|proof| omitted_proofs.contains(proof))
         {
+            result.missing_tracked.push(item.object);
             continue;
         }
         if cancelled.load(Ordering::Acquire) {
@@ -519,8 +575,18 @@ pub(super) fn scan_picked(
             return (Discovery::cancelled(), Vec::new());
         }
         result.examined += 1;
-        if os_metadata(&file.name) {
-            continue;
+        match check_file(root, file) {
+            Ok(()) => {}
+            Err(DeviceError::ExcludedResource) => {
+                result
+                    .missing_tracked
+                    .push(super::catalog_keys(file.identity).0);
+                continue;
+            }
+            Err(_) => {
+                result.unavailable += 1;
+                continue;
+            }
         }
         if root.open_file(file).is_ok() {
             result.files.push(describe(file));

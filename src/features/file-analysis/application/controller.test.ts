@@ -7,6 +7,54 @@ import { semanticAnalysis } from "./contracts";
 import { createAnalysisController } from "./controller";
 import { createFileAnalysis, type AnalysisRunPort } from "./run";
 
+test("a fresh start that cannot get the scheduler reports busy without an interrupted run", async () => {
+  vi.useFakeTimers();
+  try {
+    const scheduler: AnalysisRunPort = {
+      start: vi.fn().mockRejectedValue("busy"),
+      updates: vi.fn(),
+      validate: vi.fn(),
+      cancel: vi.fn(),
+      detail: vi.fn(),
+      continuation: vi.fn(),
+    };
+    const observer = {
+      started: vi.fn(),
+      stage: vi.fn(),
+      running: vi.fn(),
+      progress: vi.fn(),
+      finished: vi.fn(),
+      idle: vi.fn(),
+    };
+    const running = createAnalysisController(
+      createFileAnalysis(scheduler),
+    ).start(
+      {
+        scope: scopeIdSchema.parse("scope"),
+        generation: "9d981d9a-1f09-4d92-ab11-3bd69a695e60",
+        ids: [fileIdSchema.parse("file")],
+        freshScan: true,
+        budget: 250_000_000,
+        imageMode: "prepared",
+        resetSignal: new AbortController().signal,
+      },
+      observer,
+    );
+    await vi.runAllTimersAsync();
+    await running;
+    expect(observer.finished).toHaveBeenCalledExactlyOnceWith({
+      cancelled: false,
+      interrupted: false,
+      failure: "busy",
+      message: "",
+    });
+    expect(scheduler.updates).not.toHaveBeenCalled();
+    expect(scheduler.continuation).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 test("Analyze waits for a busy scheduler and submits a staged verdict before observing durable success", async () => {
   vi.useFakeTimers();
   try {
@@ -113,6 +161,7 @@ test("Analyze waits for a busy scheduler and submits a staged verdict before obs
       undefined,
       undefined,
       expect.any(AbortSignal),
+      undefined,
     );
     expect(scheduler.validate).toHaveBeenCalledExactlyOnceWith(binding, [
       { receipt, accepted: true },

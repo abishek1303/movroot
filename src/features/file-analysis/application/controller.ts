@@ -22,6 +22,7 @@ interface Submission {
   retryIds?: FileId[];
   ids: FileId[];
   wholeSource?: boolean;
+  freshScan?: boolean;
   imageMode: ImageMode;
   budget: number;
   resetSignal: AbortSignal;
@@ -97,6 +98,7 @@ export function createAnalysisController(analysis: FileAnalysis) {
                 submission.retryIds,
                 submission.wholeSource || undefined,
                 signal,
+                submission.freshScan || undefined,
               );
               break;
             } catch (error) {
@@ -240,16 +242,13 @@ export function createAnalysisController(analysis: FileAnalysis) {
           }
         } catch (error) {
           if (!signal.aborted) {
-            const failure = failureSchema.safeParse({ code: error });
+            const failure = failureSchema.safeParse({
+              code: error === "scopeInactive" ? "staleSession" : error,
+            });
             observer.finished({
               cancelled: false,
-              interrupted:
-                error === "scopeInactive" ||
-                error === "busy" ||
-                binding !== undefined,
-              ...(failure.success && failure.data.code !== "busy"
-                ? { failure: failure.data.code }
-                : {}),
+              interrupted: binding !== undefined,
+              ...(failure.success ? { failure: failure.data.code } : {}),
               message: "",
             });
           }

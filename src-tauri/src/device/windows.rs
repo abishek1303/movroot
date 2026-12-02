@@ -235,6 +235,15 @@ impl Root {
 pub(super) type Identity = ([u8; 16], i64, i64, i64, i64);
 
 impl Root {
+    pub(super) fn hidden(&self) -> Result<bool, DeviceError> {
+        Ok(attributes(&self._handle)? & fs::FILE_ATTRIBUTE_HIDDEN != 0)
+    }
+
+    pub(super) fn file_hidden(&self, name: &OsStr) -> Result<bool, DeviceError> {
+        let handle = open_component_checked(&self._handle, name, fs::FILE_READ_ATTRIBUTES, true)?;
+        Ok(attributes(&handle)? & fs::FILE_ATTRIBUTE_HIDDEN != 0)
+    }
+
     pub(super) fn visit(
         &self,
         running: &mut impl FnMut() -> bool,
@@ -302,6 +311,7 @@ impl Root {
                         Entry::Directory {
                             name: std::ffi::OsString::from_wide(name),
                             opaque: record.FileAttributes & REJECTED_ATTRIBUTES != 0,
+                            hidden: record.FileAttributes & fs::FILE_ATTRIBUTE_HIDDEN != 0,
                         }
                     } else if record.FileAttributes & REJECTED_ATTRIBUTES != 0 {
                         Entry::Skipped
@@ -309,6 +319,7 @@ impl Root {
                         Entry::File {
                             name: std::ffi::OsString::from_wide(name),
                             size: record.EndOfFile.try_into().ok(),
+                            hidden: record.FileAttributes & fs::FILE_ATTRIBUTE_HIDDEN != 0,
                             identity: (
                                 record.FileId.Identifier,
                                 record.ChangeTime,

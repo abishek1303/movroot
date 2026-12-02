@@ -397,6 +397,7 @@ struct Context {
     inference: State,
     provider: Arc<dyn Provider>,
     resolve_key: fn() -> Result<String, crate::inference::Failure>,
+    fresh_scan: bool,
 }
 
 pub(crate) async fn coordinate(
@@ -410,12 +411,14 @@ pub(crate) async fn coordinate(
     budget: i64,
     parent: Option<Uuid>,
     retry_ids: std::collections::HashSet<Uuid>,
+    fresh_scan: bool,
 ) {
     let context = Context {
         device,
         inference: window.state::<State>().inner().clone(),
         provider: Arc::new(Meta(window.state::<reqwest::Client>().inner().clone())),
         resolve_key: super::resolve_file_key,
+        fresh_scan,
     };
     run(
         context, active, store, sources, mode, budget, parent, retry_ids,
@@ -528,7 +531,14 @@ async fn coordinate_inner(
     active.admit(context, || ()).map_err(|_| "revoked")?;
     store
         .begin_run_bound(run_record(
-            active, store, workspace, mode, budget, parent, pending,
+            active,
+            store,
+            workspace,
+            mode,
+            budget,
+            parent,
+            pending,
+            context.fresh_scan,
         ))
         .await
         .map_err(|_| "persistenceUnavailable")?;
@@ -751,40 +761,43 @@ impl Workers {
         row.entry = Some(
             json!({"fileId":id,"name":source.name(),"extension":source.extension(),"status":"ready","format":prepared.format,"coverage":prepared.coverage}),
         );
-        let database = self
-            .database
-            .acquire()
-            .await
-            .map_err(|_| "persistenceUnavailable")?;
-        let cached = self
-            .store
-            .lookup(crate::persistence::results::Lookup {
-                workspace: source.workspace.clone(),
-                object: source.object.clone(),
-                stamp: source.stamp.clone(),
-                image_representation: ledger.representation,
-                provider: file::PROVIDER,
-                model: &file::CONFIG.model,
-                schema: &file::CONFIG.name,
-                pipeline: file::CONFIG.pipeline_revision,
-                receipt: None,
-            })
-            .await
-            .map_err(|_| "persistenceUnavailable")?;
-        let cached = match cached {
-            Some(cached) => Some(cached),
-            None => self
-                .store
-                .compatible_prior_result(
-                    ledger.version.clone(),
-                    digest,
-                    ledger.representation,
-                    prepared.format,
-                )
+        let cached = if self.context.fresh_scan {
+            None
+        } else {
+            let _database = self
+                .database
+                .acquire()
                 .await
-                .map_err(|_| "persistenceUnavailable")?,
+                .map_err(|_| "persistenceUnavailable")?;
+            let cached = self
+                .store
+                .lookup(crate::persistence::results::Lookup {
+                    workspace: source.workspace.clone(),
+                    object: source.object.clone(),
+                    stamp: source.stamp.clone(),
+                    image_representation: ledger.representation,
+                    provider: file::PROVIDER,
+                    model: &file::CONFIG.model,
+                    schema: &file::CONFIG.name,
+                    pipeline: file::CONFIG.pipeline_revision,
+                    receipt: None,
+                })
+                .await
+                .map_err(|_| "persistenceUnavailable")?;
+            match cached {
+                Some(cached) => Some(cached),
+                None => self
+                    .store
+                    .compatible_prior_result(
+                        ledger.version.clone(),
+                        digest,
+                        ledger.representation,
+                        prepared.format,
+                    )
+                    .await
+                    .map_err(|_| "persistenceUnavailable")?,
+            }
         };
-        drop(database);
         if let Some(cached) = cached.filter(|cached| {
             cached.digest == digest
                 && cached.format == prepared.format
@@ -832,7 +845,12 @@ impl Workers {
             .map_err(|_| "persistenceUnavailable")?;
         let retry = self
             .store
-            .requires_retry(ledger.version.clone(), digest, ledger.representation)
+            .requires_retry(
+                ledger.version.clone(),
+                digest,
+                ledger.representation,
+                self.context.fresh_scan,
+            )
             .await
             .map_err(|_| "persistenceUnavailable")?;
         drop(database);
@@ -966,6 +984,7 @@ fn run_record(
     budget: i64,
     parent: Option<Uuid>,
     files: Vec<RunFile>,
+    fresh_scan: bool,
 ) -> Run {
     Run {
         id: active.binding.run_id,
@@ -983,6 +1002,7 @@ fn run_record(
         },
         parent,
         files,
+        fresh_scan,
     }
 }
 
@@ -1416,6 +1436,7 @@ mod tests {
                     semantic: semantic.clone(),
                 }),
                 resolve_key: || Ok("fixture".into()),
+                fresh_scan: false,
             };
             let task = tauri::async_runtime::spawn(run(
                 context,
@@ -1655,9 +1676,10 @@ mod tests {
                 inference,
                 provider: transport.clone(),
                 resolve_key: || Ok("synthetic".into()),
+                fresh_scan: false,
             };
             let mut published_while_slow = false;
-            for attempt in 1..=2 {
+            for attempt in 1..=3 {
                 let binding = if attempt == 1 {
                     binding
                 } else {
@@ -1671,7 +1693,10 @@ mod tests {
                     .unwrap()
                     .0;
                 let scheduled = tauri::async_runtime::spawn(run(
-                    context.clone(),
+                    Context {
+                        fresh_scan: attempt == 3,
+                        ..context.clone()
+                    },
                     active.clone(),
                     store.clone(),
                     sources.clone(),
@@ -1715,11 +1740,14 @@ mod tests {
                 assert_eq!(
                     packet
                         .counts
-                        .get(if attempt == 1 { "succeeded" } else { "reused" }),
+                        .get(if attempt == 2 { "reused" } else { "succeeded" }),
                     Some(&27)
                 );
                 assert_eq!(packet.counts.get("excluded"), Some(&4));
                 assert_eq!(packet.counts.get("failed"), Some(&1));
+                if attempt == 2 {
+                    assert_eq!(transport.calls.load(Ordering::Relaxed), 28);
+                }
                 assert!(packet.rows.iter().any(|row| {
                     row.entry
                         .as_ref()
@@ -1751,7 +1779,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            assert_eq!(reasons, 2);
+            assert_eq!(reasons, 3);
             assert!(published_while_slow);
             let peak = transport.peak.load(Ordering::Relaxed);
             eprintln!(
@@ -1761,12 +1789,26 @@ mod tests {
             assert!(peak >= 8);
             assert_eq!(
                 transport.calls.load(Ordering::Relaxed),
-                28,
-                "warm cache must not send extra requests"
+                55,
+                "fresh scan reanalyzes cached content but skips the unresolved attempt"
             );
             let usage = serde_json::to_value(store.usage_summary().await.unwrap()).unwrap();
-            assert_eq!(usage["estimated"], 27 * 40_000);
+            assert_eq!(usage["estimated"], 54 * 40_000);
             assert_eq!(usage["reserved"], super::super::POLICY.reserve);
+            let saved = store
+                .read(|db| {
+                    Ok(db.query_row(
+                        "SELECT count(*) FROM analysis_results WHERE state='published'",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    )?)
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                saved, 54,
+                "both published rounds remain available to History"
+            );
             drop(context);
             drop(store);
             let _ = std::fs::remove_dir_all(root);

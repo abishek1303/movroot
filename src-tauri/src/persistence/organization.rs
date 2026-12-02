@@ -116,7 +116,7 @@ impl Store {
                     "UPDATE organization_steps SET state='claimed',failure_code=NULL
                      WHERE run_id=?1 AND kind=?2 AND kind='direct' AND ordinal=?3
                        AND state='failed' AND failure_code=?4
-                       AND failure_code IN ('proposalFolderEvidence','proposalFolderDescription')
+                       AND failure_code IN ('proposalFolderEvidence','proposalFolderDescription','outputExhausted')
                        AND EXISTS (SELECT 1 FROM inference_attempts a
                            WHERE a.organization_step_id=organization_steps.id AND a.attempt_no=1
                              AND a.transport_state='failed' AND a.accounting_state='reconciled'

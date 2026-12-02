@@ -14,8 +14,17 @@
       {
         "label": "main",
         "title": "Movroot",
-        "width": 800,
-        "height": 600,
+        "width": 960,
+        "height": 640,
+        "minWidth": 360,
+        "minHeight": 400,
+        "center": true,
+        "fullscreen": false,
+        "maximized": false,
+        "decorations": true,
+        "resizable": true,
+        "minimizable": true,
+        "maximizable": true,
         "create": false
       }
     ],

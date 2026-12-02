@@ -6,7 +6,7 @@ Movroot uses `muse-ember-1.0` through the native HTTPS Responses client at `http
 
 Users create a project key in the [Meta Model API dashboard](https://dev.meta.ai/). The app checks the key with an authenticated request for `/v1/models/muse-ember-1.0` metadata before saving it. The check sends no file data or inference prompt. The native vault adapter stores the key in macOS Keychain or Windows Credential Manager. The renderer receives credential status and sanitized errors. The first-launch prompt and Settings mask the key by default and can reveal it during entry.
 
-The OS vault takes precedence. When the vault has no key, debug builds can fall back to `META_API_KEY` from the native process environment or the repository’s local `.env` file. Development-only synthetic diagnostics use fixed examples. Keep credentials out of source control, SQLite, renderer storage, and logs. [Credential resolver](../src-tauri/src/inference/credentials.rs) · [Native credential commands](../src-tauri/src/commands/inference.rs)
+The OS vault takes precedence. Movroot shares the first successful vault lookup in native process memory across startup, Settings and inference. Saving or removing a key in Movroot updates that lookup immediately. Restart Movroot after changing the entry directly in the OS vault. When the vault has no key, debug builds can fall back to `META_API_KEY` from the native process environment or the repository’s local `.env` file. Development-only synthetic diagnostics use fixed examples. Keep credentials out of source control, SQLite, renderer storage, and logs. [Credential resolver](../src-tauri/src/inference/credentials.rs) · [Native credential commands](../src-tauri/src/commands/inference.rs)
 
 ## Request profiles
 

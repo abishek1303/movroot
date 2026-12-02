@@ -87,6 +87,18 @@ fn identity(stat: &fs::Stat) -> Identity {
 }
 
 impl Root {
+    pub(super) fn hidden(&self) -> Result<bool, DeviceError> {
+        Ok(fs::fstat(&self._fd).map_err(io_error)?.st_flags & libc::UF_HIDDEN != 0)
+    }
+
+    pub(super) fn file_hidden(&self, name: &std::ffi::OsStr) -> Result<bool, DeviceError> {
+        match fs::statat(&self._fd, name, fs::AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => Ok(stat.st_flags & libc::UF_HIDDEN != 0),
+            Err(Errno::NOENT) => Err(DeviceError::UnknownFile),
+            Err(error) => Err(io_error(error)),
+        }
+    }
+
     pub(super) fn visit(
         &self,
         running: &mut impl FnMut() -> bool,
@@ -129,6 +141,7 @@ impl Root {
                         name: std::ffi::OsStr::from_bytes(name.to_bytes()).to_owned(),
                         size: stat.st_size.try_into().ok(),
                         identity: identity(&stat),
+                        hidden: stat.st_flags & libc::UF_HIDDEN != 0,
                     }
                 }
                 Ok(stat)
@@ -137,6 +150,7 @@ impl Root {
                     Entry::Directory {
                         name: std::ffi::OsStr::from_bytes(name.to_bytes()).to_owned(),
                         opaque: stat.st_dev != root_stat.st_dev || stat.st_flags & 0x4000_0000 != 0,
+                        hidden: stat.st_flags & libc::UF_HIDDEN != 0,
                     }
                 }
                 Ok(_) => Entry::Skipped,

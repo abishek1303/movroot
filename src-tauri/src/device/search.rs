@@ -1,4 +1,4 @@
-use super::{DeviceError, DeviceState, Grant, Resource, Root, catalog_keys, mutation, read};
+use super::{DeviceError, DeviceState, Grant, Resource, Root, catalog_keys, read};
 use crate::persistence::search::Evidence;
 use serde::{Deserialize, Serialize};
 use std::{path::Path, time::Instant};
@@ -20,7 +20,7 @@ pub(crate) enum Access {
 }
 
 struct Checked {
-    parent: Option<Box<Root>>,
+    parent: Option<Root>,
     resource: Resource,
 }
 
@@ -46,15 +46,13 @@ pub(crate) fn file_leaf(name_key: &[u8]) -> Result<String, DeviceError> {
 }
 
 fn checked(root: &Root, item: &Evidence) -> Result<Checked, DeviceError> {
-    let parent = if item.parents.is_empty() && item.proofs.is_empty() {
-        None
-    } else {
-        Some(mutation::tracked_parent(root, &item.parents, &item.proofs)?)
-    };
+    let name = leaf(item)?;
+    let parent =
+        super::discovery::eligible_parent(root, &item.parents, &item.proofs, name.as_ref())?;
     let resource = parent
-        .as_deref()
+        .as_ref()
         .unwrap_or(root)
-        .mutation_resource(&leaf(item)?)?
+        .mutation_resource(&name)?
         .ok_or(DeviceError::UnknownFile)?;
     let (object, stamp) = catalog_keys(resource.identity);
     if object != item.object || stamp != item.stamp {
@@ -177,6 +175,9 @@ impl DeviceState {
         let Ok(_lease) = self.mutation_read_lease() else {
             return Access::Changed;
         };
+        if super::discovery::dot_path(path) {
+            return Access::Changed;
+        }
         match Root::open(path) {
             Ok(root)
                 if root.persistent_key().is_ok_and(|key| key == item.root_key)
@@ -195,6 +196,9 @@ impl DeviceState {
         action: Action,
     ) -> Result<Vec<u8>, DeviceError> {
         let _lease = self.mutation_read_lease()?;
+        if super::discovery::dot_path(path) {
+            return Err(DeviceError::ExcludedResource);
+        }
         let root = Root::open(path)?;
         if root.persistent_key()? != item.root_key {
             return Err(DeviceError::ResourceChanged);
@@ -213,7 +217,7 @@ fn enact(
     open: impl FnOnce(&Path, Action) -> Result<(), DeviceError>,
 ) -> Result<Vec<u8>, DeviceError> {
     let verified = checked(root, item)?;
-    let parent = verified.parent.as_deref().unwrap_or(root);
+    let parent = verified.parent.as_ref().unwrap_or(root);
     let start = Instant::now();
     let name = leaf(item)?;
     let extension = Path::new(&name)

@@ -387,7 +387,9 @@ impl Execution<'_> {
             .stage_attempt(stage, index, &input, members, destinations, None)
             .await;
         if matches!(stage, Stage::Direct)
-            && let Err(code @ ("proposalFolderEvidence" | "proposalFolderDescription")) = first
+            && let Err(
+                code @ ("proposalFolderEvidence" | "proposalFolderDescription" | "outputExhausted"),
+            ) = first
         {
             return self
                 .stage_attempt(stage, index, &input, members, destinations, Some(code))
@@ -406,7 +408,7 @@ impl Execution<'_> {
         corrective: Option<&'static str>,
     ) -> Result<Value, &'static str> {
         let (body, reserve) = stage
-            .request_attempt(input, members.len(), corrective.is_some())
+            .request_attempt(input, members.len(), corrective)
             .ok_or("requestLimit")?;
         let hash = Sha256::digest(body.as_bytes()).into();
         if corrective.is_none()
@@ -418,7 +420,7 @@ impl Execution<'_> {
                 .await
                 .map_err(|_| "persistenceUnavailable")?
             {
-                let output = self.validate(stage, output, members, destinations)?;
+                self.validate(stage, &output, members, destinations)?;
                 self.verdict(stage, receipt, output.clone()).await?;
                 return Ok(output);
             }
@@ -526,7 +528,25 @@ impl Execution<'_> {
                     envelope
                         .ok_or("invalidResponse")
                         .and_then(|value| stage.response(&value))
-                        .and_then(|output| self.validate(stage, output, members, destinations))
+                        .and_then(|output| {
+                            match self.validate(stage, &output, members, destinations) {
+                                Ok(()) => Ok(output),
+                                Err(
+                                    code @ ("proposalFolderEvidence" | "proposalFolderDescription"),
+                                ) if matches!(stage, Stage::Direct) => {
+                                    let aliases = members
+                                        .iter()
+                                        .filter_map(|card| card["ref"].as_str())
+                                        .collect();
+                                    let recovered =
+                                        model::recover_direct(output, &aliases, destinations)
+                                            .ok_or(code)?;
+                                    self.validate(stage, &recovered, members, destinations)?;
+                                    Ok(recovered)
+                                }
+                                Err(code) => Err(code),
+                            }
+                        })
                         .and_then(|mut output| {
                             if matches!(stage, Stage::Direct | Stage::Taxonomy) {
                                 model::assign_folder_ids(&mut output, destinations)?;
@@ -625,27 +645,27 @@ impl Execution<'_> {
     fn validate(
         &self,
         stage: Stage,
-        output: Value,
+        output: &Value,
         members: &[Value],
         destinations: &[Value],
-    ) -> Result<Value, &'static str> {
+    ) -> Result<(), &'static str> {
         let aliases = members
             .iter()
             .filter_map(|c| c["ref"].as_str())
             .collect::<HashSet<_>>();
         let empty = Vec::new();
         let folders = output["folders"].as_array().unwrap_or(&empty);
-        if matches!(stage, Stage::Direct | Stage::Taxonomy) {
-            model::validate_folders(folders, &aliases, destinations)?;
-            if matches!(stage, Stage::Direct) && folders.len() > members.len().min(32) {
-                return Err("proposalDirectFolderCount");
-            }
-        }
         if folders
             .iter()
             .any(|f| private(&format!("{} {} {}", f["name"], f["rule"], f["why"])))
         {
             return Err("privateOutput");
+        }
+        if matches!(stage, Stage::Direct | Stage::Taxonomy) {
+            model::validate_folders(folders, &aliases, destinations)?;
+            if matches!(stage, Stage::Direct) && folders.len() > members.len().min(32) {
+                return Err("proposalDirectFolderCount");
+            }
         }
         if matches!(stage, Stage::Direct | Stage::Assign) {
             let targets = folders
@@ -677,7 +697,7 @@ impl Execution<'_> {
                 return Err("schemaMismatch");
             }
         }
-        Ok(output)
+        Ok(())
     }
 }
 
@@ -1091,6 +1111,7 @@ mod tests {
         Mixed,
         RepairFolderEvidence { unknown_ref: bool },
         RepairFolderDescription,
+        RepairOutputLimit,
     }
     struct Fake {
         invalid: bool,
@@ -1206,8 +1227,17 @@ mod tests {
                     assert_eq!(refs, ["f1", "f3", "f4"]);
                     value["choices"][1]["f"] = json!("f2");
                 }
-                let envelope = json!({"model":file::CONFIG.model,"status":"completed","usage":{"input_tokens":200,"output_tokens":40},
+                let mut envelope = json!({"model":file::CONFIG.model,"status":"completed","usage":{"input_tokens":200,"output_tokens":40},
                     "output":[{"type":"reasoning"},{"type":"message","role":"assistant","phase":"commentary","status":"completed","content":[{"type":"output_text","text":"Fixture commentary"}]},{"type":"message","role":"assistant","phase":"final_answer","status":"completed","content":[{"type":"output_text","text":value.to_string()}]}]});
+                if self.decision == FixtureDecision::RepairOutputLimit
+                    && !request["instructions"]
+                        .as_str()
+                        .unwrap()
+                        .contains("ran out of output space")
+                {
+                    envelope["status"] = json!("incomplete");
+                    envelope["incomplete_details"] = json!({"reason":"max_output_tokens"});
+                }
                 Ok(Reply {
                     http_status: 200,
                     body: envelope.to_string(),
@@ -1297,6 +1327,11 @@ mod tests {
     #[test]
     fn direct_proposal_repairs_overlong_folder_descriptions() {
         check_publication(4, false, FixtureDecision::RepairFolderDescription);
+    }
+
+    #[test]
+    fn direct_proposal_recovers_from_output_limit_once() {
+        check_publication(4, false, FixtureDecision::RepairOutputLimit);
     }
 
     #[test]
@@ -1553,7 +1588,7 @@ mod tests {
                 let mut plan = task.await.unwrap().unwrap();
                 let corrected = match decision {
                     FixtureDecision::RepairFolderEvidence { .. } => Some("proposalFolderEvidence"),
-                    FixtureDecision::RepairFolderDescription => Some("proposalFolderDescription"),
+                    FixtureDecision::RepairOutputLimit => Some("outputExhausted"),
                     _ => None,
                 };
                 if let Some(code) = corrected {
@@ -1569,6 +1604,15 @@ mod tests {
                         })?.collect::<rusqlite::Result<Vec<_>>>()?)
                     }).await.unwrap();
                     assert_eq!(attempts, [(1, Some(code.into())), (2, None)]);
+                } else if decision == FixtureDecision::RepairFolderDescription {
+                    let attempts = store.read(move |db| {
+                        Ok(db.query_row(
+                            "SELECT count(*) FROM inference_attempts a JOIN organization_steps s ON s.id=a.organization_step_id
+                             WHERE s.run_id=?1 AND a.accounting_state='reconciled' AND a.failure_code IS NULL",
+                            [id.to_string()], |row| row.get::<_, i64>(0),
+                        )?)
+                    }).await.unwrap();
+                    assert_eq!(attempts, 1);
                 }
                 let mut saved = store
                     .read_organization(workspace.clone(), Some(plan))

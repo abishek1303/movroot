@@ -42,20 +42,24 @@ impl Stage {
     }
 
     pub fn request(self, input: &Value, count: usize) -> Option<(String, i64)> {
-        self.request_attempt(input, count, false)
+        self.request_attempt(input, count, None)
     }
 
     pub fn request_attempt(
         self,
         input: &Value,
         count: usize,
-        corrective: bool,
+        corrective: Option<&str>,
     ) -> Option<(String, i64)> {
         let spec = &CONFIG.stages[self.key()];
-        let correction = if corrective {
-            " The previous reply violated the folder evidence or description limits. Rebuild the proposal with one to three exact files[].ref values and keep rule and why very short for each folder. Omit any folder that cannot satisfy these limits."
-        } else {
-            ""
+        let correction = match corrective {
+            Some("outputExhausted") => {
+                " The previous reply ran out of output space. Return a compact choice for every file. Use at most eight new folders, short folder descriptions and only essential renames. Leave uncertain files in place for review."
+            }
+            Some(_) => {
+                " The previous reply violated the folder evidence or description limits. Rebuild the proposal with one to three exact files[].ref values and keep rule and why very short for each folder. Omit any folder that cannot satisfy these limits."
+            }
+            None => "",
         };
         let stems = count.min(24);
         let available = input["folderSlots"].as_u64().unwrap_or(128).min(128) as usize;
@@ -174,6 +178,32 @@ pub fn validate_folders(
     aliases: &HashSet<&str>,
     locked: &[Value],
 ) -> Result<(), &'static str> {
+    for folder in folders {
+        if !has_folder_evidence(folder, aliases) {
+            return Err("proposalFolderEvidence");
+        }
+        if folder_description_len(folder) > 144 {
+            return Err("proposalFolderDescription");
+        }
+    }
+    validate_folder_graph(folders, locked)
+}
+
+fn has_folder_evidence(folder: &Value, aliases: &HashSet<&str>) -> bool {
+    folder["evidence"].as_array().is_some_and(|evidence| {
+        (1..=3).contains(&evidence.len())
+            && evidence
+                .iter()
+                .all(|item| item.as_str().is_some_and(|id| aliases.contains(id)))
+    })
+}
+
+fn folder_description_len(folder: &Value) -> usize {
+    folder["why"].as_str().unwrap_or_default().len()
+        + folder["rule"].as_str().unwrap_or_default().len()
+}
+
+fn validate_folder_graph(folders: &[Value], locked: &[Value]) -> Result<(), &'static str> {
     if folders.len() + locked.len() > 128 {
         return Err("proposalFolderCount");
     }
@@ -188,11 +218,7 @@ pub fn validate_folders(
         keys.insert((parent, name_key(name)));
     }
     for folder in folders {
-        let (Some(id), Some(name), Some(evidence)) = (
-            folder["id"].as_str(),
-            folder["name"].as_str(),
-            folder["evidence"].as_array(),
-        ) else {
+        let (Some(id), Some(name)) = (folder["id"].as_str(), folder["name"].as_str()) else {
             return Err("proposalFolderShape");
         };
         let parent = folder["parent"].as_str();
@@ -207,19 +233,6 @@ pub fn validate_folders(
         }
         if !keys.insert((parent, name_key(name))) {
             return Err("proposalFolderDuplicateName");
-        }
-        if !(1..=3).contains(&evidence.len())
-            || evidence
-                .iter()
-                .any(|item| item.as_str().is_none_or(|id| !aliases.contains(id)))
-        {
-            return Err("proposalFolderEvidence");
-        }
-        if folder["why"].as_str().unwrap_or_default().len()
-            + folder["rule"].as_str().unwrap_or_default().len()
-            > 144
-        {
-            return Err("proposalFolderDescription");
         }
     }
     // Walk in proposal order so the same response returns the same diagnosis.
@@ -240,6 +253,69 @@ pub fn validate_folders(
         }
     }
     Ok(())
+}
+
+/// Keep actionable choices with verified destinations. Leave files from
+/// dropped folders in place for review, including any proposed rename.
+pub fn recover_direct(
+    mut output: Value,
+    aliases: &HashSet<&str>,
+    locked: &[Value],
+) -> Option<Value> {
+    let folders = output["folders"].as_array()?;
+    validate_folder_graph(folders, locked).ok()?;
+    if folders.len() > aliases.len().min(32) {
+        return None;
+    }
+    let targets = folders
+        .iter()
+        .chain(locked)
+        .filter_map(|folder| folder["id"].as_str())
+        .collect();
+    if !validate_choices(output["choices"].as_array()?, aliases, &targets) {
+        return None;
+    }
+    let mut dropped = folders
+        .iter()
+        .filter(|folder| !has_folder_evidence(folder, aliases))
+        .filter_map(|folder| folder["id"].as_str().map(str::to_owned))
+        .collect::<HashSet<_>>();
+    loop {
+        let descendants = folders
+            .iter()
+            .filter(|folder| {
+                folder["parent"]
+                    .as_str()
+                    .is_some_and(|id| dropped.contains(id))
+            })
+            .filter_map(|folder| folder["id"].as_str().map(str::to_owned))
+            .collect::<Vec<_>>();
+        let count = dropped.len();
+        dropped.extend(descendants);
+        if dropped.len() == count {
+            break;
+        }
+    }
+    let folders = output["folders"].as_array_mut()?;
+    folders.retain(|folder| !folder["id"].as_str().is_some_and(|id| dropped.contains(id)));
+    for folder in folders {
+        if folder_description_len(folder) > 144 {
+            for key in ["why", "rule"] {
+                let text = folder[key].as_str()?;
+                folder[key] = json!(text[..text.floor_char_boundary(72)].trim_end());
+            }
+        }
+    }
+    let choices = output["choices"].as_array_mut()?;
+    for choice in choices.iter_mut() {
+        if choice["d"].as_str().is_some_and(|id| dropped.contains(id)) {
+            *choice = json!({"f":choice["f"],"k":"review","d":null,"n":null,"r":"lowEvidence"});
+        }
+    }
+    choices
+        .iter()
+        .any(|choice| matches!(choice["k"].as_str(), Some("folder" | "current" | "root")))
+        .then_some(output)
 }
 
 /// Replace response-local aliases with application-owned IDs after graph and choice validation.
@@ -319,6 +395,37 @@ pub fn validate_choices(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_recovery_keeps_grounded_changes_and_leaves_ungrounded_files_in_place() {
+        let aliases = HashSet::from(["f1", "f2", "f3"]);
+        let mut output = json!({
+            "folders": [
+                {"id":"good","parent":null,"name":"Reports","evidence":["f1"],"rule":"Reports","why":"é".repeat(80)},
+                {"id":"bad","parent":null,"name":"Photos","evidence":["f999"],"rule":"Photos","why":"Group"},
+                {"id":"child","parent":"bad","name":"Events","evidence":["f3"],"rule":"Events","why":"Group"}
+            ],
+            "choices": [
+                {"f":"f1","k":"folder","d":"good","n":null,"r":"record"},
+                {"f":"f2","k":"folder","d":"bad","n":null,"r":"record"},
+                {"f":"f3","k":"folder","d":"child","n":"new-name","r":"record"}
+            ]
+        });
+        assert!(validate_folders(output["folders"].as_array().unwrap(), &aliases, &[]).is_err());
+        let recovered = recover_direct(output.clone(), &aliases, &[]).unwrap();
+        let folders = recovered["folders"].as_array().unwrap();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(validate_folders(folders, &aliases, &[]), Ok(()));
+        assert_eq!(recovered["choices"][0], output["choices"][0]);
+        for (index, file) in [(1, "f2"), (2, "f3")] {
+            assert_eq!(
+                recovered["choices"][index],
+                json!({"f":file,"k":"review","d":null,"n":null,"r":"lowEvidence"})
+            );
+        }
+        output["choices"][1]["f"] = json!("f999");
+        assert!(recover_direct(output, &aliases, &[]).is_none());
+    }
 
     #[test]
     fn taxonomy_rewrites_folder_aliases_without_adding_choices() {

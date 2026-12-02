@@ -12,11 +12,12 @@ import {
 import { createLibraryIngestion } from "./ingestion";
 
 test.each([
-  ["budgetExceeded", "allowance"],
-  ["cancelled", "cancelled"],
+  ["budgetExceeded", "allowance", false],
+  ["cancelled", "cancelled", false],
+  [null, undefined, true],
 ] as const)(
-  "ingestion retains reused results after %s",
-  async (reason, issue) => {
+  "ingestion retains reused results with terminal reason %s",
+  async (reason, issue, singleFile) => {
     const scope = scopeSchema.parse({
       scopeId: "fixture",
       label: "Selected files",
@@ -29,9 +30,12 @@ test.each([
       generation: workspace,
       files: [
         { fileId: "saved", displayName: "saved.txt" },
-        { fileId: "remaining", displayName: "remaining.txt" },
+        ...(singleFile
+          ? []
+          : [{ fileId: "remaining", displayName: "remaining.txt" }]),
       ],
-      examined: 2,
+      ...(singleFile ? { fileCount: 1 } : {}),
+      examined: singleFile ? 1 : 2,
       unavailable: 0,
     });
     const binding = {
@@ -53,15 +57,16 @@ test.each([
       sensitivity: [],
       uncertainty: [],
     });
+    const total = listing.files.length;
     const scheduler: AnalysisRunPort = {
       start: vi.fn(async () => binding),
       updates: vi.fn<AnalysisRunPort["updates"]>(async () => ({
         binding,
         phase: "terminal",
         reason,
-        cursor: 2,
-        highWater: 2,
-        finalSequence: 2,
+        cursor: total,
+        highWater: total,
+        finalSequence: total,
         counts: {},
         candidates: [],
         rows: [
@@ -74,15 +79,19 @@ test.each([
             entry: null,
             error: null,
           },
-          {
-            sequence: 2,
-            fileId: listing.files[1].fileId,
-            state: "skipped",
-            receipt: null,
-            result: null,
-            entry: null,
-            error: reason,
-          },
+          ...(reason
+            ? [
+                {
+                  sequence: 2,
+                  fileId: listing.files[1].fileId,
+                  state: "skipped" as const,
+                  receipt: null,
+                  result: null,
+                  entry: null,
+                  error: reason,
+                },
+              ]
+            : []),
         ],
       })),
       validate: vi.fn(),
@@ -112,22 +121,25 @@ test.each([
         10_000_000,
         new AbortController().signal,
         progress,
+        undefined,
+        singleFile,
       ),
-    ).resolves.toEqual({ workspace, ready: 1, issue });
+    ).resolves.toEqual({ workspace, ready: 1, ...(issue ? { issue } : {}) });
     expect(progress.mock.calls).toEqual([
-      [{ total: 2, completed: 0 }],
-      [{ total: 2, completed: 2 }],
+      [{ total, completed: 0 }],
+      [{ total, completed: total }],
     ]);
     expect(scheduler.start).toHaveBeenCalledWith(
       scope.scopeId,
       workspace,
-      listing.files.map((file) => file.fileId),
+      singleFile ? [] : listing.files.map((file) => file.fileId),
       "prepared",
       10_000_000,
       undefined,
       undefined,
-      undefined,
+      singleFile ? true : undefined,
       expect.any(AbortSignal),
+      undefined,
     );
   },
 );

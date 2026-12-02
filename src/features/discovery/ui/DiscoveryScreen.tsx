@@ -82,6 +82,7 @@ export function DiscoveryScreen({
   const [review, setReview] = useState(false);
   const [analysisBusy, setAnalysisBusy] = useState(false);
   const [selecting, setSelecting] = useState(false);
+  const [freshScan, setFreshScan] = useState(false);
   const [status, setStatus] = useState("");
   const [resetController, setResetController] = useState(
     () => new AbortController(),
@@ -396,6 +397,7 @@ export function DiscoveryScreen({
       setListing(undefined);
       setReview(false);
       setScope(result.value.scope);
+      if (intent) setFreshScan(false);
       setOrganizationIntent(undefined);
       setPendingHistory(intent?.workspaceId ? intent : undefined);
       const opened = await discover(result.value.scope);
@@ -432,7 +434,6 @@ export function DiscoveryScreen({
       if (reviewIntent) setReview(true);
       return "selected";
     } else {
-      setStatus("Folder selection cancelled.");
       return "cancelled";
     }
   }
@@ -476,6 +477,7 @@ export function DiscoveryScreen({
       setDiscoveryReady(false);
       setOutcome(false);
       setScope(undefined);
+      setFreshScan(false);
       setDiscoveredCount(undefined);
       setPendingHistory(undefined);
       setOrganizationIntent(undefined);
@@ -555,6 +557,18 @@ export function DiscoveryScreen({
               </svg>
               {selecting ? "Choosing folder…" : "Choose folder"}
             </button>
+            <label className="fresh-scan-option">
+              <input
+                type="checkbox"
+                checked={freshScan}
+                disabled={selecting}
+                onChange={(event) => setFreshScan(event.target.checked)}
+              />
+              <span>Fresh scan</span>
+            </label>
+            {freshScan && (
+              <small>Reanalyzes supported files. API charges may apply.</small>
+            )}
             {status && <p role="status">{status}</p>}
           </div>
         ) : (
@@ -637,6 +651,7 @@ export function DiscoveryScreen({
                 <FileAnalysisPanel
                   key={`${scope.scopeId}:${listingVersion}`}
                   analysis={analysis}
+                  freshScan={freshScan}
                   configuredImageMode={configuredImageMode}
                   budget={budget}
                   onBudgetChange={onBudgetChange}

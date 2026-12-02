@@ -23,6 +23,7 @@ pub(crate) struct Run {
     pub budget: i64,
     pub image_mode: &'static str,
     pub files: Vec<RunFile>,
+    pub fresh_scan: bool,
     pub parent: Option<Uuid>,
 }
 
@@ -132,8 +133,8 @@ impl Store {
             let id = run.id.to_string();
             transaction.execute(
                 "INSERT INTO analysis_runs(id, workspace_id, profile_id, process_id, state,
-                    budget_nanos, requested_image_mode, started_at, parent_run_id)
-                 VALUES (?1, ?2, ?3, ?4, 'running', ?5, ?6, ?7, ?8)",
+                    budget_nanos, requested_image_mode, started_at, parent_run_id, fresh_scan)
+                 VALUES (?1, ?2, ?3, ?4, 'running', ?5, ?6, ?7, ?8, ?9)",
                 params![
                     id,
                     run.workspace,
@@ -142,7 +143,8 @@ impl Store {
                     run.budget,
                     run.image_mode,
                     now(),
-                    run.parent.map(|id| id.to_string())
+                    run.parent.map(|id| id.to_string()),
+                    run.fresh_scan
                 ],
             )?;
             append_files(transaction, &id, &run.workspace, run.files)
@@ -220,12 +222,16 @@ impl Store {
                          AND prior.representation = i.representation
                          AND (prior_run.profile_id = r.profile_id OR a.accounting_state = 'outstanding')
                          AND a.transport_state NOT IN ('reserved', 'notSent')
+                         AND (r.fresh_scan=0 OR a.accounting_state='outstanding' OR NOT EXISTS (
+                            SELECT 1 FROM analysis_results saved
+                            WHERE saved.source_attempt_id=a.id AND saved.state='published'
+                         ))
                    )) AND r.state = 'running'
                    AND v.superseded_at IS NULL AND f.removed_at IS NULL
-                   AND NOT EXISTS (
+                   AND (r.fresh_scan=1 OR NOT EXISTS (
                      SELECT 1 FROM analysis_results a WHERE a.file_version_id = v.id
                        AND a.profile_id = r.profile_id AND a.representation = i.representation
-                   )
+                   ))
                    AND NOT EXISTS (
                      SELECT 1 FROM analysis_run_items competing JOIN analysis_runs owner ON owner.id = competing.run_id
                      WHERE competing.file_version_id = v.id AND competing.representation = i.representation
@@ -293,6 +299,7 @@ impl Store {
         version: String,
         digest: [u8; 32],
         representation: &'static str,
+        fresh_scan: bool,
     ) -> Result<bool> {
         self.read(move |db| {
             use crate::inference::file;
@@ -312,8 +319,12 @@ impl Store {
                   AND p.provider_key = ?4 AND p.model_key = ?5 AND p.semantic_schema = ?6
                   AND (p.pipeline_revision = ?7 OR a.accounting_state = 'outstanding')
                   AND a.transport_state NOT IN ('reserved', 'notSent')
+                  AND (NOT ?8 OR a.accounting_state = 'outstanding' OR NOT EXISTS (
+                     SELECT 1 FROM analysis_results saved
+                     WHERE saved.source_attempt_id = a.id AND saved.state = 'published'
+                  ))
                 )", params![version, digest.as_slice(), representation, file::PROVIDER, file::CONFIG.model,
-                    file::CONFIG.name, file::CONFIG.pipeline_revision], |row| row.get(0))?)
+                    file::CONFIG.name, file::CONFIG.pipeline_revision, fresh_scan], |row| row.get(0))?)
         }).await
     }
 
@@ -395,8 +406,12 @@ impl Store {
                             'staged', ?3, ?4, ?5, ?6
                      FROM inference_attempts a JOIN analysis_run_items i ON i.id = a.run_item_id
                      JOIN analysis_runs r ON r.id = i.run_id
-                     WHERE a.id = ?2
-                     ON CONFLICT(file_version_id, profile_id, representation) DO NOTHING",
+                     WHERE a.id = ?2 AND (r.fresh_scan=1 OR NOT EXISTS (
+                        SELECT 1 FROM analysis_results existing
+                        WHERE existing.file_version_id=i.file_version_id AND existing.profile_id=r.profile_id
+                          AND existing.representation=i.representation
+                     ))
+                     ON CONFLICT(source_attempt_id) DO NOTHING",
                     params![
                         id.to_string(),
                         attempt,
@@ -487,6 +502,7 @@ mod tests {
                     budget: 5_000_000,
                     image_mode: "prepared",
                     parent: None,
+                    fresh_scan: false,
                     files,
                 })
                 .await
@@ -594,6 +610,7 @@ mod tests {
                     budget: 5_000_000,
                     image_mode: "prepared",
                     parent: None,
+                    fresh_scan: false,
                     files,
                 })
                 .await

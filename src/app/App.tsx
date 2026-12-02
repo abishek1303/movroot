@@ -526,7 +526,7 @@ export function App() {
         >
           <LibraryScreen
             active={tab === "library" && !settingsOpen}
-            automaticSync={keySetupComplete}
+            automaticSync={keySetupComplete && tab !== "organize"}
             port={tauriLibrary}
             beginOperation={beginSourceOperation}
             revision={historyRevision}
