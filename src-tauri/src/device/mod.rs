@@ -90,6 +90,26 @@ pub enum DeviceError {
     PdfEncrypted,
 }
 
+impl DeviceError {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "invalidRequest",
+            Self::ScopeInactive => "scopeInactive",
+            Self::UnsupportedResource => "unsupportedResource",
+            Self::PermissionDenied => "permissionDenied",
+            Self::Busy => "busy",
+            Self::Cancelled => "cancelled",
+            Self::Unavailable => "unavailable",
+            Self::UnknownFile => "unknownFile",
+            Self::ResourceChanged => "resourceChanged",
+            Self::TargetOccupied => "targetOccupied",
+            Self::LimitExceeded => "limitExceeded",
+            Self::DecodeFailed => "decodeFailed",
+            Self::PdfEncrypted => "pdfEncrypted",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Scope {

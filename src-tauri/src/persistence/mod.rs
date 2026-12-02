@@ -637,6 +637,55 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn organization_budget_waits_for_active_holds_and_counts_parent_exposure() {
+        tauri::async_runtime::block_on(async {
+            use crate::{organization::model::Stage, persistence::runs::Reservation};
+            let directory = Directory::new();
+            let store = Store::start(&directory.0).unwrap();
+            let parent = uuid::Uuid::new_v4();
+            let child = uuid::Uuid::new_v4();
+            store.write(move |db| {
+                db.execute_batch("INSERT INTO workspaces(id,root_key,label,created_at,last_opened_at)
+                    VALUES ('w',X'01','Example',1,1);
+                    INSERT INTO discovery_runs VALUES (1,'w',1,1,'complete',0,0,0);")?;
+                for (id, previous) in [(parent, None), (child, Some(parent.to_string()))] {
+                    db.execute("INSERT INTO organization_runs
+                        (id,workspace_id,scan_id,process_id,state,budget_nanos,manifest_json,started_at,parent_run_id)
+                        VALUES (?1,'w',1,'p','running',100,?2,1,?3)",
+                        rusqlite::params![id.to_string(), r#"{"stages":{"assign":2}}"#, previous])?;
+                }
+                Ok(())
+            }).await.unwrap();
+            let Reservation::Reserved(attempt) = store
+                .reserve_organization(parent, Stage::Assign, 0, 60, [0; 32])
+                .await
+                .unwrap()
+            else {
+                panic!("expected first reservation")
+            };
+            assert!(matches!(
+                store
+                    .reserve_organization(parent, Stage::Assign, 1, 60, [0; 32])
+                    .await
+                    .unwrap(),
+                Reservation::WaitForSettlement
+            ));
+            assert!(store.mark_possible_send(attempt).await.unwrap());
+            store
+                .settle_organization(attempt, true, Some("timeout"), None, None)
+                .await
+                .unwrap();
+            assert!(matches!(
+                store
+                    .reserve_organization(child, Stage::Assign, 1, 60, [0; 32])
+                    .await
+                    .unwrap(),
+                Reservation::BudgetExceeded
+            ));
+        });
+    }
+
+    #[test]
     fn organization_attempts_use_shared_marker_settlement_and_restart_accounting() {
         tauri::async_runtime::block_on(async {
             use crate::persistence::{attempts::settle_attempt, runs::Usage};

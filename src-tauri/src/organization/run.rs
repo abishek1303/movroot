@@ -475,6 +475,12 @@ impl Execution<'_> {
         }
         drop(lane);
         let dispatch_started = std::time::Instant::now();
+        crate::inference::benchmark_event(
+            "organization",
+            attempt,
+            "start",
+            json!({ "run": self.run, "stage": stage.key() }),
+        );
         let reply = tokio::select! {
             biased;
             result=self.provider.send(key,body)=>result,
@@ -515,6 +521,14 @@ impl Execution<'_> {
                 Default::default(),
             ),
         };
+        crate::inference::benchmark_event(
+            "organization",
+            attempt,
+            "end",
+            json!({
+                "elapsedMs": dispatch_started.elapsed().as_millis(), "status": status, "retryAfterSeconds": hint
+            }),
+        );
         let stop = self.scope.inference.finish_file_send(
             status,
             output.as_ref().err().copied(),

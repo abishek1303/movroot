@@ -95,7 +95,12 @@ fn read_dotenv(path: &std::path::Path) -> Result<Option<String>, Failure> {
 
 #[cfg(any(target_os = "macos", windows))]
 pub fn access(action: Action) -> Result<Option<String>, Failure> {
-    let entry = keyring::Entry::new("app.movroot.desktop", "muse-ember-api-key")
+    let account = if super::benchmark_enabled() {
+        "muse-ember-benchmark-api-key"
+    } else {
+        "muse-ember-api-key"
+    };
+    let entry = keyring::Entry::new("app.movroot.desktop", account)
         .map_err(|_| Failure::new("credentialStore"))?;
     match action {
         Action::Read => match entry.get_password() {

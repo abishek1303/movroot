@@ -704,7 +704,7 @@ impl Workers {
             Err(DeviceError::Cancelled) => return Err("cancelled"),
             Err(error) => {
                 exclude(row, error);
-                ledger.excluded = Some("excluded");
+                ledger.excluded = Some(error.code());
                 self.save_file(&source, ledger).await?;
                 return Ok(());
             }
@@ -1123,6 +1123,12 @@ impl Workers {
         };
         self.active.record(Change::new(id, "dispatching"));
         let transport_started = Instant::now();
+        crate::inference::benchmark_event(
+            "analysis",
+            attempt,
+            "start",
+            json!({ "run": self.active.binding.run_id, "retry": retry }),
+        );
         let outcome = tokio::select! {
             biased;
             reply = super::provider::send_bounded(self.context.provider.as_ref(), key, body, crate::inference::transport::REQUEST_TIMEOUT) => Some(reply),
@@ -1147,6 +1153,21 @@ impl Workers {
                 Default::default(),
             ),
         };
+        crate::inference::benchmark_event(
+            "analysis",
+            attempt,
+            "end",
+            json!({
+                "elapsedMs": transport_started.elapsed().as_millis(), "status": status, "retryAfterSeconds": hint
+            }),
+        );
+        if crate::inference::benchmark_enabled()
+            && usage.as_ref().is_some_and(|usage| {
+                file::benchmark_reserve().is_none_or(|reserve| usage.cost > reserve)
+            })
+        {
+            self.active.stop_admissions("budgetExceeded");
+        }
         if self.context.inference.finish_file_send(
             status,
             failure,
@@ -1537,6 +1558,7 @@ mod tests {
                 .set_len(128 * 1024 * 1024)
                 .unwrap();
             std::fs::write(folder.join("h-binary.bin"), [0, 128, 255]).unwrap();
+            std::fs::write(folder.join("i-corrupt.csv"), [0, 128, 255]).unwrap();
 
             let store = Store::start(&root.join("store")).unwrap();
             let device = DeviceState::default();
@@ -1645,7 +1667,7 @@ mod tests {
                         .get(if attempt == 1 { "succeeded" } else { "reused" }),
                     Some(&27)
                 );
-                assert_eq!(packet.counts.get("excluded"), Some(&3));
+                assert_eq!(packet.counts.get("excluded"), Some(&4));
                 assert_eq!(packet.counts.get("failed"), Some(&1));
                 assert!(packet.rows.iter().any(|row| {
                     row.entry
@@ -1668,6 +1690,17 @@ mod tests {
                         }))
                 );
             }
+            let reasons = store
+                .read(|db| {
+                    Ok(db.query_row(
+                        "SELECT count(*) FROM analysis_run_items WHERE failure_code='decodeFailed'",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )?)
+                })
+                .await
+                .unwrap();
+            assert_eq!(reasons, 2);
             assert!(published_while_slow);
             let peak = transport.peak.load(Ordering::Relaxed);
             eprintln!(

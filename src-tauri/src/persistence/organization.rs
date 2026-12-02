@@ -76,20 +76,39 @@ impl Store {
             if write_failed.load(std::sync::atomic::Ordering::Acquire){return Err(Error::Unavailable);}
             let run = run.to_string();
             let limit: i64 = db.query_row("SELECT spending_limit FROM release_preferences", [], |row| row.get(0))?;
-            let shared: i64 = db.query_row(
+            let (shared, budget): (i64, i64) = db.query_row(
                 "SELECT coalesce((SELECT sum(amount) FROM admission_estimates WHERE ?4 OR process_id=r.process_id),0)
-                    +(SELECT amount FROM admission_outstanding)
+                    +(SELECT amount FROM admission_outstanding), r.budget_nanos
                  FROM organization_runs r WHERE r.id=?1 AND r.state='running' AND ?3>=0
                  AND ?3 < coalesce(json_extract(r.manifest_json,'$.stages.'||?2),0)",
-                 params![run,kind,ordinal,limit>0], |r| r.get(0))?;
-            if shared.checked_add(reserve).is_none_or(|v| limit > 0 && v > limit) { let pending:i64=db.query_row("SELECT coalesce(sum(a.reserve_nanos),0) FROM inference_attempts a
-                  JOIN organization_steps s ON s.id=a.organization_step_id WHERE s.run_id=?1 AND s.state='claimed'
-                 AND a.transport_state IN ('reserved','possibleSend') AND a.accounting_state='outstanding'",
-                 [&run],|r|r.get(0))?;
-                if pending>0 && shared.saturating_sub(pending).checked_add(reserve).is_some_and(|v| limit == 0 || v <= limit){
-                    return Ok(super::runs::Reservation::WaitForSettlement);
-                }
-                return Ok(super::runs::Reservation::BudgetExceeded); }
+                 params![run,kind,ordinal,limit>0], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let (spent, pending): (i64, i64) = db.query_row(
+                "WITH RECURSIVE chain(id) AS (
+                     SELECT ?1 UNION
+                     SELECT r.parent_run_id FROM organization_runs r JOIN chain c ON r.id=c.id
+                     WHERE r.parent_run_id IS NOT NULL
+                 )
+                 SELECT coalesce(sum(CASE a.accounting_state
+                     WHEN 'outstanding' THEN a.reserve_nanos WHEN 'reconciled' THEN a.estimated_nanos END),0),
+                     coalesce(sum(CASE WHEN s.run_id=?1 AND s.state='claimed'
+                          AND a.accounting_state='outstanding'
+                          AND a.transport_state IN ('reserved','possibleSend') THEN a.reserve_nanos END),0)
+                 FROM chain c JOIN organization_steps s ON s.run_id=c.id
+                 JOIN inference_attempts a ON a.organization_step_id=s.id",
+                 [&run], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let fits = |released: i64| {
+                shared.saturating_sub(released).checked_add(reserve)
+                    .is_some_and(|v| limit == 0 || v <= limit)
+                    && spent.saturating_sub(released).checked_add(reserve)
+                        .is_some_and(|v| v <= budget)
+            };
+            if !fits(0) {
+                return Ok(if pending > 0 && fits(pending) {
+                    super::runs::Reservation::WaitForSettlement
+                } else {
+                    super::runs::Reservation::BudgetExceeded
+                });
+            }
             let step=Uuid::new_v4().to_string();
             let attempt=Uuid::new_v4();
             db.execute("INSERT INTO organization_steps(id,run_id,kind,ordinal,state,input_digest) VALUES (?1,?2,?3,?4,'claimed',?5)",

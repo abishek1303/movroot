@@ -197,6 +197,12 @@ impl Store {
         scheduled: bool,
         retry: bool,
     ) -> Result<Reservation> {
+        let benchmark = crate::inference::benchmark_enabled();
+        let reserve = if benchmark {
+            crate::inference::file::benchmark_reserve().ok_or(Error::Unavailable)?
+        } else {
+            reserve
+        };
         let write_failed = self.write_failed.clone();
         self.write(move |transaction| {
             if write_failed.load(std::sync::atomic::Ordering::Acquire) { return Err(Error::Unavailable); }
@@ -232,6 +238,9 @@ impl Store {
             };
             let release_limit: i64 = transaction.query_row(
                 "SELECT spending_limit FROM release_preferences", [], |row| row.get(0))?;
+            if benchmark && release_limit <= 0 {
+                return Ok(Reservation::BudgetExceeded);
+            }
             let budget = [configured_budget, release_limit].into_iter()
                 .filter(|value| *value > 0).min().unwrap_or(i64::MAX);
             let accounted: i64 = transaction.query_row(

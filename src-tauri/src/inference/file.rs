@@ -172,6 +172,12 @@ pub(crate) static PRICING: LazyLock<Pricing> = LazyLock::new(|| {
         .expect("bundled Ember pricing configuration")
 });
 
+pub(crate) fn benchmark_reserve() -> Option<i64> {
+    (CONFIG.model == "muse-ember-1.0").then(|| {
+        1_048_576 * PRICING.long.input + i64::from(CONFIG.max_output_tokens) * PRICING.long.output
+    })
+}
+
 pub(crate) fn decode_usage(root: &Value) -> Option<Usage> {
     if root.get("model")?.as_str()? != CONFIG.model {
         return None;

@@ -109,13 +109,17 @@ pub fn run() {
         })
         .setup(|app| {
             app.manage(inference::transport::client()?);
+            let directory = if inference::benchmark_enabled() {
+                std::env::var_os("MOVROOT_BENCHMARK_DIR")
+                    .map(std::path::PathBuf::from)
+                    .filter(|path| path.is_absolute() && path.is_dir())
+            } else {
+                app.path().app_local_data_dir().ok()
+            };
             app.manage(
-                app.path()
-                    .app_local_data_dir()
-                    .ok()
-                    .map_or(Err(persistence::Error::Location), |directory| {
-                        persistence::Store::start(&directory.join("persistence"))
-                    }),
+                directory.map_or(Err(persistence::Error::Location), |directory| {
+                    persistence::Store::start(&directory.join("persistence"))
+                }),
             );
             let config = app.config();
             let window = &config.app.windows[0];

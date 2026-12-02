@@ -240,6 +240,7 @@ pub(crate) async fn ask(
     allowance: Option<i64>,
     allow_unverified: bool,
 ) -> Result<Reply, Failure> {
+    let query_started = std::time::Instant::now();
     validate_query(question)?;
     let mut candidates = tokio::select! {
         biased;
@@ -312,6 +313,7 @@ pub(crate) async fn ask(
             }
         }
         dispatch_started = Some(std::time::Instant::now());
+        super::benchmark_event("search", attempt, "start", serde_json::Value::Null);
         tokio::select! {
             biased;
             reply = provider.send(&key,body) => reply,
@@ -349,6 +351,14 @@ pub(crate) async fn ask(
         ),
     };
     if let Some(started) = dispatch_started {
+        super::benchmark_event(
+            "search",
+            attempt,
+            "end",
+            serde_json::json!({
+                "elapsedMs": started.elapsed().as_millis(), "status": status, "retryAfterSeconds": hint
+            }),
+        );
         state.finish_file_send(
             status,
             output.as_ref().err().map(|error| error.code),
@@ -422,6 +432,14 @@ pub(crate) async fn ask(
         Outcome::NoMatches => "I couldn’t find a matching file in this scope.".to_owned(),
         _ => output.answer,
     };
+    super::benchmark_event(
+        "search",
+        attempt,
+        "published",
+        serde_json::json!({
+            "elapsedMs": query_started.elapsed().as_millis()
+        }),
+    );
     Ok(Reply {
         outcome: output.outcome,
         answer,

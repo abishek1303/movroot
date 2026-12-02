@@ -439,3 +439,28 @@ mod tests {
         ));
     }
 }
+
+pub(crate) fn benchmark_enabled() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("MOVROOT_BENCHMARK").as_deref() == Ok("1"));
+    *ENABLED
+}
+
+pub(crate) fn benchmark_event(
+    workflow: &str,
+    attempt: uuid::Uuid,
+    event: &str,
+    fields: serde_json::Value,
+) {
+    if benchmark_enabled() {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "movroot-benchmark {}",
+            serde_json::json!({
+                "workflow": workflow, "attempt": attempt, "event": event,
+                "atMs": crate::persistence::now(), "fields": fields
+            })
+        );
+    }
+}

@@ -3,6 +3,12 @@ name: Package desktop installers
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - README.md
+      - ARCHITECTURE.md
+      - AGENTS.md
+      - docs/**
+      - agent-notes/**
   workflow_dispatch:
 
 permissions:
@@ -10,6 +16,11 @@ permissions:
 
 jobs:
   package:
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -36,7 +47,9 @@ jobs:
           cache: npm
       - name: Verify native runner
         shell: bash
-        run: test "$RUNNER_ARCH" = '${{ matrix.arch }}'
+        run: |
+          test "$RUNNER_ARCH" = '${{ matrix.arch }}'
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - run: npm ci
       - run: npm run lint
       - run: npm run format:check
@@ -62,6 +75,18 @@ jobs:
           fi
           mkdir -p release
           cp "${bundles[0]}" "release/$installer"
+      - name: Check production frontend and locked inputs
+        shell: bash
+        run: |
+          git diff --exit-code -- package-lock.json src-tauri/Cargo.lock
+          test -s dist/index.html
+          unexpected=$(find dist -type f \
+            \( -name '.env*' -o -name '*.map' -o -name '*.pem' -o -name '*.sqlite*' \) -print)
+          test -z "$unexpected"
+          if grep -Erl 'fixture-(process|file|storage)-secret' dist; then exit 1; fi
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: release/${{ matrix.installer }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: Movroot-${{ matrix.target }}-${{ github.sha }}
@@ -78,6 +103,7 @@ jobs:
       queue: max
     permissions:
       contents: write
+      attestations: read
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -95,26 +121,59 @@ jobs:
           windows=Movroot-windows-x64.exe
           test -s "$mac"
           test -s "$windows"
+          verify_installers() {
+            for installer in "$mac" "$windows"; do
+              gh attestation verify "$installer" --repo "$GH_REPO" \
+                --signer-workflow "$GH_REPO/.github/workflows/package.yml" \
+                --source-ref refs/heads/main --source-digest "$GITHUB_SHA" \
+                --deny-self-hosted-runners || return 1
+            done
+          }
+          verify_release_tag() {
+            test "$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)" = "$GITHUB_SHA"
+          }
+          verify_installers
           sha256sum "$mac" "$windows" > SHA256SUMS
 
           tag="movroot-$GITHUB_SHA"
           if release=$(gh release view "$tag" --json isDraft,targetCommitish); then
             if [[ $(jq -r .isDraft <<< "$release") == false ]]; then
-              echo "Release $tag is already published."
+              verify_release_tag
+              gh release download "$tag" --dir published --pattern "$mac" --pattern "$windows" --pattern SHA256SUMS
+              (cd published && sha256sum -c SHA256SUMS && verify_installers)
               exit 0
             fi
             test "$(jq -r .targetCommitish <<< "$release")" = "$GITHUB_SHA"
           else
             gh release create "$tag" --draft --target "$GITHUB_SHA" \
               --title "Movroot (${GITHUB_SHA:0:12})" \
-              --notes "Built from commit $GITHUB_SHA. See the README for installation and signing details."
+              --notes "Built from commit $GITHUB_SHA in $GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID. See the README for installation and signing details."
           fi
           gh release upload "$tag" "$mac" "$windows" SHA256SUMS --clobber
 
-          # Only the current main commit can advance the latest release.
+          gh release download "$tag" --dir downloaded --pattern "$mac" --pattern "$windows" --pattern SHA256SUMS
+          cmp SHA256SUMS downloaded/SHA256SUMS
+          (cd downloaded && sha256sum -c SHA256SUMS && verify_installers)
+          if gh api "repos/$GH_REPO/git/ref/tags/$tag" --silent 2>/dev/null; then
+            verify_release_tag
+          fi
+
+          # A presentation-only advance does not invalidate this candidate.
           main_sha=$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)
           if [[ "$main_sha" != "$GITHUB_SHA" ]]; then
-            echo "Main has advanced to $main_sha. Leaving $tag as a draft."
-            exit 0
+            comparison=$(gh api "repos/$GH_REPO/compare/$GITHUB_SHA...$main_sha")
+            if ! jq -e '.status == "ahead" and (.files | length < 300) and
+                all(.files[] | .filename, (.previous_filename // .filename);
+                test("^(README[.]md|ARCHITECTURE[.]md|AGENTS[.]md|docs/.*|agent-notes/.*)$"))' \
+                <<< "$comparison" >/dev/null; then
+              echo "Main has release changes. Leaving $tag as a draft."
+              exit 0
+            fi
           fi
+          test "$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)" = "$main_sha"
+          if ! gh api "repos/$GH_REPO/git/ref/tags/$tag" --silent 2>/dev/null; then
+            gh api "repos/$GH_REPO/git/refs" --method POST \
+              -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" --silent
+          fi
+          verify_release_tag
           gh release edit "$tag" --draft=false --latest

@@ -1,15 +1,31 @@
-# Movroot
+<p align="center"><img src="src-tauri/icons/128x128@2x.png" width="96" height="96" alt="Movroot icon"></p>
 
-Movroot helps you understand, search, and organize files on your computer. It uses your own Meta Model API key.
+<h1 align="center">Movroot</h1>
 
-## Download
+<p align="center">Search and organize the files you already have, even when their names tell you nothing.</p>
 
-Downloading an installer is the recommended way for hackathon judges to try Movroot.
+<p align="center">
+  <a href="https://github.com/abishek1303/movroot/releases/latest/download/Movroot-macos-arm64.dmg"><strong>Download for macOS</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/abishek1303/movroot/releases/latest/download/Movroot-windows-x64.exe"><strong>Download for Windows</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/abishek1303/movroot/releases/latest/download/SHA256SUMS">SHA-256 checksums</a>
+</p>
 
-- [Download for macOS — Apple Silicon (.dmg)](https://github.com/abishek1303/movroot/releases/latest/download/Movroot-macos-arm64.dmg)
-- [Download for Windows — x64 (.exe)](https://github.com/abishek1303/movroot/releases/latest/download/Movroot-windows-x64.exe)
+Movroot is a local-first desktop app. Point it at a folder to understand supported files, find them by what they contain, and review a plan to rename or move them. Muse Ember analyzes bounded excerpts and prepared images. Its per-token pricing keeps the cost tied to the content processed, and Movroot reuses compatible results locally. [Muse Ember pricing](https://dev.meta.ai/docs/pricing-rate-limits#muse-ember-pricing)
 
-Both installers and their SHA-256 checksums are on the [latest GitHub Release](https://github.com/abishek1303/movroot/releases/latest).
+## Tested local workflows
+
+| Native test                                                    | Verified scope |
+| -------------------------------------------------------------- | -------------: |
+| Discover and page through a synthetic folder                   |   40,001 files |
+| Apply and undo file organization against independent manifests |   10,001 files |
+
+These offline tests measure discovery and filesystem operations. [Engineering evidence](agent-notes/acceptance/m8-release-acceptance.md)
+
+## Install and verify
+
+Both installers and their SHA-256 checksums are on the [latest GitHub Release](https://github.com/abishek1303/movroot/releases/latest). Compare the downloaded file with its checksum using `shasum -a 256` on macOS or `Get-FileHash -Algorithm SHA256` on Windows. For an attested release, verify the intended commit and packaging workflow using the [release verification procedure](agent-notes/plans/hackathon-submission.md#release-and-installer-safety).
 
 1. Download and install Movroot. On macOS, open the DMG and drag Movroot to Applications. On Windows, run the downloaded installer.
 2. Launch Movroot.
