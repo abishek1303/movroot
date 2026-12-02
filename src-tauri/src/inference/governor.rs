@@ -270,37 +270,41 @@ mod tests {
 
     #[test]
     fn reports_controlled_transport_throughput() {
-        tauri::async_runtime::block_on(async {
-            for capacity in [4, 8, 16, 32] {
-                let mut policy = Recovery {
-                    target: capacity,
-                    ..Recovery::default()
-                };
-                let start = Instant::now();
-                let mut jobs = tokio::task::JoinSet::new();
-                let mut sent = 0;
-                let mut peak = 0;
-                while sent < 64 || !jobs.is_empty() {
-                    if sent < 64 && policy.claim(Instant::now(), 1000) {
-                        sent += 1;
-                        peak = peak.max(policy.live);
-                        jobs.spawn(tokio::time::sleep(Duration::from_millis(750)));
-                    }
-                    tokio::select! {
-                        result = jobs.join_next(), if !jobs.is_empty() => {
-                            result.unwrap().unwrap();
-                            policy.complete(Instant::now(), Some(200), false, None, Quota::default(), Duration::from_millis(750));
-                            policy.target = capacity;
-                        }
-                        _ = tokio::time::sleep(Duration::from_millis(5)) => {}
-                    }
+        // Feed the governor a fixed transport latency and polling interval so
+        // host timer granularity cannot change the peak being measured.
+        let latency = Duration::from_millis(750);
+        for capacity in [4, 8, 16, 32] {
+            let mut policy = Recovery {
+                target: capacity,
+                ..Recovery::default()
+            };
+            let start = Instant::now();
+            let mut replies = VecDeque::new();
+            let mut sent = 0;
+            let mut peak = 0;
+            for milliseconds in (0..60_000).step_by(5) {
+                let now = start + Duration::from_millis(milliseconds);
+                while replies.front().is_some_and(|reply| *reply <= now) {
+                    replies.pop_front();
+                    policy.complete(now, Some(200), false, None, Quota::default(), latency);
+                    policy.target = capacity;
                 }
-                assert_eq!(peak, capacity);
-                eprintln!(
-                    "controlled transport: concurrency={capacity}; requests=64; peak={peak}; rps={:.2}",
-                    64.0 / start.elapsed().as_secs_f64()
-                );
+                if sent == 64 && replies.is_empty() {
+                    eprintln!(
+                        "controlled transport: concurrency={capacity}; requests={sent}; peak={peak}; rps={:.2}",
+                        64.0 / now.duration_since(start).as_secs_f64()
+                    );
+                    break;
+                }
+                if sent < 64 && policy.claim(now, 1000) {
+                    sent += 1;
+                    peak = peak.max(policy.live);
+                    replies.push_back(now + latency);
+                }
             }
-        });
+            assert_eq!(sent, 64);
+            assert!(replies.is_empty());
+            assert_eq!(peak, capacity);
+        }
     }
 }

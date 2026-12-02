@@ -430,6 +430,51 @@ mod tests {
     use super::*;
     use std::mem::offset_of;
 
+    #[test]
+    fn discovers_nested_files_under_pinned_directories() {
+        let base = std::env::temp_dir().join(format!("movroot-nested-{}", uuid::Uuid::new_v4()));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(base.clone());
+        let nested = base.join("Existing/Client notes/Alpha/Notes");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir(base.join("Launch notes")).unwrap();
+        std::fs::write(nested.join("fixture.txt"), b"synthetic").unwrap();
+
+        let root = Root::open(&base).unwrap();
+        let mut children = Vec::new();
+        for name in ["Existing", "Client notes", "Alpha", "Notes"] {
+            let parent = children.last().unwrap_or(&root);
+            children.push(
+                parent
+                    .discovery_child(name)
+                    .unwrap_or_else(|error| panic!("could not pin {name}: {error:?}")),
+            );
+        }
+        let (listing, resources) = super::super::discovery::scan(
+            &root,
+            &std::sync::atomic::AtomicBool::new(false),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            resources.len(),
+            1,
+            "discovery returned {}",
+            serde_json::to_string(&listing).unwrap()
+        );
+        assert_eq!(
+            resources[0].parents,
+            ["Existing", "Client notes", "Alpha", "Notes"]
+        );
+        assert_eq!(root.open_file(&resources[0]).unwrap().1, 9);
+    }
+
     fn file_id(handle: &OwnedHandle) -> [u8; 16] {
         let mut info = fs::FILE_ID_INFO::default();
         // The output buffer matches FileIdInfo and the handle remains alive.

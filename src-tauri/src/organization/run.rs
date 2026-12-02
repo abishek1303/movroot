@@ -1297,6 +1297,7 @@ mod tests {
             let listing: Value = serde_json::to_value(listing).unwrap();
             let generation = Uuid::parse_str(listing["generation"].as_str().unwrap()).unwrap();
             let ids = device.listing_files(scope, generation).unwrap();
+            assert_eq!(ids.len(), count, "discovery returned {listing}");
             let (_, mut sources) = device.scoped_selection(scope, generation, &ids).unwrap();
             sources.sort_by(|a, b| a.object.cmp(&b.object));
             let source = sources[0].clone();

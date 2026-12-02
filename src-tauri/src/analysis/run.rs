@@ -1617,7 +1617,16 @@ mod tests {
                     }
                 })
                 .await
-                .unwrap();
+                .unwrap_or_else(|_| {
+                    let packet = active.updates(0);
+                    panic!(
+                        "analysis attempt {attempt} stalled in {} with {:?}, {} sends and peak {}",
+                        packet.phase,
+                        packet.counts,
+                        transport.calls.load(Ordering::Relaxed),
+                        transport.peak.load(Ordering::Relaxed)
+                    );
+                });
                 scheduled.await.unwrap();
                 let packet = active.updates(0);
                 assert_eq!(
