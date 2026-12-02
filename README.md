@@ -16,7 +16,7 @@ Both installers and their SHA-256 checksums are on the [latest GitHub Release](h
 3. Enter a Meta Model API project key with access to Muse Ember and select **Validate and save**. Use **Get an API key** to open the [Meta Model API dashboard](https://dev.meta.ai/).
 4. Start organizing or searching files. To search, add files or folders to your Library first.
 
-macOS Apple Silicon is the primary release target. Windows x64 is also a release target. Intel macOS and Linux are currently unsupported.
+Apple Silicon with macOS 26 or later is the primary release target. Windows x64 is also a release target. Intel macOS and Linux are currently unsupported.
 
 - **macOS** — The app is ad-hoc signed and unnotarized. Gatekeeper may block a downloaded copy. If macOS offers **Open Anyway** under **System Settings → Privacy & Security**, use it only after confirming you downloaded Movroot from this repository. Clean-user launch and live Meta API use with the distributed installer are unverified.
 - **Windows** — The installer is unsigned. Microsoft Defender SmartScreen may warn or block it. The current-user installer downloads WebView2 if it is missing. Installation, launch, and live Meta API use with the distributed installer are unverified.
