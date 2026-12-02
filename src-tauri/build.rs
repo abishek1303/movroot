@@ -1,4 +1,6 @@
 fn main() {
+    // Tauri embeds the desktop icons when compiling the application context.
+    println!("cargo::rerun-if-changed=icons");
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
         tauri_build::AppManifest::new().commands(&[
             "select_device_scope",

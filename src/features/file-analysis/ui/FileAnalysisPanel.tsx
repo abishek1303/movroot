@@ -35,11 +35,7 @@ import type {
   WorkspaceExclusions,
   ScopeId,
 } from "../../discovery/application/contracts";
-import type {
-  Entry,
-  ImageMode,
-  SemanticFileAnalysis,
-} from "../application/contracts";
+import type { ImageMode, SemanticFileAnalysis } from "../application/contracts";
 import { ReviewPreview } from "./ReviewPreview";
 import {
   fileAnalysisPolicy,
@@ -249,7 +245,6 @@ export function FileAnalysisPanel({
       setSavingExclusion(false);
     }
   }
-  const [entries, setEntries] = useState<Entry[]>([]);
   const [progress, setProgress] = useState<
     Partial<Record<FileId, FileProgress>>
   >({});
@@ -398,15 +393,6 @@ export function FileAnalysisPanel({
         },
         stage: setStage,
         usage: () => refreshUsageView((value) => value + 1),
-        prepared(items) {
-          const accepted = items.filter((item) => submitted.has(item.fileId));
-          const updated = new Set(accepted.map((item) => item.fileId));
-          if (updated.size)
-            setEntries((previous) => [
-              ...previous.filter((entry) => !updated.has(entry.fileId)),
-              ...accepted,
-            ]);
-        },
         running() {},
         progress(file, value) {
           if (submitted.has(file))
@@ -437,17 +423,11 @@ export function FileAnalysisPanel({
   }
 
   const usage = analysis.usage();
-  const {
-    total,
-    unsupported,
-    success,
-    settled,
-    pendingSelection,
-    retryRequiredIds,
-  } = useMemo(
-    () => summarizeAnalysis(selection, progress),
-    [selection, progress],
-  );
+  const { total, unsupported, success, pendingSelection, retryRequiredIds } =
+    useMemo(
+      () => summarizeAnalysis(selection, progress),
+      [selection, progress],
+    );
   const proposalSelection = useMemo(
     () => selection.filter((id) => !proposalExclusions.has(id)),
     [selection, proposalExclusions],
@@ -851,7 +831,12 @@ export function FileAnalysisPanel({
       )}
       {stage && (
         <div className="analysis-actions">
-          <button className="footer-back" onClick={() => controller.cancel()}>
+          <button
+            type="button"
+            className="footer-back"
+            data-severity="danger"
+            onClick={() => controller.cancel()}
+          >
             Cancel analysis
           </button>
         </div>
@@ -1182,7 +1167,6 @@ export function FileAnalysisPanel({
                 motion={motionEnabled}
                 phase={phase}
                 unsupported={total > 0 && unsupported === total}
-                settled={settled}
                 total={total}
                 success={success}
               />
@@ -1280,7 +1264,6 @@ export function FileAnalysisPanel({
                     outcome?.state === "finished" && "error" in outcome.attempt
                       ? outcome.attempt.error
                       : undefined;
-                  const entry = entries.find((item) => item.fileId === id);
                   return (
                     <li key={id} className="browser-row">
                       {
@@ -1295,8 +1278,7 @@ export function FileAnalysisPanel({
                                   : error
                                     ? "failed"
                                     : outcome?.state === "skipped" ||
-                                        outcome?.state === "excluded" ||
-                                        entry?.status === "excluded"
+                                        outcome?.state === "excluded"
                                       ? "skipped"
                                       : !stage
                                         ? interrupted

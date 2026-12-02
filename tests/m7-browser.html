@@ -39,6 +39,7 @@
       let calls = 0;
       let analysisDelay = 120;
       let credentialsConfigured = location.hash.includes("visual");
+      let onboardingSaveBusy = !credentialsConfigured;
       const results = fileNames.map((name, index) => ({
         id: ids[index],
         version: generation,
@@ -207,8 +208,16 @@
                 (location.hash.includes("visual") ? 0 : 10_000_000)
               );
             case "set_muse_ember_key":
+              if (request.key === "LLM_123_billing_fixture")
+                throw { code: "httpFailure", httpStatus: 402 };
+              if (request.key === "LLM_123_http_fixture")
+                throw { code: "httpFailure", httpStatus: 418 };
               if (request.key !== "LLM_123_fixture")
                 throw { code: "authentication" };
+              if (onboardingSaveBusy) {
+                onboardingSaveBusy = false;
+                throw { code: "busy" };
+              }
               credentialsConfigured = true;
               return null;
             case "ask_movroot":
@@ -453,19 +462,52 @@
               key.type === "password",
               "Onboarding exposed the entered key",
             );
-            button("Show key").click();
-            await wait(() => key.type === "text", "reveal entered key");
+            assert(
+              key.labels[0]?.textContent.trim() === "Meta Muse Ember API key",
+              "Onboarding should ask only for the Meta Muse Ember API key",
+            );
+            await new Promise((resolve) => setTimeout(resolve, 5200));
+            assert(
+              recorded("list_library_sources").length === 0,
+              "Library rescanned before key setup finished",
+            );
+            const visibilityToggle = () =>
+              key.form.querySelector("[aria-controls=onboarding-key]");
             key.value = "invalid_fixture";
-            button("Validate and save").click();
+            visibilityToggle().click();
+            await wait(() => key.type === "text", "show entered key");
+            assert(key.value === "invalid_fixture", "Showing changed the key");
+            visibilityToggle().click();
+            await wait(() => key.type === "password", "hide entered key");
+            visibilityToggle().click();
+            await wait(() => key.type === "text", "show key before saving");
+            button("Save key").click();
             await wait(
               () => $("dialog[open]")?.textContent.includes("Meta rejected"),
               "rejected key message",
             );
-            key.value = "LLM_123_fixture";
-            button("Validate and save").click();
+            assert(key.type === "password", "Saving did not hide the key");
+            key.value = "LLM_123_billing_fixture";
+            button("Save key").click();
+            await wait(
+              () => $("dialog[open]")?.textContent.includes("active billing"),
+              "billing failure message",
+            );
+            key.value = "LLM_123_http_fixture";
+            button("Save key").click();
+            await wait(
+              () => $("dialog[open]")?.textContent.includes("HTTP 418"),
+              "unexpected HTTP failure message",
+            );
+            key.value = "  LLM_123_fixture  ";
+            button("Save key").click();
             await wait(
               () => !$("#onboarding-key") && credentialsConfigured,
-              "onboarding save",
+              "onboarding save after a busy response",
+            );
+            await wait(
+              () => recorded("library_changes").length > 0,
+              "Library sync enabled after key setup",
             );
             button("Choose folder").click();
             await wait(

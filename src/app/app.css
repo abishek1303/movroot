@@ -109,6 +109,17 @@ button:disabled {
   opacity: 0.55;
   cursor: default;
 }
+button[data-severity="danger"] {
+  color: #fff;
+  background: #a52f3f;
+  border-color: #b84957;
+}
+button[data-severity="danger"]:enabled:hover {
+  background: #8e2635;
+}
+button[data-severity="danger"]:enabled:active {
+  background: #74202c;
+}
 :focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 3px;
@@ -1835,7 +1846,7 @@ input[type="checkbox"] {
 }
 .analysis-ring-label span {
   color: var(--text);
-  font-size: clamp(1.25rem, 3vw, 1.8rem);
+  font-size: clamp(0.95rem, 2.3vw, 1.25rem);
   font-weight: 700;
   font-variant-numeric: tabular-nums;
 }
@@ -1970,7 +1981,7 @@ input[type="checkbox"] {
     [data-status-kind="processing"]
   )
   .analysis-status-mark {
-  width: 0.5rem;
+  width: 0.65rem;
   background: currentColor;
 }
 .analysis-status-mark svg {
@@ -2399,6 +2410,70 @@ input[type="checkbox"] {
   margin-top: 0;
   font-size: 1.1rem;
 }
+.key-onboarding {
+  width: 22rem;
+  border-color: color-mix(in srgb, var(--text) 26%, transparent);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 12%),
+    0 1.25rem 3.5rem rgb(0 0 0 / 35%);
+}
+@supports (backdrop-filter: blur(1px)) {
+  .key-onboarding {
+    background: linear-gradient(
+      to bottom,
+      color-mix(in srgb, var(--surface) 79%, transparent),
+      color-mix(in srgb, var(--surface) 91%, transparent)
+    );
+    backdrop-filter: blur(20px) saturate(125%);
+  }
+  .key-onboarding::backdrop {
+    background: rgb(0 0 0 / 34%);
+    backdrop-filter: blur(8px);
+  }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .key-onboarding {
+    background: var(--surface);
+    backdrop-filter: none;
+  }
+  .key-onboarding::backdrop {
+    background: rgb(0 0 0 / 55%);
+    backdrop-filter: none;
+  }
+}
+.key-onboarding form {
+  display: grid;
+  gap: var(--space-3);
+}
+.key-onboarding :is(h2, p) {
+  margin: 0;
+}
+.key-onboarding p:empty {
+  position: absolute;
+}
+.key-onboarding-field {
+  position: relative;
+}
+.key-onboarding-field input {
+  width: 100%;
+  padding-inline-end: 2.65rem;
+}
+.key-onboarding-field input::-ms-reveal {
+  display: none;
+}
+.key-onboarding-field .provider-icon {
+  position: absolute;
+  inset-block: 0.2rem;
+  inset-inline-end: 0.2rem;
+  min-height: 0;
+  background: transparent;
+}
+.key-onboarding-field .provider-icon:hover:enabled {
+  background: var(--surface);
+}
+.key-onboarding .primary {
+  justify-self: end;
+}
 .collection-header .column-sort {
   text-align: start;
   border-color: transparent;
@@ -2542,12 +2617,6 @@ details.workflow-notice > summary {
 }
 .workflow-content .category-count {
   line-height: 1.45rem;
-}
-.workflow-content
-  .analysis-ring:not([data-phase="running"])
-  .analysis-ring-label
-  span {
-  font-size: clamp(0.95rem, 2.3vw, 1.25rem);
 }
 .analyze-stage .analysis-column-header,
 .analyze-stage .browser-row {
@@ -2748,12 +2817,6 @@ details.workflow-notice > summary {
 .history-list .browser-row {
   border-color: color-mix(in srgb, var(--border) 40%, transparent);
   padding-block: 0.45rem;
-}
-.analysis-row-status[data-status-kind="processing"] .analysis-status-mark {
-  width: 1rem;
-  border: 2px solid color-mix(in srgb, var(--accent) 28%, transparent);
-  border-top-color: var(--accent);
-  background: transparent;
 }
 .proposal-error {
   display: grid;

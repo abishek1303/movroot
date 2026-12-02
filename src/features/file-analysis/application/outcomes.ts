@@ -19,18 +19,10 @@ export function summarizeAnalysis(
 ) {
   let unsupported = 0;
   let success = 0;
-  let settled = 0;
   const pendingSelection: FileId[] = [];
   const retryRequiredIds: FileId[] = [];
   for (const id of cohort) {
     const outcome = progress[id];
-    if (
-      outcome?.state === "finished" ||
-      outcome?.state === "excluded" ||
-      outcome?.state === "skipped" ||
-      outcome?.state === "cancelled"
-    )
-      settled++;
     if (outcome?.state === "finished" && "result" in outcome.attempt) {
       success++;
     } else if (unsupportedOutcome(outcome)) {
@@ -49,7 +41,6 @@ export function summarizeAnalysis(
     total: cohort.length,
     unsupported,
     success,
-    settled,
     pendingSelection,
     retryRequiredIds,
   };

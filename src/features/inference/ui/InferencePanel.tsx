@@ -17,8 +17,10 @@ const messages: Partial<Record<Failure["code"], string>> = {
   credentialMissing: "Save a Muse Ember API key first.",
   credentialConfiguration: "Could not read the API key configuration.",
   credentialStore: "The operating system credential store is unavailable.",
-  authentication: "Meta rejected the API key.",
+  authentication:
+    "Meta rejected the API key. Copy the full key from Meta and try again.",
   accessDenied: "This project does not have access to Muse Ember.",
+  requestRejected: "Meta could not process the request. Try again shortly.",
   rateLimited: "Meta rate-limited the request.",
   network: "Could not reach Meta. Check your connection and try again.",
   providerUnavailable: "Meta is temporarily unavailable. Try again shortly.",
@@ -29,16 +31,26 @@ const messages: Partial<Record<Failure["code"], string>> = {
   refused: "The model refused to process the example.",
   providerFailed: "The provider reported an inference failure.",
   schemaMismatch: "The response did not match the diagnostic schema.",
+  invalidResponse: "Meta returned an unexpected response. Try again shortly.",
+  responseLimit: "Meta returned a larger response than Movroot could read.",
   invalidJson: "The model output was not valid JSON.",
   missingOutput: "The response contained no final text.",
   unexpectedOutput: "The response contained an unexpected output type.",
   budgetExceeded: "The diagnostic dispatch budget was reached.",
-  staleSession: "Reopen Settings and try again.",
+  busy: "Movroot is finishing another task. Try again in a moment.",
+  staleSession: "The connection session expired. Try again.",
+  transportError:
+    "Movroot could not complete the request. Restart Movroot and try again.",
 };
 
 export function explainCredentialFailure(error: Failure): string {
   const message =
-    messages[error.code] ?? "The provider operation could not be completed.";
+    error.httpStatus === 402
+      ? "Meta requires an active billing account. Check billing in the Meta Model API dashboard."
+      : (messages[error.code] ??
+        (error.httpStatus == null
+          ? "The provider operation could not be completed."
+          : `Meta could not complete the request (HTTP ${error.httpStatus}).`));
   return error.retryAfterSeconds == null
     ? message
     : `${message} Try again after ${error.retryAfterSeconds} seconds.`;

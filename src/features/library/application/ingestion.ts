@@ -94,7 +94,6 @@ export function createLibraryIngestion(
       {
         started() {},
         stage() {},
-        prepared() {},
         running() {},
         progress(id, state) {
           record(id, state);

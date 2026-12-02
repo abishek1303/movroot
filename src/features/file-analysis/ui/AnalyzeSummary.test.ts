@@ -152,7 +152,6 @@ test("current cohort counts cached, skipped and unsupported files and ignores st
     total: 5,
     success: 1,
     unsupported: 1,
-    settled: 4,
     pendingSelection: [skippedId, changedId, retryId],
     retryRequiredIds: [retryId],
   });

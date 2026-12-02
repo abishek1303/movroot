@@ -35,6 +35,7 @@ const displayDate = (stamp: number | null) =>
 
 export function LibraryScreen({
   active,
+  automaticSync,
   beginOperation,
   port,
   revision,
@@ -45,6 +46,7 @@ export function LibraryScreen({
   motion,
 }: {
   active: boolean;
+  automaticSync: boolean;
   beginOperation(): (() => void) | undefined;
   port: LibraryPort;
   revision: number;
@@ -223,6 +225,7 @@ export function LibraryScreen({
     }
   });
   useEffect(() => {
+    if (!automaticSync) return;
     const startup = window.setTimeout(() => void poll(true), 5000);
     const interval = window.setInterval(() => void poll(true), 5 * 60 * 1000);
     const notifications = window.setInterval(() => void poll(false), 2500);
@@ -232,7 +235,7 @@ export function LibraryScreen({
       window.clearInterval(notifications);
       operation.current?.abort();
     };
-  }, []);
+  }, [automaticSync]);
   useEffect(() => {
     void port.refreshWatch().catch(() => {});
   }, [port, revision]);

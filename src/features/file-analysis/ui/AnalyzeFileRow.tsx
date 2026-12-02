@@ -35,14 +35,7 @@ export function AnalyzeStatus({
   useGSAP(
     () => {
       if (!motion || !visible) return;
-      if (status === "processing") {
-        gsap.to(".analysis-status-mark", {
-          rotation: 360,
-          duration: 0.9,
-          repeat: -1,
-          ease: "none",
-        });
-      } else if (status === "queued") {
+      if (status === "queued" || status === "processing") {
         gsap.fromTo(
           ".analysis-status-mark",
           { opacity: 0.45, scale: 0.75 },

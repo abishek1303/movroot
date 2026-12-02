@@ -3,7 +3,7 @@ import {
   failureSchema,
   type Failure,
 } from "../../inference/application/contracts";
-import { semanticAnalysis, type Entry, type ImageMode } from "./contracts";
+import { semanticAnalysis, type ImageMode } from "./contracts";
 import type { Binding, FileAnalysis, FileProgress } from "./run";
 
 export function needsKey(code?: Failure["code"]) {
@@ -30,7 +30,6 @@ interface Submission {
 interface Observer {
   started(): void;
   stage(stage: "checking" | "running"): void;
-  prepared(items: Entry[]): void;
   running(ids: FileId[]): void;
   progress(file: FileId, value: FileProgress): void;
   progressBatch?(updates: [FileId, FileProgress][]): void;
@@ -153,10 +152,6 @@ export function createAnalysisController(analysis: FileAnalysis) {
               observer.stage("running");
               running = true;
             }
-            const entries = packet.rows.flatMap((row) =>
-              row.entry ? [row.entry] : [],
-            );
-            if (entries.length) observer.prepared(entries);
             const updates: [FileId, FileProgress][] = [];
             const record = (id: FileId, progress: FileProgress) =>
               updates.push([id, progress]);

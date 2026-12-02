@@ -300,7 +300,11 @@
                   return lifecycleUpdate(
                     binding,
                     0,
-                    [["reused"], ["excluded", "unsupportedResource"]],
+                    [
+                      ["reused"],
+                      ["excluded", "unsupportedResource"],
+                      ["dispatching"],
+                    ],
                     false,
                   );
                 }
@@ -441,7 +445,30 @@
               button("Retry analysis").click();
               await wait(
                 () =>
-                  finishAnalysis && ring() === "Processed: 2 of 4, 50 percent",
+                  finishAnalysis && ring() === "Analyzed: 1 of 4, 25 percent",
+              );
+              assert(
+                document.querySelector(".analysis-ring-label span")
+                  .textContent === "1 / 4",
+                "Live progress should display the successful scan count",
+              );
+              const marks = ["queued", "processing"].map((status) =>
+                document.querySelector(
+                  `[data-status-kind="${status}"] .analysis-status-mark`,
+                ),
+              );
+              assert(
+                marks.every(
+                  (mark) =>
+                    mark &&
+                    getComputedStyle(mark).backgroundColor ===
+                      "rgb(55, 137, 223)",
+                ),
+                "Queued and processing files should both have blue marks",
+              );
+              assert(
+                button("Cancel analysis").dataset.severity === "danger",
+                "Cancel analysis should use the danger button",
               );
               button("Cancel analysis").click();
               await wait(

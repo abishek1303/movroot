@@ -22,7 +22,7 @@ import { AppearanceSegments } from "./AppearanceSegments";
 import { gsap, useGSAP } from "../components/motion/engine";
 import { accentNames, loadAppearance, saveAppearance } from "./appearance";
 import model from "../../fixtures/file-semantic-v1.json";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { createFileAnalysis } from "../features/file-analysis/application/run";
 import { tauriFileAnalysisRun } from "../infrastructure/inference/tauri-file-analysis-run";
 import { InferencePanel } from "../features/inference/ui/InferencePanel";
@@ -62,6 +62,8 @@ function loadImageMode(): ImageMode {
 }
 
 export function App() {
+  const [keySetupComplete, setKeySetupComplete] = useState(false);
+  const completeKeySetup = useCallback(() => setKeySetupComplete(true), []);
   const [provider, setProvider] = useState<InferenceProvider>();
   useEffect(() => {
     let current = true;
@@ -327,7 +329,10 @@ export function App() {
           </button>
         </div>
       </header>
-      <KeyOnboarding credentials={muse.credentials} />
+      <KeyOnboarding
+        credentials={muse.credentials}
+        onComplete={completeKeySetup}
+      />
       <main className="app-content">
         {settingsOpen && (
           <section
@@ -521,6 +526,7 @@ export function App() {
         >
           <LibraryScreen
             active={tab === "library" && !settingsOpen}
+            automaticSync={keySetupComplete}
             port={tauriLibrary}
             beginOperation={beginSourceOperation}
             revision={historyRevision}

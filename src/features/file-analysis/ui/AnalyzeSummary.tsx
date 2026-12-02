@@ -59,7 +59,6 @@ export function AnalyzeSummary({
   filter,
   motion,
   phase,
-  settled,
   total,
   success,
   unsupported,
@@ -70,7 +69,6 @@ export function AnalyzeSummary({
   motion: boolean;
   unsupported?: boolean;
   phase: "running" | "complete" | "failed" | "interrupted";
-  settled: number;
   total: number;
   success: number;
 }) {
@@ -85,8 +83,7 @@ export function AnalyzeSummary({
   const counts = useRef(new Map<string, number>());
   const ring = useRef<HTMLDivElement>(null);
   const arc = useRef<SVGCircleElement>(null);
-  const number = useRef<HTMLSpanElement>(null);
-  const animated = useRef({ ratio: 0, count: 0 });
+  const animated = useRef({ ratio: 0 });
   const groupKey = JSON.stringify(groups);
   const pendingGroups = useRef(groupKey);
   const updateTimer = useRef<number | undefined>(undefined);
@@ -205,8 +202,7 @@ export function AnalyzeSummary({
       revertOnUpdate: true,
     },
   );
-  const ratio = total ? settled / total : 0;
-  const count = phase === "running" ? settled : success;
+  const ratio = total ? success / total : 0;
   useLayoutEffect(() => {
     const value = animated.current;
     function paint() {
@@ -214,21 +210,15 @@ export function AnalyzeSummary({
         "stroke-dashoffset",
         String(100 - value.ratio * 100),
       );
-      if (number.current)
-        number.current.textContent =
-          phase === "running"
-            ? `${Math.round(value.ratio * 100)}%`
-            : `${Math.round(value.count)} / ${total}`;
     }
     if (!motion) {
-      Object.assign(value, { ratio, count });
+      value.ratio = ratio;
       paint();
       return;
     }
     paint();
     const tween = gsap.to(value, {
       ratio,
-      count,
       duration: 0.32,
       ease: "power2.out",
       onUpdate: paint,
@@ -236,10 +226,10 @@ export function AnalyzeSummary({
     return () => {
       tween.kill();
     };
-  }, [ratio, count, total, phase, motion]);
+  }, [ratio, motion]);
   useGSAP(
     () => {
-      if (!motion || phase !== "complete" || settled !== total) return;
+      if (!motion || phase !== "complete" || success !== total) return;
       gsap.fromTo(
         ".analysis-ring-track",
         { rotation: -90 },
@@ -271,12 +261,12 @@ export function AnalyzeSummary({
     },
     {
       scope: ring,
-      dependencies: [phase, motion, settled, total],
+      dependencies: [phase, motion, success, total],
       revertOnUpdate: true,
     },
   );
   const label = {
-    running: "Processed",
+    running: "Analyzed",
     complete: "Analyzed",
     failed: unsupported ? "No supported files" : "Failed",
     interrupted: "Interrupted",
@@ -294,7 +284,7 @@ export function AnalyzeSummary({
         data-phase={phase}
         ref={ring}
         role="img"
-        aria-label={`${label}: ${count} of ${total}${phase === "running" ? `, ${Math.round(ratio * 100)} percent` : ""}`}
+        aria-label={`${label}: ${success} of ${total}${phase === "running" ? `, ${Math.round(ratio * 100)} percent` : ""}`}
       >
         <svg
           className="analysis-ring-track"
@@ -314,12 +304,10 @@ export function AnalyzeSummary({
         </svg>
         <div className="analysis-ring-label" aria-hidden="true">
           {Mark && <Mark className="analysis-ring-mark" />}
-          <span ref={number}>
-            {phase === "running"
-              ? `${Math.round(ratio * 100)}%`
-              : `${success} / ${total}`}
+          <span>
+            {success} / {total}
           </span>
-          {phase !== "running" && <small>{label}</small>}
+          <small>{label}</small>
         </div>
       </div>
       <div className="analysis-category-cards" ref={cards}>
