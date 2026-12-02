@@ -187,6 +187,7 @@ export function createAnalysisController(analysis: FileAnalysis) {
                 record(row.fileId, {
                   state: "excluded",
                   reason: row.entry.error,
+                  ...(row.entry.metadata && { metadataOnly: true }),
                 });
               } else if (row.state === "failed") {
                 const error = failureSchema.safeParse({ code: row.error });

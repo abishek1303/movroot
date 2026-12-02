@@ -158,6 +158,7 @@ export type FileProgress =
   | {
       state: "excluded";
       reason: Extract<Entry, { status: "excluded" }>["error"];
+      metadataOnly?: boolean;
     }
   | { state: "finished"; attempt: Attempt };
 

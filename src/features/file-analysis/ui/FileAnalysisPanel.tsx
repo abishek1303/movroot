@@ -9,7 +9,7 @@ import { AnalyzeSummary, rankCategories } from "./AnalyzeSummary";
 import { Pagination } from "../../../components/Pagination";
 import type { Plan } from "../../organization/application/organization";
 import type { ExecutionStatus } from "../../organization/application/execution";
-import { summarizeAnalysis } from "../application/outcomes";
+import { exclusionLabel, summarizeAnalysis } from "../application/outcomes";
 import type { ExecutionAction } from "../../organization/application/execution";
 import type { OrganizationIntent } from "../../history/application/history";
 import type { OrganizationPort } from "../../organization/application/organization";
@@ -1260,6 +1260,7 @@ export function FileAnalysisPanel({
                 {currentFiles.map((file) => {
                   const id = file.fileId;
                   const outcome = progress[id];
+                  const exclusion = exclusionLabel(outcome);
                   const result =
                     outcome?.state === "finished" && "result" in outcome.attempt
                       ? outcome.attempt.result
@@ -1292,6 +1293,7 @@ export function FileAnalysisPanel({
                                           ? "processing"
                                           : "queued"
                             }
+                            label={exclusion}
                             motion={motionEnabled && !review}
                           />
                           <div className="analysis-file-identity">
@@ -1329,6 +1331,7 @@ export function FileAnalysisPanel({
                                 onInspect={() => inspect(id)}
                               />
                             )}
+                            {exclusion && <small>{exclusion}</small>}
                           </div>
                         </>
                       }

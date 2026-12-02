@@ -43,6 +43,7 @@ pub struct Prepared {
     sources: Vec<(CatalogResource, [u8; 32])>,
     current_parents: HashMap<String, Vec<String>>,
     preview_ids: HashMap<String, Uuid>,
+    capture_stems: HashMap<String, String>,
     frozen: Vec<Value>,
     locked: Vec<Value>,
     inherited: Vec<Value>,
@@ -72,6 +73,60 @@ fn clip(text: &str, limit: usize) -> String {
         end -= 1;
     }
     text[..end].to_owned()
+}
+
+fn capture_stem(name: &str, suggested: &Value) -> Option<String> {
+    let original = std::path::Path::new(name).file_stem()?.to_str()?;
+    let lower = original.to_ascii_lowercase();
+    let suffix = lower
+        .strip_prefix("screenshot")
+        .or_else(|| lower.strip_prefix("screen shot"))?
+        .trim_start();
+    let automatic = suffix.is_empty()
+        || suffix
+            .strip_prefix('(')
+            .and_then(|number| number.strip_suffix(')'))
+            .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+        || suffix
+            .as_bytes()
+            .get(0..5)
+            .is_some_and(|date| date[..4].iter().all(u8::is_ascii_digit) && date[4] == b'-');
+    let stem = suggested.as_str()?;
+    (automatic
+        && stem.len() <= 80
+        && !stem.starts_with('.')
+        && !private(stem)
+        && model::valid_component(stem)
+        && model::name_key(stem) != model::name_key(original))
+    .then(|| stem.to_owned())
+}
+
+fn reuse_capture_stems(
+    choices: &mut [Value],
+    members: &[Member],
+    candidates: &HashMap<String, String>,
+) {
+    let mut used = members
+        .iter()
+        .filter_map(|member| std::path::Path::new(&member.name).file_stem()?.to_str())
+        .chain(choices.iter().filter_map(|choice| choice["n"].as_str()))
+        .map(model::name_key)
+        .collect::<HashSet<_>>();
+    let mut available =
+        24usize.saturating_sub(choices.iter().filter(|c| c["n"].is_string()).count());
+    for choice in choices {
+        if available == 0 {
+            break;
+        }
+        if matches!(choice["k"].as_str(), Some("folder" | "root"))
+            && choice["n"].is_null()
+            && let Some(stem) = choice["f"].as_str().and_then(|id| candidates.get(id))
+            && used.insert(model::name_key(stem))
+        {
+            choice["n"] = json!(stem);
+            available -= 1;
+        }
+    }
 }
 
 fn card(alias: &str, result: &Value, coverage: &Value, format: &str) -> Option<Value> {
@@ -150,6 +205,7 @@ pub async fn prepare(
         sources: Vec::new(),
         current_parents: HashMap::new(),
         preview_ids: HashMap::new(),
+        capture_stems: HashMap::new(),
         frozen: Vec::new(),
         locked: Vec::new(),
         inherited: Vec::new(),
@@ -217,6 +273,9 @@ pub async fn prepare(
                         && !private(&name)
                     {
                         card["nameCue"] = json!(clip(stem, 48));
+                        if let Some(stem) = capture_stem(&name, &a.result["suggestedStem"]) {
+                            prepared.capture_stems.insert(alias.clone(), stem);
+                        }
                     }
                     m.result = Some(a.receipt);
                     m.digest = Some(a.digest);
@@ -969,6 +1028,11 @@ pub async fn generate(
     let mut final_folders = prepared.frozen;
     final_folders.extend(folders);
     let mut final_choices = choices;
+    reuse_capture_stems(
+        &mut final_choices,
+        &prepared.members,
+        &prepared.capture_stems,
+    );
     for choice in &mut final_choices {
         let intent = choice["k"].as_str().ok_or("schemaMismatch")?.to_owned();
         if intent == "current" {
@@ -1256,6 +1320,7 @@ mod tests {
             sources: Vec::new(),
             current_parents: HashMap::new(),
             preview_ids: HashMap::new(),
+            capture_stems: HashMap::new(),
             locked: Vec::new(),
             frozen: Vec::new(),
             inherited: Vec::new(),
@@ -1327,6 +1392,37 @@ mod tests {
     #[test]
     fn direct_proposal_repairs_overlong_folder_descriptions() {
         check_publication(4, false, FixtureDecision::RepairFolderDescription);
+    }
+
+    #[test]
+    fn defaults_to_safe_unique_content_names_for_generic_screenshots_being_moved() {
+        let stem = json!("movroot-analysis-results");
+        assert_eq!(
+            capture_stem("Screenshot 2026-11-30 at 1.52.10 PM.png", &stem).as_deref(),
+            stem.as_str()
+        );
+        assert!(capture_stem("Screenshot (42).png", &stem).is_some());
+        assert!(capture_stem("Screenshot from launch.png", &stem).is_none());
+        assert!(capture_stem("Screenshot (42).png", &json!("CON")).is_none());
+        assert!(capture_stem("Screenshot (42).png", &json!("path/traversal")).is_none());
+        assert!(capture_stem("Screenshot (42).png", &json!("api key")).is_none());
+        let mut choices = [
+            json!({"f":"f1","k":"folder","n":null}),
+            json!({"f":"f2","k":"root","n":null}),
+            json!({"f":"f3","k":"keep","n":null}),
+            json!({"f":"f4","k":"folder","n":"some-existing-stem"}),
+        ];
+        let candidates = HashMap::from([
+            ("f1".to_owned(), "Analysis results".to_owned()),
+            ("f2".to_owned(), "ANALYSIS RESULTS".to_owned()),
+            ("f3".to_owned(), "Overview".to_owned()),
+            ("f4".to_owned(), "Different".to_owned()),
+        ]);
+        reuse_capture_stems(&mut choices, &[], &candidates);
+        assert_eq!(choices[0]["n"], "Analysis results");
+        assert!(choices[1]["n"].is_null());
+        assert!(choices[2]["n"].is_null());
+        assert_eq!(choices[3]["n"], "some-existing-stem");
     }
 
     #[test]

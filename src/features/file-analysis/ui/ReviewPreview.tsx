@@ -429,6 +429,7 @@ export function ReviewPreview({
       (!plan || needsExclusionUpdate) &&
       consumed.current !== request);
   const displayPlan = preparing ? null : plan;
+  const previewCount = draftPreview?.assignments.size ?? 0;
   const displayedFolders = preparing
     ? draftPreview?.folders
     : displayPlan?.folders;
@@ -850,47 +851,62 @@ export function ReviewPreview({
         </p>
       )}
       {(preparing || displayPlan) && (
-        <div className="review-layout" aria-busy={preparing}>
-          <FilesystemBrowser
-            title="Proposed organization"
-            query={preparing ? "" : query}
-            onSearch={setQuery}
-            searchDisabled={preparing}
-            controls={
-              request?.selected.length && !intent?.plan && !preparing ? (
-                <button
-                  type="button"
-                  className="workflow-icon-button"
-                  aria-label="Regenerate proposal"
-                  title="Regenerate proposal"
-                  disabled={busy || processing}
-                  onClick={() => void generate(false, true)}
-                >
-                  <RefreshCw aria-hidden="true" />
-                </button>
-              ) : undefined
-            }
-            embedded
-          >
-            {preparing || hasMatches ? (
-              <FolderExplorer
-                root={root}
-                searching={!preparing && Boolean(terms)}
-                inspected={inspected}
-                onInspect={preparing ? undefined : inspect}
-                autoExpand={revealGenerated ? autoExpand : undefined}
-                animation={
-                  visible && motionEnabled
-                    ? preparing
-                      ? draftPreview
-                      : (displayPlan ?? undefined)
-                    : undefined
-                }
-              />
-            ) : (
-              <p className="collection-empty">No matching files</p>
-            )}
-          </FilesystemBrowser>
+        <div className="review-layout" data-preparing={preparing}>
+          {preparing && (
+            <div className="proposal-progress" role="status">
+              <FolderInput aria-hidden="true" />
+              <span>
+                {previewCount
+                  ? `${previewCount.toLocaleString()} file placements ready to preview`
+                  : "Preparing your organization proposal…"}
+              </span>
+              <LoaderCircle className="workflow-spinner" aria-hidden="true" />
+            </div>
+          )}
+          {(!preparing ||
+            (draftPreview?.folders.length ?? 0) > 0 ||
+            previewCount > 0) && (
+            <FilesystemBrowser
+              title="Proposed organization"
+              query={preparing ? "" : query}
+              onSearch={setQuery}
+              searchDisabled={preparing}
+              controls={
+                request?.selected.length && !intent?.plan && !preparing ? (
+                  <button
+                    type="button"
+                    className="workflow-icon-button"
+                    aria-label="Regenerate proposal"
+                    title="Regenerate proposal"
+                    disabled={busy || processing}
+                    onClick={() => void generate(false, true)}
+                  >
+                    <RefreshCw aria-hidden="true" />
+                  </button>
+                ) : undefined
+              }
+              embedded
+            >
+              {preparing || hasMatches ? (
+                <FolderExplorer
+                  root={root}
+                  searching={!preparing && Boolean(terms)}
+                  inspected={inspected}
+                  onInspect={preparing ? undefined : inspect}
+                  autoExpand={revealGenerated ? autoExpand : undefined}
+                  animation={
+                    visible && motionEnabled
+                      ? preparing
+                        ? draftPreview
+                        : (displayPlan ?? undefined)
+                      : undefined
+                  }
+                />
+              ) : (
+                <p className="collection-empty">No matching files</p>
+              )}
+            </FilesystemBrowser>
+          )}
         </div>
       )}
       <dialog

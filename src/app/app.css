@@ -2986,7 +2986,29 @@ details.workflow-notice > summary {
     transform: rotate(360deg);
   }
 }
-.review-layout[aria-busy="true"] .explorer-row:not([aria-expanded]) {
+.proposal-progress {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 1rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--muted);
+}
+.proposal-progress svg {
+  flex: 0 0 1.25rem;
+  width: 1.25rem;
+  height: 1.25rem;
+  color: var(--accent);
+}
+.proposal-progress .workflow-spinner {
+  margin-inline-start: auto;
+}
+.proposal-progress + .filesystem-browser {
+  margin-top: var(--space-2);
+}
+.review-layout[data-preparing="true"] .explorer-row:not([aria-expanded]) {
   cursor: default;
 }
 .review-layout .explorer-chevron svg {
@@ -3173,6 +3195,16 @@ details.workflow-notice > summary {
 .proposal-summary strong {
   color: var(--text);
   font-size: 1.4rem;
+}
+@media (max-width: 560px) {
+  .proposal-summary {
+    gap: var(--space-1);
+  }
+  .proposal-summary > div {
+    padding: var(--space-1);
+    font-size: 0.8rem;
+    overflow-wrap: anywhere;
+  }
 }
 .workflow-dialog.review-inspector {
   margin: auto;
