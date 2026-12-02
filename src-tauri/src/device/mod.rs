@@ -1134,7 +1134,12 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn library_file_rescan_reads_only_the_tracked_nested_file() {
-        use crate::persistence::{Store, library::FileAccess};
+        use crate::persistence::{
+            Store,
+            library::FileAccess,
+            search::tests::{seed, semantic},
+        };
+        use sha2::{Digest, Sha256};
 
         let base = std::path::Path::new("/private/tmp").join(format!("movroot-{}", Uuid::new_v4()));
         let folder = base.join("workspace");
@@ -1157,6 +1162,25 @@ mod tests {
             .unwrap();
         state.discover_and_reconcile(work, Some(&storage)).unwrap();
         let registration = state.library_registration(scope.scope_id).unwrap();
+        let workspace = registration.workspace.clone();
+        tauri::async_runtime::block_on(store.write(move |db| {
+            let mut analyses = Vec::new();
+            for (name, contents) in [("chosen.txt", "fixture"), ("sibling.txt", "sibling")] {
+                let version = db.query_row(
+                    "SELECT v.id FROM file_versions v JOIN files f ON f.id=v.file_id
+                     WHERE f.workspace_id=?1 AND f.display_name=?2",
+                    rusqlite::params![workspace, name],
+                    |row| row.get::<_, String>(0),
+                )?;
+                analyses.push((
+                    version,
+                    Sha256::digest(contents).into(),
+                    semantic(contents, "Fixture"),
+                ));
+            }
+            seed(db, &workspace, &analyses)
+        }))
+        .unwrap();
         let row = |query: &str| {
             let page =
                 tauri::async_runtime::block_on(store.library_files(query.into(), None, 0, 5))
