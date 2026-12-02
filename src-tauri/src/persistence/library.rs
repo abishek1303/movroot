@@ -318,21 +318,34 @@ impl Store {
         size: i64,
     ) -> Result<Page<FileRow>> {
         self.read(move |db| {
+            let indexed = "WITH indexed AS (
+                SELECT ref.file_version_id,r.id,row_number() OVER (
+                    PARTITION BY ref.file_version_id ORDER BY r.published_at DESC,r.id DESC
+                ) AS rank
+                FROM published_file_result_refs ref
+                JOIN analysis_profiles profile ON profile.id=ref.profile_id
+                JOIN analysis_results r ON r.id=ref.analysis_result_id
+                WHERE profile.provider_key=?3 AND profile.model_key=?4
+                  AND profile.semantic_schema=?5 AND profile.pipeline_revision=?6
+            )";
             let filter = format!(
-                "FROM files f JOIN workspaces w ON w.id=f.workspace_id
-                 WHERE f.removed_at IS NULL AND {VISIBLE} AND (?2 IS NULL OR w.id=?2)
+                "FROM indexed a
+                 JOIN file_versions v ON v.id=a.file_version_id AND v.superseded_at IS NULL
+                 JOIN files f ON f.id=v.file_id
+                 JOIN workspaces w ON w.id=f.workspace_id
+                 WHERE a.rank=1 AND f.removed_at IS NULL AND {VISIBLE} AND (?2 IS NULL OR w.id=?2)
                    AND instr(lower(f.display_name),lower(?1))>0"
             );
-            let count = db.query_row(&format!("SELECT count(*) {filter}"), params![query,workspace], |r| r.get(0))?;
+            let [provider,model,schema,pipeline] = super::search::profile();
+            let count = db.query_row(&format!("{indexed} SELECT count(*) {filter}"), params![query,workspace,provider,model,schema,pipeline], |r| r.get(0))?;
             let mut statement = db.prepare(&format!(
-                "WITH page AS (
-                    SELECT f.id,w.id AS workspace,f.display_name,w.label,f.parent_path_json,f.extension,f.object_key
-                    {filter} ORDER BY f.display_name COLLATE NOCASE,f.id LIMIT ?3 OFFSET ?4
+                "{indexed}, page AS (
+                    SELECT f.id,w.id AS workspace,f.display_name,w.label,f.parent_path_json,f.extension,f.object_key,
+                           v.id AS version,a.id AS result
+                    {filter} ORDER BY f.display_name COLLATE NOCASE,f.id LIMIT ?7 OFFSET ?8
                  )
-                 SELECT p.id,p.workspace,p.display_name,p.label,p.parent_path_json,p.extension,v.id,a.id,
+                 SELECT p.id,p.workspace,p.display_name,p.label,p.parent_path_json,p.extension,p.version,p.result,
                      json_extract(a.semantic_json,'$.summary'),
-                     (SELECT i.state FROM analysis_run_items i JOIN analysis_runs r ON r.id=i.run_id
-                      WHERE i.file_version_id=v.id ORDER BY r.started_at DESC,i.id DESC LIMIT 1),
                      (SELECT max(scan.finished_at) FROM file_versions seen
                       JOIN discovery_run_files observed ON observed.file_version_id=seen.id
                       JOIN discovery_runs scan ON scan.id=observed.scan_id WHERE seen.file_id=p.id),
@@ -344,36 +357,18 @@ impl Store {
                        THEN 'Source unavailable' END FROM library_sources s
                        WHERE s.workspace_id=p.workspace AND s.removed_at IS NULL
                          AND (length(s.object_key)=0 OR s.object_key=p.object_key))
-                 FROM page p LEFT JOIN file_versions v ON v.file_id=p.id AND v.superseded_at IS NULL
-                 LEFT JOIN analysis_results a ON a.id=(
-                     SELECT r.id FROM published_file_result_refs ref
-                     JOIN analysis_profiles profile ON profile.id=ref.profile_id
-                     JOIN analysis_results r ON r.id=ref.analysis_result_id
-                     WHERE ref.file_version_id=v.id AND profile.provider_key=?5 AND profile.model_key=?6
-                       AND profile.semantic_schema=?7 AND profile.pipeline_revision=?8
-                     ORDER BY r.published_at DESC,r.id DESC LIMIT 1)
+                 FROM page p JOIN analysis_results a ON a.id=p.result
                  ORDER BY p.display_name COLLATE NOCASE,p.id"
             ))?;
-            let [provider,model,schema,pipeline] = super::search::profile();
-            let rows = statement.query_map(params![query,workspace,size,offset,provider,model,schema,pipeline], |row| {
-                let result: Option<String> = row.get(7)?;
-                let state: Option<String> = row.get(9)?;
+            let rows = statement.query_map(params![query,workspace,provider,model,schema,pipeline,size,offset], |row| {
                 let mut parents: Vec<String> = decode_json(row.get(4)?)?;
                 parents.insert(0, row.get(3)?);
                 Ok(FileRow {
                     id: row.get(0)?, workspace: row.get(1)?, name: row.get(2)?, parents,
                     extension: row.get(5)?, version: row.get(6)?, summary: row.get(8)?,
-                    last_scan: row.get(10)?, sources: decode_json(row.get(11)?)?, source_status: row.get(12)?,
-                    status: if result.is_some() {"Indexed"} else { match state.as_deref() {
-                        Some("claimed" | "awaitingValidation") => "Analyzing",
-                        Some("failed") => "Analysis failed",
-                        Some("interrupted") => "Interrupted",
-                        Some("queued") => "Queued",
-                        Some("cancelled") => "Cancelled",
-                        Some("skipped") => "Analysis skipped",
-                        _ => "Awaiting analysis",
-                    }},
-                    result,
+                    last_scan: row.get(9)?, sources: decode_json(row.get(10)?)?, source_status: row.get(11)?,
+                    status: "Indexed",
+                    result: row.get(7)?,
                 })
             })?.collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(Page { rows, count })
@@ -478,6 +473,51 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(counts, (4, 4, 4));
+        });
+    }
+
+    #[test]
+    fn library_pages_only_files_with_a_published_analysis() {
+        tauri::async_runtime::block_on(async {
+            let directory = Directory::new();
+            populated_v10(&directory.0, 12, Vec::new());
+            let store = Store::start(&directory.0).unwrap();
+            store.write(|db| {
+                db.execute(
+                    "DELETE FROM analysis_results WHERE file_version_id IN (
+                        SELECT v.id FROM file_versions v JOIN files f ON f.id=v.file_id
+                        WHERE f.display_name='record-00000.txt'
+                    )",
+                    [],
+                )?;
+                db.execute(
+                    "UPDATE analysis_results SET state='staged', published_at=NULL WHERE file_version_id IN (
+                        SELECT v.id FROM file_versions v JOIN files f ON f.id=v.file_id
+                        WHERE f.display_name='record-00001.txt'
+                    )",
+                    [],
+                )?;
+                Ok(())
+            }).await.unwrap();
+            let page = store
+                .library_files(String::new(), None, 0, 2)
+                .await
+                .unwrap();
+            assert_eq!(page.count, 10);
+            assert_eq!(page.rows.len(), 2);
+            assert!(
+                page.rows
+                    .iter()
+                    .all(|file| file.result.is_some() && file.summary.is_some())
+            );
+            for filename in ["record-00000.txt", "record-00001.txt"] {
+                let found = store
+                    .library_files(filename.into(), None, 0, 10)
+                    .await
+                    .unwrap();
+                assert_eq!(found.count, 0);
+                assert!(found.rows.is_empty());
+            }
         });
     }
 

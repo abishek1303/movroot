@@ -119,6 +119,7 @@ fn project(item: &Evidence, access: Access, index: usize) -> Option<Value> {
         Some("text" | "sample") => "textExcerpt",
         Some("image") if item.coverage["resized"] == true => "scaledFrame",
         Some("image") => "fullFrame",
+        Some("videoFrame") => "sampledVideoFrame",
         Some("original")
             if item
                 .extension
@@ -272,9 +273,21 @@ pub(crate) async fn ask(
         result = gather(store,device,scope,question,allow_unverified) => result?,
     };
     if candidates.is_empty() {
-        return Ok(Reply {outcome:Outcome::NoMatches,
-            answer:"I found no searchable evidence for this question. Try different words or analyze a folder.".into(),
-            files:Vec::new(),estimated_nanos:None,via_ember:false});
+        let workspaces = store.search_workspaces().await.map_err(persistence)?;
+        if !workspaces
+            .iter()
+            .any(|workspace| scope.is_none_or(|id| id == workspace.id))
+        {
+            return Err(Failure::new("searchContextRequired"));
+        }
+        return Ok(Reply {
+            outcome: Outcome::NoMatches,
+            answer: "I found no matching files. Try different words or scan more files in Library."
+                .into(),
+            files: Vec::new(),
+            estimated_nanos: None,
+            via_ember: false,
+        });
     }
     let (body, reserve) = request(question, &mut candidates)?;
     let key = tokio::select! {
@@ -637,6 +650,40 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn search_requires_context_without_resolving_credentials_or_dispatching() {
+        tauri::async_runtime::block_on(async {
+            let directory = Directory::new();
+            let store = Store::start(&directory.0).unwrap();
+            assert!(store.search_workspaces().await.unwrap().is_empty());
+            let state = State::default();
+            state.page_ready();
+            let (lease, cancel) = state.begin(state.page_session().unwrap(), 1).unwrap();
+            let count = AtomicUsize::new(0);
+            let provider = Fake {
+                response: Value::Null,
+                count: &count,
+                dispatched: None,
+            };
+            let result = ask(
+                &store,
+                &DeviceState::default(),
+                &state,
+                lease,
+                cancel,
+                &provider,
+                async { panic!("empty catalog must not resolve credentials") },
+                None,
+                "Find my project notes",
+                None,
+                false,
+            )
+            .await;
+            assert_eq!(result.err().unwrap().code, "searchContextRequired");
+            assert_eq!(count.load(Ordering::Relaxed), 0);
+        });
     }
 
     #[test]

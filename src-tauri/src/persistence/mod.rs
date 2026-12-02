@@ -35,6 +35,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0015_workspace_exclusions.sql"),
     include_str!("migrations/0016_hidden_catalog.sql"),
     include_str!("migrations/0017_analysis_refresh.sql"),
+    include_str!("migrations/0018_metadata_summaries.sql"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -200,7 +201,7 @@ fn open(directory: &Path) -> Result<(File, Connection)> {
 fn migrate(connection: &mut Connection, migrations: &[&str]) -> Result<()> {
     loop {
         let version: i32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if matches!(version, 2 | 3 | 7 | 10 | 11 | 16) && migrations.len() > version as usize {
+        if matches!(version, 2 | 3 | 7 | 10 | 11 | 16 | 17) && migrations.len() > version as usize {
             let application: i32 =
                 connection.pragma_query_value(None, "application_id", |row| row.get(0))?;
             if application != APPLICATION_ID {

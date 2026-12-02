@@ -3306,6 +3306,10 @@ details.workflow-notice > summary {
   margin: 0;
 }
 
+.search-intro > button.primary {
+  margin-top: 1.1rem;
+}
+
 .search-examples {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

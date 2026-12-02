@@ -1,16 +1,21 @@
 import type { FileId } from "../../discovery/application/contracts";
 import type { FileProgress } from "./run";
 
-export function exclusionLabel(outcome: FileProgress | undefined) {
+export function exclusionLabel(
+  outcome: FileProgress | undefined,
+  extension?: string,
+) {
   if (outcome?.state !== "excluded") return undefined;
-  if (outcome.metadataOnly) return "Metadata only";
+  if (outcome.metadataOnly) return "Summary unavailable";
   switch (outcome.reason) {
     case "limitExceeded":
       return "Exceeds file preparation limits";
     case "unsupportedResource":
       return "Content format unsupported";
     case "decodeFailed":
-      return "Could not read file content";
+      return /^(mov|mp4|m4v)$/i.test(extension ?? "")
+        ? "Could not extract a video frame"
+        : "Could not read file content";
     case "pdfEncrypted":
       return "Encrypted PDF";
     default:
@@ -20,13 +25,14 @@ export function exclusionLabel(outcome: FileProgress | undefined) {
 
 function unsupportedOutcome(outcome: FileProgress | undefined): boolean {
   return (
-    outcome?.state === "excluded" &&
-    [
-      "unsupportedResource",
-      "pdfEncrypted",
-      "limitExceeded",
-      "decodeFailed",
-    ].includes(outcome.reason)
+    outcome?.state === "summarized" ||
+    (outcome?.state === "excluded" &&
+      [
+        "unsupportedResource",
+        "pdfEncrypted",
+        "limitExceeded",
+        "decodeFailed",
+      ].includes(outcome.reason))
   );
 }
 

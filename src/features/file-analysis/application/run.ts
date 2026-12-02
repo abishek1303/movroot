@@ -60,6 +60,7 @@ export const packetSchema = z.strictObject({
           "awaitingValidation",
           "succeeded",
           "reused",
+          "summarized",
           "failed",
           "cancelled",
           "skipped",
@@ -155,6 +156,7 @@ export type Attempt = {
 
 export type FileProgress =
   | { state: "queued" | "analyzing" | "skipped" | "cancelled" }
+  | { state: "summarized"; summary: string }
   | {
       state: "excluded";
       reason: Extract<Entry, { status: "excluded" }>["error"];

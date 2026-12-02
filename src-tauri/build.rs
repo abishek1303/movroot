@@ -1,4 +1,21 @@
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo::rerun-if-changed=src/device/video_frame.m");
+        cc::Build::new()
+            .file("src/device/video_frame.m")
+            .flag("-fobjc-arc")
+            .flag("-Wno-deprecated-declarations")
+            .compile("movroot_video_frame");
+        for framework in [
+            "AVFoundation",
+            "CoreMedia",
+            "CoreGraphics",
+            "Foundation",
+            "ImageIO",
+        ] {
+            println!("cargo::rustc-link-lib=framework={framework}");
+        }
+    }
     // Tauri embeds the desktop icons when compiling the application context.
     println!("cargo::rerun-if-changed=icons");
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(

@@ -172,6 +172,11 @@ export function createAnalysisController(analysis: FileAnalysis) {
                     ...(row.metrics && { metrics: row.metrics }),
                   },
                 });
+              } else if (row.state === "summarized" && row.result) {
+                record(row.fileId, {
+                  state: "summarized",
+                  summary: row.result.summary,
+                });
               } else if (
                 row.state === "dispatching" ||
                 row.state === "awaitingValidation"

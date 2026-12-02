@@ -398,6 +398,8 @@ struct Context {
     provider: Arc<dyn Provider>,
     resolve_key: fn() -> Result<String, crate::inference::Failure>,
     fresh_scan: bool,
+    summarize_metadata: bool,
+    sample_video: bool,
 }
 
 pub(crate) async fn coordinate(
@@ -419,6 +421,8 @@ pub(crate) async fn coordinate(
         provider: Arc::new(Meta(window.state::<reqwest::Client>().inner().clone())),
         resolve_key: super::resolve_file_key,
         fresh_scan,
+        summarize_metadata: _background_read.is_none(),
+        sample_video: cfg!(target_os = "macos"),
     };
     run(
         context, active, store, sources, mode, budget, parent, retry_ids,
@@ -675,10 +679,13 @@ impl Workers {
         };
         // Queue likely images outside the general preparation pool. Magic bytes
         // and the decoder still enforce the actual format and allocation limits.
-        let image = if matches!(
-            source.extension().to_ascii_lowercase().as_str(),
-            "png" | "jpg" | "jpeg"
-        ) {
+        let extension = source.extension().to_ascii_lowercase();
+        let summarize_metadata = self.context.summarize_metadata && !continuing;
+        let sample_video = cfg!(target_os = "macos")
+            && self.context.sample_video
+            && summarize_metadata
+            && matches!(extension.as_str(), "mov" | "mp4" | "m4v");
+        let image = if sample_video || matches!(extension.as_str(), "png" | "jpg" | "jpeg") {
             Some(tokio::select! {
                 _ = self.active.wait_stop(&self.active.admissions_closed) => return Err("cancelled"),
                 slot = self.images.acquire() => slot.map_err(|_| "unavailable")?,
@@ -700,7 +707,38 @@ impl Workers {
         let mode = self.mode;
         let prepared = tauri::async_runtime::spawn_blocking(move || {
             let _admission = (read, memory);
-            worker.prepare_for_run(mode, &cancelled)
+            #[cfg(target_os = "macos")]
+            if sample_video {
+                return worker.prepare_video_frame(&extension, &cancelled);
+            }
+            let mut input = worker.prepare_for_run(mode, &cancelled)?;
+            if summarize_metadata
+                && let crate::device::analysis::AnalysisInput::Metadata(metadata) = &input
+                && matches!(
+                    metadata.kind,
+                    "archive" | "audio" | "video" | "pdf" | "image" | "data" | "text"
+                )
+                && !cancelled.load(Ordering::Acquire)
+                && let Ok(digest) = worker.digest()
+            {
+                let mut facts =
+                    serde_json::to_value(metadata).map_err(|_| DeviceError::Unavailable)?;
+                let name = worker.name();
+                if name.len() <= 160 && !crate::organization::run::private(&name) {
+                    facts["filename"] = json!(name);
+                }
+                input = crate::device::analysis::AnalysisInput::Prepared(
+                    crate::device::analysis::PreparedFile {
+                        format: "text",
+                        content: crate::device::analysis::Content::Text(facts.to_string()),
+                        coverage: crate::device::analysis::AnalysisCoverage::Metadata {
+                            source_bytes: metadata.source_bytes as usize,
+                        },
+                    },
+                    digest,
+                );
+            }
+            Ok(input)
         })
         .await
         .map_err(|_| "unavailable")?;
@@ -735,7 +773,9 @@ impl Workers {
             slot = crate::device::resources::PAYLOAD.acquire_many(weight) => slot.map_err(|_| "unavailable")?,
         };
         ledger.representation = match prepared.coverage {
-            crate::device::analysis::AnalysisCoverage::Image { .. } => "preparedImage",
+            crate::device::analysis::AnalysisCoverage::Metadata { .. } => "metadata",
+            crate::device::analysis::AnalysisCoverage::Image { .. }
+            | crate::device::analysis::AnalysisCoverage::VideoFrame { .. } => "preparedImage",
             crate::device::analysis::AnalysisCoverage::Original {
                 dimensions: Some(_),
                 ..
@@ -786,6 +826,7 @@ impl Workers {
                 .map_err(|_| "persistenceUnavailable")?;
             match cached {
                 Some(cached) => Some(cached),
+                None if ledger.representation == "metadata" => None,
                 None => self
                     .store
                     .compatible_prior_result(
@@ -832,8 +873,12 @@ impl Workers {
                 }
             }
             ledger.reused = Some(cached.receipt);
+            row.state = if ledger.representation == "metadata" {
+                "summarized"
+            } else {
+                "reused"
+            };
             self.save_file(&source, ledger).await?;
-            row.state = "reused";
             row.receipt = Some(cached.receipt);
             row.result = Some(super::progress::project(cached.result));
             return Ok(());
@@ -890,7 +935,11 @@ impl Workers {
             .await;
         match outcome {
             Ok((receipt, semantic)) => {
-                row.state = "succeeded";
+                row.state = if ledger.representation == "metadata" {
+                    "summarized"
+                } else {
+                    "succeeded"
+                };
                 row.receipt = Some(receipt);
                 row.result = Some(super::progress::project(semantic));
                 Ok(())
@@ -1437,6 +1486,8 @@ mod tests {
                 }),
                 resolve_key: || Ok("fixture".into()),
                 fresh_scan: false,
+                summarize_metadata: false,
+                sample_video: false,
             };
             let task = tauri::async_runtime::spawn(run(
                 context,
@@ -1553,6 +1604,17 @@ mod tests {
                     assert!(
                         !body.contains("private-fixture") && !body.contains("archived members")
                     );
+                    if body.contains("file metadata only") {
+                        assert!(
+                            (body.contains("f-archive.zip") && body.contains("archiveTypes"))
+                                || body.contains("video-midpoint.mov")
+                        );
+                        assert!(!body.contains("input_file") && !body.contains("input_image"));
+                    }
+                    if body.contains("one frame sampled") {
+                        assert!(body.contains("data:image/jpeg;base64,"));
+                        assert!(!body.contains("video-midpoint.mov"));
+                    }
                     let slow = body.contains("Slow test marker");
                     let timeout = body.contains("Timeout test marker");
                     if slow {
@@ -1629,6 +1691,26 @@ mod tests {
                 .unwrap()
                 .set_len(128 * 1024 * 1024)
                 .unwrap();
+            std::fs::write(
+                folder.join("video-midpoint.mov"),
+                include_bytes!("../../../fixtures/test-media/video-midpoint.mov"),
+            )
+            .unwrap();
+            #[cfg(target_os = "macos")]
+            {
+                use std::io::Write;
+                let mut movie = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(folder.join("video-midpoint.mov"))
+                    .unwrap();
+                // A valid QuickTime padding atom makes the fixture exceed the
+                // old limit without checking a large movie into the repo.
+                let padding = 132u32 * 1024 * 1024;
+                let length = movie.metadata().unwrap().len();
+                movie.write_all(&padding.to_be_bytes()).unwrap();
+                movie.write_all(b"free").unwrap();
+                movie.set_len(length + u64::from(padding)).unwrap();
+            }
             std::fs::write(folder.join("h-binary.bin"), [0, 128, 255]).unwrap();
             std::fs::write(folder.join("i-corrupt.csv"), [0, 128, 255]).unwrap();
 
@@ -1677,6 +1759,8 @@ mod tests {
                 provider: transport.clone(),
                 resolve_key: || Ok("synthetic".into()),
                 fresh_scan: false,
+                summarize_metadata: false,
+                sample_video: false,
             };
             let mut published_while_slow = false;
             for attempt in 1..=3 {
@@ -1743,7 +1827,7 @@ mod tests {
                         .get(if attempt == 2 { "reused" } else { "succeeded" }),
                     Some(&27)
                 );
-                assert_eq!(packet.counts.get("excluded"), Some(&4));
+                assert_eq!(packet.counts.get("excluded"), Some(&5));
                 assert_eq!(packet.counts.get("failed"), Some(&1));
                 if attempt == 2 {
                     assert_eq!(transport.calls.load(Ordering::Relaxed), 28);
@@ -1809,6 +1893,118 @@ mod tests {
                 saved, 54,
                 "both published rounds remain available to History"
             );
+            let attempts = [
+                ("f-archive.zip", false, "summarized", 56),
+                ("f-archive.zip", false, "summarized", 56),
+                ("video-midpoint.mov", false, "summarized", 57),
+                ("video-midpoint.mov", true, "succeeded", 58),
+                ("video-midpoint.mov", true, "reused", 58),
+                ("g-large.mp4", true, "excluded", 58),
+            ];
+            for (index, (name, sample_video, state, sends)) in attempts.into_iter().enumerate() {
+                if sample_video && !cfg!(target_os = "macos") {
+                    break;
+                }
+                let attempt = 4 + index as u32;
+                let source = sources.iter().find(|file| file.name() == name).unwrap();
+                #[cfg(target_os = "macos")]
+                if state == "succeeded" {
+                    use crate::device::analysis::{AnalysisInput, Content};
+                    let AnalysisInput::Prepared(frame, digest) = source
+                        .prepare_video_frame("mov", &AtomicBool::new(false))
+                        .unwrap()
+                    else {
+                        panic!("expected a prepared frame")
+                    };
+                    assert_eq!(source.digest().unwrap(), digest);
+                    let Content::Image { bytes, .. } = frame.content else {
+                        panic!("expected JPEG")
+                    };
+                    let frame = image::load_from_memory(&bytes).unwrap().to_rgb8();
+                    let pixel = frame.get_pixel(32, 32).0;
+                    assert!(
+                        pixel[1] > 180 && pixel[0] < 70,
+                        "expected a green midpoint frame"
+                    );
+                }
+                let binding = Binding {
+                    run_id: Uuid::new_v4(),
+                    ..binding
+                };
+                let active = registry
+                    .register(binding, attempt, [attempt as u8; 32])
+                    .unwrap()
+                    .0;
+                let task = tauri::async_runtime::spawn(run(
+                    Context {
+                        summarize_metadata: true,
+                        sample_video,
+                        ..context.clone()
+                    },
+                    active.clone(),
+                    store.clone(),
+                    vec![source.clone()],
+                    ImageMode::Prepared,
+                    0,
+                    None,
+                    Default::default(),
+                ));
+                tokio::time::timeout(Duration::from_secs(35), async {
+                    loop {
+                        let packet = active.updates(0);
+                        for candidate in packet.candidates {
+                            active.verdict(candidate.receipt, true);
+                        }
+                        if packet.phase == "terminal" {
+                            assert_eq!(
+                                packet.counts.get(state),
+                                Some(&1),
+                                "{name}: {:?}",
+                                packet
+                                    .rows
+                                    .iter()
+                                    .map(|row| (
+                                        row.state,
+                                        row.error,
+                                        row.entry
+                                            .as_ref()
+                                            .and_then(|entry| entry["error"].as_str())
+                                    ))
+                                    .collect::<Vec<_>>()
+                            );
+                            assert!(packet.rows.iter().any(|row| {
+                                row.state == state
+                                    && if state == "excluded" {
+                                        row.entry.as_ref().is_some_and(|entry| {
+                                            entry["error"] == "decodeFailed"
+                                                && entry.get("metadata").is_none()
+                                        })
+                                    } else {
+                                        row.result.as_ref().is_some_and(|result| {
+                                            result["summary"] == "Synthetic reply"
+                                        })
+                                    }
+                            }));
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("sampled video scenario {name} ({state}) timed out"));
+                task.await.unwrap();
+                assert_eq!(transport.calls.load(Ordering::Relaxed), sends);
+            }
+            let evidence = store
+                .read(|db| {
+                    Ok(db.query_row(
+                "SELECT count(*) FROM published_file_result_refs WHERE representation='metadata'",
+                [], |row| row.get::<_, i64>(0),
+            )?)
+                })
+                .await
+                .unwrap();
+            assert_eq!(evidence, 0);
             drop(context);
             drop(store);
             let _ = std::fs::remove_dir_all(root);

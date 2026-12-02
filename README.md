@@ -78,7 +78,7 @@ These offline tests measure discovery and filesystem operations. [Engineering ev
 
 ## Data and charges
 
-Movroot stores keys in macOS Keychain or Windows Credential Manager. The catalog, analysis, and operation history are saved locally. File analysis sends supported content to Meta. Search sends your question and eligible summaries. Organization sends eligible summaries and permitted file or folder labels. Meta’s data and billing terms apply. Settings offers an optional limit covering recorded usage estimates and outstanding requests. Local sync updates the catalog. Moving and renaming files require your approval.
+Movroot stores keys in macOS Keychain or Windows Credential Manager. The catalog, analysis, and operation history are saved locally. Analyze sends supported content to Meta. For other eligible files, it may send basic file details and a filtered filename to generate a summary. Search sends your question and eligible summaries. Organization sends eligible summaries and permitted file or folder labels. Meta’s data and billing terms apply. Settings offers an optional limit covering recorded usage estimates and outstanding requests. Local sync updates the catalog. Moving and renaming files require your approval.
 
 ## Development
 

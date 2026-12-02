@@ -148,6 +148,7 @@ fn card(alias: &str, result: &Value, coverage: &Value, format: &str) -> Option<V
         Some("text")=>"textExcerpt",
         Some("image") if coverage["resized"]==true=>"scaledFrame",
         Some("image")=>"fullFrame",
+        Some("videoFrame")=>"sampledVideoFrame",
         Some("original") if format=="pdf"=>"pdfUncertain",
         Some("original")=>"originalImage",
         _=>return None,

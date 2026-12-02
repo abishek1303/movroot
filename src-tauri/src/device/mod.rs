@@ -15,6 +15,8 @@ mod preview;
 mod read;
 pub(crate) mod resources;
 pub(crate) mod search;
+#[cfg(target_os = "macos")]
+mod video_frame;
 pub(crate) mod watch;
 pub use read::ReadMode;
 pub const MAX_READ_BYTES: usize = read::MAX_BYTES;
@@ -225,10 +227,8 @@ pub(crate) struct CatalogResource {
 
 impl CatalogResource {
     pub(crate) fn digest_budget(&self) -> u64 {
-        self.resource
-            .size
-            .unwrap_or(read::ANALYSIS_DIGEST_LIMIT as u64)
-            .min(read::ANALYSIS_DIGEST_LIMIT as u64)
+        let limit = read::analysis_digest_limit(&self.resource.name) as u64;
+        self.resource.size.unwrap_or(limit).min(limit)
     }
 
     pub(crate) fn digest(&self) -> Result<[u8; 32], DeviceError> {

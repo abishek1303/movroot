@@ -28,6 +28,13 @@ pub enum Content {
     rename_all_fields = "camelCase"
 )]
 pub enum Coverage {
+    Metadata {
+        source_bytes: usize,
+    },
+    VideoFrame {
+        source_bytes: usize,
+        transmitted_bytes: usize,
+    },
     Original {
         source_bytes: usize,
         dimensions: Option<[u32; 2]>,

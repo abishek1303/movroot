@@ -118,7 +118,7 @@ SELECT w.rowid, json_object(
     'files', (SELECT count(*) FROM files f WHERE f.workspace_id = w.id AND f.removed_at IS NULL),
     'analyzed', (SELECT count(*) FROM files f JOIN file_versions v ON v.file_id = f.id
         WHERE f.workspace_id = w.id AND f.removed_at IS NULL AND v.superseded_at IS NULL
-          AND EXISTS (SELECT 1 FROM analysis_results a WHERE a.file_version_id = v.id AND a.state = 'published'))
+          AND EXISTS (SELECT 1 FROM analysis_results a WHERE a.file_version_id = v.id AND a.state = 'published' AND a.representation <> 'metadata'))
 )
 FROM workspaces w WHERE ?1 = '' AND w.last_scan_at IS NOT NULL
     AND w.rowid <= coalesce(?2 - 1, 9223372036854775807)
@@ -129,7 +129,7 @@ SELECT s.id, json_object(
     'id', s.id, 'startedAt', s.started_at, 'at', s.finished_at, 'status', s.status,
     'files', s.file_count, 'examined', s.examined, 'unavailable', s.unavailable,
     'analyzed', (SELECT count(*) FROM discovery_run_files m WHERE m.scan_id = s.id AND EXISTS (
-        SELECT 1 FROM analysis_results a WHERE a.file_version_id = m.file_version_id AND a.state = 'published'))
+        SELECT 1 FROM analysis_results a WHERE a.file_version_id = m.file_version_id AND a.state = 'published' AND a.representation <> 'metadata'))
 )
 FROM discovery_runs s WHERE s.workspace_id = ?1 AND s.id <= coalesce(?2 - 1, 9223372036854775807)
 ORDER BY s.id DESC LIMIT ?3";
@@ -139,7 +139,7 @@ SELECT r.rowid, json_object(
     'id', r.id, 'startedAt', r.started_at, 'at', r.finished_at, 'status', r.state,
     'model', p.model_key, 'parentRunId', r.parent_run_id, 'stopReason', r.stop_reason,
     'files', (SELECT count(*) FROM analysis_run_items i WHERE i.run_id = r.id),
-    'analyzed', (SELECT count(*) FROM analysis_run_items i WHERE i.run_id = r.id AND i.state = 'succeeded'),
+    'analyzed', (SELECT count(*) FROM analysis_run_items i WHERE i.run_id = r.id AND i.state = 'succeeded' AND i.representation <> 'metadata'),
     'cost', (SELECT sum(a.estimated_nanos) FROM inference_attempts a JOIN analysis_run_items i
         ON i.id = a.run_item_id WHERE i.run_id = r.id),
     'reserve', (SELECT sum(a.reserve_nanos) FROM inference_attempts a JOIN analysis_run_items i

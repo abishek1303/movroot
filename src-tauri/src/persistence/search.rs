@@ -46,7 +46,7 @@ const FIELDS: &str = "f.id,w.id,w.label,f.display_name,f.extension,f.parent_path
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Workspace {
-    id: Uuid,
+    pub(crate) id: Uuid,
     label: String,
 }
 
@@ -318,8 +318,9 @@ impl Store {
     pub(crate) async fn search_workspaces(&self) -> Result<Vec<Workspace>> {
         self.read(|db| {
             let mut query = db.prepare(&format!(
-                "SELECT DISTINCT w.id,w.label {CURRENT}
-                ORDER BY w.last_opened_at DESC,w.id"
+                "SELECT workspace.id,workspace.label FROM workspaces workspace
+                WHERE EXISTS (SELECT 1 {CURRENT} {ELIGIBLE} AND w.id=workspace.id)
+                ORDER BY workspace.last_opened_at DESC,workspace.id"
             ))?;
             Ok(query
                 .query_map(profile(), |row| {

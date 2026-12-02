@@ -9,6 +9,24 @@ use std::{
 
 pub(super) const MAX_BYTES: usize = 8 * 1024 * 1024;
 pub(super) const ANALYSIS_DIGEST_LIMIT: usize = 64 * 1024 * 1024;
+pub(super) const VIDEO_DIGEST_LIMIT: usize = 256 * 1024 * 1024;
+
+pub(super) fn analysis_digest_limit(name: &std::ffi::OsStr) -> usize {
+    if cfg!(target_os = "macos")
+        && std::path::Path::new(name)
+            .extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|extension| {
+                ["mov", "mp4", "m4v"]
+                    .iter()
+                    .any(|value| extension.eq_ignore_ascii_case(value))
+            })
+    {
+        VIDEO_DIGEST_LIMIT
+    } else {
+        ANALYSIS_DIGEST_LIMIT
+    }
+}
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,6 +38,14 @@ pub enum ReadMode {
 
 pub(super) const READ_TIMEOUT: Duration = Duration::from_secs(3);
 const ANALYSIS_TIMEOUT: Duration = Duration::from_secs(6);
+
+pub(super) fn video_analysis_timeout(length: u64) -> Duration {
+    if length > ANALYSIS_DIGEST_LIMIT as u64 {
+        Duration::from_secs(15)
+    } else {
+        ANALYSIS_TIMEOUT
+    }
+}
 
 pub(super) fn check_analysis(cancel: &AtomicBool, started: Instant) -> Result<(), DeviceError> {
     check(cancel, started, ANALYSIS_TIMEOUT)
@@ -72,14 +98,13 @@ pub(super) fn analysis_content_digest(
     cancel: &AtomicBool,
     started: Instant,
 ) -> Result<[u8; 32], DeviceError> {
-    verified_digest(
-        root,
-        resource,
-        cancel,
-        started,
-        ANALYSIS_DIGEST_LIMIT,
-        ANALYSIS_TIMEOUT,
-    )
+    let limit = analysis_digest_limit(&resource.name);
+    let timeout = if limit == VIDEO_DIGEST_LIMIT {
+        video_analysis_timeout(resource.size.unwrap_or(limit as u64))
+    } else {
+        ANALYSIS_TIMEOUT
+    };
+    verified_digest(root, resource, cancel, started, limit, timeout)
 }
 
 fn verified_digest(
@@ -135,9 +160,6 @@ fn digest(
 ) -> Result<[u8; 32], DeviceError> {
     let mut hash = Sha256::new();
     let mut bytes = 0;
-    if length > ANALYSIS_DIGEST_LIMIT as u64 {
-        return Err(DeviceError::LimitExceeded);
-    }
     read_chunks(file, length as usize, cancel, started, timeout, |chunk| {
         hash.update(chunk);
         bytes += chunk.len();

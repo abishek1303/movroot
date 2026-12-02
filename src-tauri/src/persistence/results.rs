@@ -46,7 +46,11 @@ impl Store {
                        SELECT 1 FROM inference_attempts t JOIN analysis_run_items i ON i.id = t.run_item_id
                        JOIN analysis_runs r ON r.id = i.run_id WHERE t.id = a.source_attempt_id AND r.state <> 'running'
                    ))
-                   AND a.representation IN ('standard', ?7) AND (?8 IS NULL OR a.id = ?8)
+                   AND ((?7='metadata' AND a.representation='metadata' AND a.file_version_id=v.id)
+                      OR (?7<>'metadata' AND (a.representation IN ('standard', ?7)
+                          OR (?7='originalImage' AND a.representation='preparedImage'
+                              AND json_extract(a.coverage_json,'$.kind')='videoFrame'))))
+                   AND (?8 IS NULL OR a.id = ?8)
                  ORDER BY (a.representation = ?7) DESC, (a.state = 'published') DESC,
                           a.published_at DESC, a.created_at DESC, a.id DESC
                  LIMIT 1",

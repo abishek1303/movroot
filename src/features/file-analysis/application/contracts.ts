@@ -12,6 +12,15 @@ const dimensions = z.tuple([
 export type ImageMode = "prepared" | "original";
 export const coverageSchema = z.discriminatedUnion("kind", [
   z.strictObject({
+    kind: z.literal("videoFrame"),
+    sourceBytes: bytes,
+    transmittedBytes: bytes,
+  }),
+  z.strictObject({
+    kind: z.literal("metadata"),
+    sourceBytes: bytes,
+  }),
+  z.strictObject({
     kind: z.literal("original"),
     sourceBytes: bytes,
     dimensions: dimensions.nullable(),

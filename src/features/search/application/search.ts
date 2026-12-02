@@ -80,6 +80,8 @@ export function createSearch(port: SearchPort): SearchPort {
 
 export function searchFailure(code: Failure["code"]) {
   switch (code) {
+    case "searchContextRequired":
+      return "Scan files in Library to start asking questions about them.";
     case "credentialMissing":
     case "invalidCredential":
     case "authentication":

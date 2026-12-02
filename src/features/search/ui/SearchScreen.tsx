@@ -65,6 +65,10 @@ export function SearchScreen({
   const [failure, setFailure] = useState<Parameters<typeof searchFailure>[0]>();
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
+  const [context, setContext] = useState<{
+    revision: number;
+    available?: boolean;
+  }>();
   const [workingFile, setWorkingFile] = useState<string>();
   const [inspected, setInspected] = useState<SearchHit>();
   const [previews, setPreviews] = useState<Record<string, string>>({});
@@ -80,6 +84,27 @@ export function SearchScreen({
   const visibleReply = reply;
   const answer = visibleReply?.answer;
   const hasSubmitted = !!submitted;
+  const checkingContext = active && context?.revision !== catalogRevision;
+  const needsContext =
+    (context?.revision === catalogRevision && context.available === false) ||
+    failure === "searchContextRequired";
+
+  useEffect(() => {
+    if (!active) return;
+    let current = true;
+    void search.workspaces().then((result) => {
+      if (!current) return;
+      const available = result.ok ? result.value.length > 0 : undefined;
+      setContext({ revision: catalogRevision, available });
+      if (available)
+        setFailure((previous) =>
+          previous === "searchContextRequired" ? undefined : previous,
+        );
+    });
+    return () => {
+      current = false;
+    };
+  }, [active, catalogRevision, search]);
 
   useEffect(
     () => () => {
@@ -124,7 +149,7 @@ export function SearchScreen({
     resize();
     window.addEventListener("resize", resize);
     return () => window.removeEventListener("resize", resize);
-  }, [active, question]);
+  }, [active, needsContext, question]);
 
   useLayoutEffect(() => {
     if (submitted && content.current) content.current.scrollTop = 0;
@@ -132,7 +157,7 @@ export function SearchScreen({
 
   useGSAP(
     () => {
-      if (!active || !motionEnabled) return;
+      if (!active || !motionEnabled || needsContext) return;
       if (!hasSubmitted) {
         gsap.from(".search-intro", { opacity: 0, y: 8, duration: 0.25 });
         gsap.to(".search-sparkle", {
@@ -157,7 +182,7 @@ export function SearchScreen({
     },
     {
       scope: scene,
-      dependencies: [active, motionEnabled, hasSubmitted],
+      dependencies: [active, motionEnabled, needsContext, hasSubmitted],
       revertOnUpdate: true,
     },
   );
@@ -193,7 +218,14 @@ export function SearchScreen({
   }
 
   async function submit() {
-    if (pending.current || !question.trim() || workingFile) return;
+    if (
+      checkingContext ||
+      needsContext ||
+      pending.current ||
+      !question.trim() ||
+      workingFile
+    )
+      return;
     await ask(question.trim());
   }
 
@@ -243,6 +275,24 @@ export function SearchScreen({
     setInspected(file);
     detailDialog.current?.showModal();
   }
+
+  if (needsContext && !busy)
+    return (
+      <section className="search-screen" aria-label="Ask Movroot" ref={scene}>
+        <div className="search-content">
+          <div className="search-intro">
+            <Sparkles className="search-sparkle" aria-hidden="true" />
+            <h2>
+              Ask <span>Movroot.</span>
+            </h2>
+            <p>{searchFailure("searchContextRequired")}</p>
+            <button type="button" className="primary" onClick={onAddContext}>
+              Open Library
+            </button>
+          </div>
+        </div>
+      </section>
+    );
 
   return (
     <section className="search-screen" aria-label="Ask Movroot" ref={scene}>
@@ -501,7 +551,7 @@ export function SearchScreen({
                 type="submit"
                 aria-label="Ask Movroot"
                 title="Ask Movroot"
-                disabled={!question.trim() || !!workingFile}
+                disabled={checkingContext || !question.trim() || !!workingFile}
               >
                 <ArrowUp aria-hidden="true" />
               </button>

@@ -2225,6 +2225,7 @@ name = "movroot"
 version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
+ "cc",
  "chrono",
  "dotenvy",
  "flate2",

@@ -131,7 +131,10 @@ def summarize(db, workspace, events):
     rank = {"provider": 2, "cache": 1}
     cache_uses = 0
     for item in db.execute("""
-        SELECT i.state,i.completion_source,i.failure_code,v.file_id
+        SELECT i.state,
+               CASE WHEN i.representation<>'metadata' THEN i.completion_source END completion_source,
+               CASE WHEN i.representation='metadata' AND i.state='succeeded' THEN 'metadataSummary' ELSE i.failure_code END failure_code,
+               v.file_id
         FROM analysis_run_items i JOIN analysis_runs r ON r.id=i.run_id
         JOIN file_versions v ON v.id=i.file_version_id WHERE r.workspace_id=?
         ORDER BY r.started_at,r.id,i.ordinal
@@ -145,11 +148,14 @@ def summarize(db, workspace, events):
     for item in outcomes.values():
         source = item["completion_source"]
         state = item["state"]
-        counts[source if source in rank else state] += 1
-        if state == "skipped":
-            skips[item["failure_code"] or "unspecified"] += 1
+        if item["failure_code"] == "metadataSummary":
+            counts["metadata_summaries"] += 1
+        else:
+            counts[source if source in rank else state] += 1
+            if state == "skipped":
+                skips[item["failure_code"] or "unspecified"] += 1
     attempts = db.execute("""
-        SELECT a.*,r.id AS analysis_run,s.run_id AS organization_run FROM inference_attempts a
+        SELECT a.*,r.id AS analysis_run,i.representation,s.run_id AS organization_run FROM inference_attempts a
         LEFT JOIN analysis_run_items i ON i.id=a.run_item_id
         LEFT JOIN analysis_runs r ON r.id=i.run_id
         LEFT JOIN organization_steps s ON s.id=a.organization_step_id
@@ -157,7 +163,8 @@ def summarize(db, workspace, events):
         WHERE r.workspace_id=? OR o.workspace_id=? OR a.search_process_id IS NOT NULL
         ORDER BY a.reserved_at,a.id
     """, (workspace, workspace)).fetchall()
-    file_attempts = [a for a in attempts if a["analysis_run"]]
+    file_attempts = [a for a in attempts if a["analysis_run"] and a["representation"] != "metadata"]
+    metadata_attempts = [a for a in attempts if a["representation"] == "metadata"]
     search_attempts = [a for a in attempts if a["search_process_id"]]
     intervals = sorted((r["started_at"], r["finished_at"]) for r in runs if r["finished_at"] is not None)
     elapsed = end = 0
@@ -179,7 +186,8 @@ def summarize(db, workspace, events):
             "files_per_second": fresh * 1000 / elapsed if elapsed else None,
             "estimated_usd_per_fresh_file": per_file,
             "estimated_usd_per_1000_fresh_files": per_file * 1000 if per_file is not None else None,
-            "accounting": file_money, "transport": transport(file_attempts, events, elapsed)},
+            "accounting": file_money, "transport": transport(file_attempts, events, elapsed),
+            **({"metadata_summary_accounting": accounting(metadata_attempts)} if metadata_attempts else {})},
         "organization": organization(db, workspace, attempts),
         "search": [{"attempt": a["id"], "latency_ms": events.get(a["id"], {}).get("published", {})
                     .get("fields", {}).get("elapsedMs"), "accounting": accounting([a])} for a in search_attempts],

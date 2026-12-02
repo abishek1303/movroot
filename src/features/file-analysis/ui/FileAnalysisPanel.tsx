@@ -464,6 +464,7 @@ export function FileAnalysisPanel({
   const selectedFile = inspected
     ? files.find(({ fileId }) => fileId === inspected)
     : undefined;
+  const selectedProgress = inspected ? progress[inspected] : undefined;
   function inspect(id: FileId) {
     detailTrigger.current =
       document.activeElement instanceof HTMLElement
@@ -575,6 +576,8 @@ export function FileAnalysisPanel({
         const value = progress[fileId];
         if (value?.state === "finished" && "result" in value.attempt)
           result.set(fileId, value.attempt.result.summary);
+        else if (value?.state === "summarized")
+          result.set(fileId, value.summary);
       }
     return result;
   }, [discovering, stageFiles, progress]);
@@ -756,7 +759,7 @@ export function FileAnalysisPanel({
     ? "running"
     : interrupted
       ? "interrupted"
-      : success
+      : summaries.size > 0
         ? "complete"
         : "failed";
   const notice = discovering
@@ -814,25 +817,26 @@ export function FileAnalysisPanel({
       }
       ref={actionGroup}
     >
-      {!stage && !discovering && canReview && (
-        <div className="charges-disclaimer">
-          <button
-            ref={chargesTrigger}
-            type="button"
-            className="workflow-icon-button"
-            aria-label="AI charges information"
-            title="AI charges information"
-            aria-haspopup="dialog"
-            onClick={() => {
-              const dialog = chargesDialog.current;
-              dialog?.showModal();
-            }}
-          >
-            <Info aria-hidden="true" />
-          </button>
-          <span>AI charges may apply</span>
-        </div>
-      )}
+      {!stage &&
+        (discovering ? discoveryReady && selection.length > 0 : canReview) && (
+          <div className="charges-disclaimer">
+            <button
+              ref={chargesTrigger}
+              type="button"
+              className="workflow-icon-button"
+              aria-label="AI charges information"
+              title="AI charges information"
+              aria-haspopup="dialog"
+              onClick={() => {
+                const dialog = chargesDialog.current;
+                dialog?.showModal();
+              }}
+            >
+              <Info aria-hidden="true" />
+            </button>
+            <span>AI charges may apply</span>
+          </div>
+        )}
       {stage && (
         <div className="analysis-actions">
           <button
@@ -966,7 +970,7 @@ export function FileAnalysisPanel({
             <h2 id="ai-charges-title">AI charges</h2>
             <p>
               {discovering
-                ? "Supported files are processed by Meta Model API."
+                ? "Meta Model API processes supported file content, including a single frame from eligible videos on Mac. For other eligible files, it may receive basic file details and a filename."
                 : "Selected eligible summaries, permitted filename cues, and folder labels are sent to Meta Model API to generate proposals."}{" "}
               Charges may apply.
             </p>
@@ -1070,6 +1074,9 @@ export function FileAnalysisPanel({
                 observations={detailResult.observations}
               />
             )}
+            {selectedProgress?.state === "summarized" && (
+              <p>{selectedProgress.summary}</p>
+            )}
             {!discovering && detailResult && (
               <button
                 type="button"
@@ -1170,7 +1177,9 @@ export function FileAnalysisPanel({
                 }}
                 motion={motionEnabled}
                 phase={phase}
-                unsupported={total > 0 && unsupported === total}
+                unsupported={
+                  summaries.size === 0 && total > 0 && unsupported === total
+                }
                 total={total}
                 success={success}
               />
@@ -1260,7 +1269,11 @@ export function FileAnalysisPanel({
                 {currentFiles.map((file) => {
                   const id = file.fileId;
                   const outcome = progress[id];
-                  const exclusion = exclusionLabel(outcome);
+                  const exclusion = exclusionLabel(outcome, file.extension);
+                  const metadataSummary =
+                    outcome?.state === "summarized"
+                      ? outcome.summary
+                      : undefined;
                   const result =
                     outcome?.state === "finished" && "result" in outcome.attempt
                       ? outcome.attempt.result
@@ -1275,7 +1288,7 @@ export function FileAnalysisPanel({
                         <>
                           <AnalyzeStatus
                             status={
-                              result
+                              result || metadataSummary
                                 ? "successful"
                                 : error?.code === "cancelled" ||
                                     outcome?.state === "cancelled"
@@ -1293,7 +1306,9 @@ export function FileAnalysisPanel({
                                           ? "processing"
                                           : "queued"
                             }
-                            label={exclusion}
+                            label={
+                              metadataSummary ? "Summary ready" : exclusion
+                            }
                             motion={motionEnabled && !review}
                           />
                           <div className="analysis-file-identity">
@@ -1325,9 +1340,11 @@ export function FileAnalysisPanel({
                             </div>
                           </div>
                           <div className="analysis-file-summary">
-                            {result && (
+                            {(result || metadataSummary) && (
                               <AnalyzeExcerpt
-                                summary={result.summary}
+                                summary={
+                                  result?.summary ?? metadataSummary ?? ""
+                                }
                                 onInspect={() => inspect(id)}
                               />
                             )}

@@ -71,10 +71,13 @@ export function LibraryScreen({
   const [progress, setProgress] = useState<IngestionView>();
   const [background, setBackground] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [syncing, setSyncing] = useState(false);
   const [reconnect, setReconnect] = useState<string>();
   const [inspected, setInspected] = useState<FileRow>();
   const [details, setDetails] = useState<FileDetails>();
   const operation = useRef<AbortController>(null);
+  const automaticScan = useRef<Promise<void> | null>(null);
+  const adding = useRef(false);
   const [canCancel, setCanCancel] = useState(false);
   const inspector = useRef<HTMLDialogElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -123,7 +126,7 @@ export function LibraryScreen({
   }, [active]);
 
   async function rescan(automaticSignal?: AbortSignal) {
-    if (operation.current || automaticSignal?.aborted) return;
+    if (adding.current || operation.current || automaticSignal?.aborted) return;
     const automatic = automaticSignal !== undefined;
     const release = beginOperation();
     if (!release) {
@@ -132,6 +135,13 @@ export function LibraryScreen({
       return false;
     }
     const controller = new AbortController();
+    let finishAutomaticScan: (() => void) | undefined;
+    if (automatic) {
+      automaticScan.current = new Promise<void>((resolve) => {
+        finishAutomaticScan = resolve;
+      });
+      setSyncing(true);
+    }
     const pause = () => controller.abort();
     automaticSignal?.addEventListener("abort", pause, { once: true });
     operation.current = controller;
@@ -151,6 +161,7 @@ export function LibraryScreen({
             continue;
           try {
             const scope = await port.reopen(row.id);
+            if (controller.signal.aborted) break;
             const outcome = await ingest(
               scope,
               row.kind === "File",
@@ -208,6 +219,11 @@ export function LibraryScreen({
       operation.current = null;
       setCanCancel(false);
       setBusy(false);
+      if (automatic) {
+        automaticScan.current = null;
+        setSyncing(false);
+        finishAutomaticScan?.();
+      }
       onChange();
     }
     return true;
@@ -222,7 +238,15 @@ export function LibraryScreen({
       }
       try {
         if (!periodic && (await port.changed())) queued.current = true;
-        if (signal.aborted || !queued.current || operation.current) return;
+        if (
+          signal.aborted ||
+          !queued.current ||
+          operation.current ||
+          adding.current ||
+          progress?.phase === "consent" ||
+          addMenu.current?.open
+        )
+          return;
         queued.current = false;
         if (!(await rescan(signal))) queued.current = true;
       } catch {
@@ -255,10 +279,18 @@ export function LibraryScreen({
   }, [port, revision]);
 
   async function add(asFiles: boolean) {
-    if (operation.current) return;
+    const sync = automaticScan.current;
+    if (adding.current || (operation.current && !sync)) return;
+    adding.current = true;
+    setProgress(undefined);
+    if (sync) {
+      queued.current = true;
+      operation.current?.abort();
+      await sync;
+    }
     const release = beginOperation();
     if (!release) {
-      setProgress(undefined);
+      adding.current = false;
       setNotice("Finish the current source operation and try again.");
       return;
     }
@@ -301,6 +333,7 @@ export function LibraryScreen({
       if (!controller.signal.aborted)
         setNotice("Could not authorize or analyze this selection.");
     } finally {
+      adding.current = false;
       release();
       operation.current = null;
       setCanCancel(false);
@@ -404,6 +437,7 @@ export function LibraryScreen({
 
   const count = files.count;
   const pages = Math.max(1, Math.ceil(count / size));
+  const addDisabled = busy && !syncing;
   return (
     <section className="library-screen" aria-label="Library">
       <div className="library-controls">
@@ -426,9 +460,9 @@ export function LibraryScreen({
           }}
         >
           <summary
-            aria-disabled={busy}
+            aria-disabled={addDisabled}
             onClick={(event) => {
-              if (busy) event.preventDefault();
+              if (addDisabled) event.preventDefault();
             }}
           >
             <Plus size={16} aria-hidden="true" /> Add
@@ -437,14 +471,14 @@ export function LibraryScreen({
           <div className="library-add-options">
             <button
               type="button"
-              disabled={busy}
+              disabled={addDisabled}
               onClick={() => requestAdd(true)}
             >
               <FilePlus size={16} aria-hidden="true" /> Add files
             </button>
             <button
               type="button"
-              disabled={busy}
+              disabled={addDisabled}
               onClick={() => requestAdd(false)}
             >
               <FolderPlus size={16} aria-hidden="true" /> Add folder
@@ -456,7 +490,9 @@ export function LibraryScreen({
         </button>
       </div>
       <div className="library-feedback" aria-live="polite">
-        {notice && <span>{notice}</span>}
+        {(notice || syncing) && (
+          <span>{syncing ? "Syncing Library…" : notice}</span>
+        )}
         {canCancel && (!progress || background) && (
           <button
             className="workflow-icon-button"
@@ -580,7 +616,7 @@ export function LibraryScreen({
                 <td colSpan={4}>
                   {query.trim()
                     ? "No matching files."
-                    : "No files in the Library yet."}
+                    : "No analyzed files yet."}
                 </td>
               </tr>
             )}

@@ -79,6 +79,7 @@ export const failureCodeSchema = z.enum([
   "unexpectedOutput",
   "transportError",
   "persistenceUnavailable",
+  "searchContextRequired",
 ]);
 export const failureSchema = z.strictObject({
   code: failureCodeSchema,
